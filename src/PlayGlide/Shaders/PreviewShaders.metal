@@ -687,7 +687,7 @@ static inline uint previewStaticContrastAnchorKind(
     const float2 dirs[4] = {
         float2(1.0f, 0.0f), float2(-1.0f, 0.0f), float2(0.0f, 1.0f), float2(0.0f, -1.0f)
     };
-    const float dists[6] = { 1.0f, 2.5f, 4.5f, 6.5f, 8.5f, 10.5f };
+    const float dists[7] = { 1.0f, 2.5f, 4.5f, 6.5f, 8.5f, 10.5f, 12.5f };
     bool alive[4] = { false, false, false, false };
     half prevY[4] = { centerY, centerY, centerY, centerY };
     half2 prevC[4] = { centerC, centerC, centerC, centerC };
@@ -748,7 +748,7 @@ static inline uint previewStaticContrastAnchorKind(
     if (adjStatic < 2) return 0u;
     if (hitChroma) return 2u;
     if (hitLuma) return 1u;
-    for (int s = 1; s < 6; ++s) {
+    for (int s = 1; s < 7; ++s) {
         bool anyAlive = false;
         bool stepHitLuma = false;
         float dist = dists[s];
@@ -814,6 +814,36 @@ static inline uint previewStaticContrastAnchorKind(
         }
         if (stepHitLuma) return 1u;
         if (!anyAlive) break;
+    }
+    int deadCardinals = (alive[0] ? 0 : 1) + (alive[1] ? 0 : 1) + (alive[2] ? 0 : 1) + (alive[3] ? 0 : 1);
+    if (deadCardinals < 2) return 0u;
+    const float2 diagDirs[4] = {
+        float2(0.70710678f, 0.70710678f), float2(-0.70710678f, 0.70710678f),
+        float2(0.70710678f, -0.70710678f), float2(-0.70710678f, -0.70710678f)
+    };
+    const float diagDists[5] = { 1.5f, 3.5f, 5.5f, 8.0f, 10.5f };
+    bool dAlive[4] = { true, true, true, true };
+    half dPrevY[4] = { centerY, centerY, centerY, centerY };
+    for (int s = 0; s < 5; ++s) {
+        bool dAnyAlive = false;
+        float dist = diagDists[s];
+        for (int d = 0; d < 4; ++d) {
+            if (!dAlive[d]) continue;
+            float2 p = uv + diagDirs[d] * (dist * lowStep);
+            half ya = saturate(previewNv12Luma(lowA.sample(previewSampler, p).r));
+            half yb = saturate(previewNv12Luma(lowB.sample(previewSampler, p).r));
+            if (abs(ya - yb) < half(0.015)) {
+                half sm = (ya + yb) * half(0.5);
+                if (abs(sm - centerY) >= half(0.10) && (s == 0 || abs(sm - dPrevY[d]) >= half(0.05))) {
+                    return 1u;
+                }
+                dPrevY[d] = sm;
+                dAnyAlive = true;
+            } else {
+                dAlive[d] = false;
+            }
+        }
+        if (!dAnyAlive) break;
     }
     return 0u;
 }
@@ -1125,10 +1155,6 @@ kernel void previewSelectMotion(
             chromaAnchorHit = anchorKind == 2u;
         }
         if (chromaAnchorHit && chromaStaticAnchor && !centerSmall) {
-            // Saturated low-luma static HUD lacks a strong luma edge for VTMotionEstimationSession to
-            // zero its 16x16 macroblock MV, letting moving background flow bleed into centerV. Require
-            // an actual chromatic-edge static anchor (`chromaAnchorHit`, excluding luma-only boundaries)
-            // plus >= 2 surrounding +/-2 macroblocks carrying moving background flow before locking.
             int movingRing = 0;
             const float2 bgCheck[4] = {
                 float2(2.0f, 0.0f), float2(-2.0f, 0.0f), float2(0.0f, 2.0f), float2(0.0f, -2.0f)
@@ -2038,10 +2064,13 @@ fragment half4 previewHybridFragment(
     bool chromaStaticAnchor = (qualityFlags & 32768u) != 0u;
     half4 md = half4(0.0);
     bool lowStatic = false;
+    bool hasPorterDuff = false;
     bool bilateralRescue = false;
     bool hudDisocc = false;
     if (previewHasMotion) {
         md = motionDetail.sample(previewNearestSampler, uv);
+        hasPorterDuff = md.z >= half(3.5);
+        if (hasPorterDuff) md.z -= half(4.0);
         lowStatic = md.z >= half(1.5);
         if (lowStatic) md.z -= half(2.0);
         bilateralRescue = md.w >= half(3.5);
@@ -2228,6 +2257,7 @@ fragment half4 previewHybridFragment(
                 if (d01 < bestD) { bestD = d01; bestUV = p01; }
                 if (d11 < bestD) { bestUV = p11; }
                 md = motionDetail.sample(previewNearestSampler, bestUV);
+                if (md.z >= half(3.5)) md.z -= half(4.0);
                 if (md.z >= half(1.5)) md.z -= half(2.0);
                 bilateralRescue = md.w >= half(3.5);
                 if (bilateralRescue) md.w -= half(4.0);
@@ -2329,7 +2359,7 @@ fragment half4 previewHybridFragment(
             half baseY = midY;
             half2 baseUV = midUV;
             bool rejectUncontaminatedDisocc = false;
-            bool hudDehaloV2 = (qualityFlags & 16384u) != 0u;
+            bool hudDehaloV2 = ((qualityFlags & 16384u) != 0u) && ((qualityFlags & 65536u) == 0u);
             bool verifiedHUDDisocc = false;
             if (hudDehalo) {
                 if (wB > half(0.70) && wA < half(0.05)) {
@@ -2531,61 +2561,141 @@ fragment half4 previewHybridFragment(
             }
         }
     }
-    bool allowStrokeRecover = !appliedMotion
+    bool preVTApplied = (qualityFlags & 65536u) != 0u;
+    bool baseAllowStroke = !appliedMotion
         || (staticContourGuard && (!hasBilateralMotion || bilateralRescue));
+    bool allowStrokeRecover = baseAllowStroke || (preVTApplied && previewHasAnchorMap);
     if (hudDehalo && !lowStatic && allowStrokeRecover && u.weights.y > 0.5f) {
         half syA = aTex.sample(previewSampler, uv).r;
         half syB = bTex.sample(previewSampler, uv).r;
         half dSY = abs(syA - syB) * half(255.0 / 219.0);
         if (dSY < half(0.012)) {
-            half nbrGate = staticContourGuard
-                ? previewNativeStaticNeighborGate(aTex, bTex, uv, 2.0f * srcTexStep, src.clampRect)
-                : half(1.0);
-            half localStaticSpan = (staticContourGuard && nbrGate > half(0.1))
-                ? previewNativeStaticLocalContrast(
-                    aTex, aChroma, bTex, bChroma, uv, srcTexStep, src.clampRect, u.offsets,
-                    half(0.5) * (syA + syB), chromaStaticAnchor, haloSuppress ? 4 : 2)
-                : half(0.0);
-            bool strongLocalEdge = staticContourGuard && localStaticSpan >= half(0.10);
-            bool contrastOK = !staticContourGuard
-                || (nbrGate > half(0.1)
-                    && (strongLocalEdge
-                        || (!appliedMotion
-                            && (previewHasAnchorMap
-                                ? ((uint(fma(float(anchorMap.sample(previewNearestSampler, uv).r), 255.0f, 0.5f)) & 1u) != 0u)
-                                : previewHasStaticContrastAnchor(
-                                    lowATex, lowAChroma, lowBTex, lowBChroma,
-                                    (floor(uv * float2(lowATex.get_width(), lowATex.get_height())) + 0.5f)
-                                        / float2(lowATex.get_width(), lowATex.get_height()),
-                                    1.0f / float2(lowATex.get_width(), lowATex.get_height()), chromaStaticAnchor)))));
-            if (contrastOK) {
-                half lowAY = saturate(previewNv12Luma(lowATex.sample(previewSampler, uv).r));
-                half lowBY = saturate(previewNv12Luma(lowBTex.sample(previewSampler, uv).r));
-                half midDev = max(half(0.0), max(min(lowAY, lowBY) - midY, midY - max(lowAY, lowBY)));
-                half midGate = strongLocalEdge
-                    ? half(1.0)
-                    : (half(1.0) - smoothstep(half(0.025), half(0.065), midDev));
-                half stYA = half(0.0), stYB = half(0.0);
-                half2 stCA = half2(0.0), stCB = half2(0.0);
-                sampleStaticPlane(aTex, aChroma, uv, u.offsets.xy, src, windowAA, false, stYA, stCA);
-                sampleStaticPlane(bTex, bChroma, uv, u.offsets.zw, src, windowAA, false, stYB, stCB);
-                half dSC = length((stCA - stCB) * half(255.0 / 224.0));
-                half strokeW = (half(1.0) - smoothstep(half(0.005), half(0.012), dSY))
-                    * (half(1.0) - smoothstep(half(0.012), half(0.024), dSC))
-                    * midGate
-                    * nbrGate;
-                if (strokeW > half(0.01)) {
-                    yA = stYA;
-                    yB = stYB;
-                    caUV = stCA;
-                    cbUV = stCB;
-                    staticW = max(staticW, strokeW);
+            uint aBits = previewHasAnchorMap
+                ? uint(fma(float(anchorMap.sample(previewNearestSampler, uv).r), 255.0f, 0.5f))
+                : 0u;
+            bool persistentHUD = preVTApplied && ((aBits & 8u) != 0u);
+            if (baseAllowStroke || persistentHUD) {
+                half nbrGate = staticContourGuard
+                    ? previewNativeStaticNeighborGate(aTex, bTex, uv, 2.0f * srcTexStep, src.clampRect)
+                    : half(1.0);
+                half localStaticSpan = (staticContourGuard && nbrGate > half(0.1))
+                    ? previewNativeStaticLocalContrast(
+                        aTex, aChroma, bTex, bChroma, uv, srcTexStep, src.clampRect, u.offsets,
+                        half(0.5) * (syA + syB), chromaStaticAnchor, haloSuppress ? 4 : 2)
+                    : half(0.0);
+                bool strongLocalEdge = staticContourGuard && localStaticSpan >= half(0.10);
+                bool anchorHit = false;
+                if (staticContourGuard && nbrGate > half(0.1) && !strongLocalEdge && (!appliedMotion || persistentHUD)) {
+                    anchorHit = previewHasAnchorMap
+                        ? ((aBits & 1u) != 0u)
+                        : previewHasStaticContrastAnchor(
+                            lowATex, lowAChroma, lowBTex, lowBChroma,
+                            (floor(uv * float2(lowATex.get_width(), lowATex.get_height())) + 0.5f)
+                                / float2(lowATex.get_width(), lowATex.get_height()),
+                            1.0f / float2(lowATex.get_width(), lowATex.get_height()), chromaStaticAnchor);
+                }
+                bool contrastOK = !staticContourGuard || (nbrGate > half(0.1) && (strongLocalEdge || anchorHit));
+                if (contrastOK) {
+                    half lowAY = saturate(previewNv12Luma(lowATex.sample(previewSampler, uv).r));
+                    half lowBY = saturate(previewNv12Luma(lowBTex.sample(previewSampler, uv).r));
+                    half midDev = max(half(0.0), max(min(lowAY, lowBY) - midY, midY - max(lowAY, lowBY)));
+                    bool fastScaleAnchor = persistentHUD && anchorHit;
+                    half midGate = (strongLocalEdge || fastScaleAnchor)
+                        ? half(1.0)
+                        : (half(1.0) - smoothstep(half(0.025), half(0.065), midDev));
+                    half stYA = half(0.0), stYB = half(0.0);
+                    half2 stCA = half2(0.0), stCB = half2(0.0);
+                    sampleStaticPlane(aTex, aChroma, uv, u.offsets.xy, src, windowAA, false, stYA, stCA);
+                    sampleStaticPlane(bTex, bChroma, uv, u.offsets.zw, src, windowAA, false, stYB, stCB);
+                    half dSC = length((stCA - stCB) * half(255.0 / 224.0));
+                    half strokeW = (half(1.0) - smoothstep(half(0.005), half(0.012), dSY))
+                        * (half(1.0) - smoothstep(half(0.012), half(0.024), dSC))
+                        * midGate
+                        * nbrGate;
+                    if (strokeW > half(0.01)) {
+                        yA = stYA;
+                        yB = stYB;
+                        caUV = stCA;
+                        cbUV = stCB;
+                        staticW = max(staticW, strokeW);
+                    }
+                }
+            }
+        }
+    }
+    half pdStaticW = half(0.0);
+    half pdStaticY = half(0.0);
+    half2 pdStaticC = half2(half(0.5));
+    half pdTrackW = half(0.0);
+    if (preVTApplied && previewHasAnchorMap && hasPorterDuff && staticW < half(0.98) && u.weights.y > 0.5f) {
+        half4 pdTex = anchorMap.sample(previewNearestSampler, uv);
+        uint pdBits = uint(fma(float(pdTex.r), 255.0f, 0.5f));
+        if ((pdBits & 16u) != 0u) {
+            // Unified 4K-sharp Porter-Duff reconstruction (Porter & Duff, SIGGRAPH 1984):
+            // I_M = m * B_M + (I_avg^4K - m * B_avg) = B_M + (I_avg^4K - B_avg) + (m - 1) * (B_M - B_avg).
+            // Read bgClean directly from the nearest valid PD texel (already bilinearly sampled from smooth
+            // cleanA/cleanB at 1056p), eliminating 0.0-luma bleed from adjacent opaque (bits & 8u) texels
+            // and saving a second 4K anchorMap sample. Translucent track applies before alignedWeight (which
+            // is damped by 1 - pdTrackW so unobstructed outside-ring sky cannot punch holes in the track),
+            // while native-4K static thin borders (static4KW -> 1) lock after alignedWeight via pdStaticW.
+            half m = half((pdBits >> 5) & 7u) * half(1.0 / 7.0);
+            half bgAvgY = saturate(previewNv12Luma(pdTex.g));
+            half2 bgAvgC = pdTex.ba;
+            half fAY4 = saturate(previewNv12Luma(aTex.sample(previewSampler, uv).r));
+            half fBY4 = saturate(previewNv12Luma(bTex.sample(previewSampler, uv).r));
+            half2 fAC4 = aChroma.sample(previewSampler, uv + u.offsets.xy).rg;
+            half2 fBC4 = bChroma.sample(previewSampler, uv + u.offsets.zw).rg;
+            half iAvgY = half(0.5) * (fAY4 + fBY4);
+            half2 iAvgC = half(0.5) * (fAC4 + fBC4);
+            half dY4 = iAvgY - bgAvgY;
+            half2 dC4 = iAvgC - bgAvgC;
+            half d4K = abs(fAY4 - fBY4);
+            half static4KW = (half(1.0) - smoothstep(half(0.008), half(0.018), d4K))
+                * (half(1.0) - smoothstep(half(0.012), half(0.024),
+                                          max(abs(fAC4.x - fBC4.x), abs(fAC4.y - fBC4.y)) * half(255.0 / 224.0)));
+            half effM = mix(m, half(0.0), static4KW);
+            half yGate = smoothstep(half(0.008), half(0.020), abs(dY4));
+            half cGate = smoothstep(half(0.008), half(0.020), max(abs(dC4.x), abs(dC4.y)) * half(255.0 / 224.0));
+            half rGate = max(max(yGate, cGate), static4KW) * (half(1.0) - staticW);
+            if (rGate > half(0.001)) {
+                half pdY = saturate(y + dY4 + (effM - half(1.0)) * (y - bgAvgY));
+                half2 pdC = clamp(
+                    outChroma + dC4 + (effM - half(1.0)) * (outChroma - bgAvgC),
+                    half2(half(16.0 / 255.0)), half2(half(240.0 / 255.0)));
+                y = mix(y, pdY, rGate);
+                outChroma = mix(outChroma, pdC, rGate);
+                pdTrackW = rGate;
+            }
+            if (static4KW > half(0.5)) {
+                pdStaticW = smoothstep(half(0.5), half(0.95), static4KW);
+                pdStaticY = iAvgY;
+                pdStaticC = iAvgC;
+            }
+        } else if ((pdBits & 32u) != 0u) {
+            // Safe native-4K thin-border fallback inside dilatedMask when coarse Pull-Push background
+            // bleed rejects 1056p Porter-Duff sign consistency: early-out on moving luma so non-static
+            // pixels skip chroma fetches and stay untouched.
+            half fAY4 = saturate(previewNv12Luma(aTex.sample(previewSampler, uv).r));
+            half fBY4 = saturate(previewNv12Luma(bTex.sample(previewSampler, uv).r));
+            half d4K = abs(fAY4 - fBY4);
+            if (d4K < half(0.018)) {
+                half2 fAC4 = aChroma.sample(previewSampler, uv + u.offsets.xy).rg;
+                half2 fBC4 = bChroma.sample(previewSampler, uv + u.offsets.zw).rg;
+                half dC4K = max(abs(fAC4.x - fBC4.x), abs(fAC4.y - fBC4.y)) * half(255.0 / 224.0);
+                half static4KW = (half(1.0) - smoothstep(half(0.008), half(0.018), d4K))
+                    * (half(1.0) - smoothstep(half(0.012), half(0.024), dC4K));
+                if (static4KW > half(0.5)) {
+                    pdStaticW = smoothstep(half(0.5), half(0.95), static4KW);
+                    pdStaticY = half(0.5) * (fAY4 + fBY4);
+                    pdStaticC = half(0.5) * (fAC4 + fBC4);
                 }
             }
         }
     }
     half haloSuppressW = half(0.0);
-    bool hudDehaloV2Post = (qualityFlags & 16384u) != 0u;
+    // When Pre-VT inpainting already removed persistent HUD before VT, midY is HUD-free so
+    // Karis/Salvi temporal-spatial box clamping must stand down to avoid clamping true moving walls.
+    bool hudDehaloV2Post = ((qualityFlags & 16384u) != 0u) && !preVTApplied;
     if (haloSuppress && previewHasMotion && !lowStatic && motionConf < half(0.35)) {
         half lowAY = saturate(previewNv12Luma(lowATex.sample(previewSampler, uv).r));
         half lowBY = saturate(previewNv12Luma(lowBTex.sample(previewSampler, uv).r));
@@ -2757,8 +2867,14 @@ fragment half4 previewHybridFragment(
         half kCas = max(-casStrength * sqrt(amp), half(-0.20));
         y = clamp((y + kCas * (n + so + e + w)) / (half(1.0) + half(4.0) * kCas), mn, mx);
     }
-    if (alignedWeight > half(0.001)) {
-        y = mix(y, alignedY, alignedWeight);
+    half effAlignedW = alignedWeight * (half(1.0) - pdTrackW);
+    if (effAlignedW > half(0.001)) {
+        y = mix(y, alignedY, effAlignedW);
+    }
+    if (pdStaticW > half(0.001)) {
+        half lockW = pdStaticW * (half(1.0) - staticW);
+        y = mix(y, pdStaticY, lockW);
+        outChroma = mix(outChroma, pdStaticC, lockW);
     }
     if (staticW > half(0.001)) {
         half debYA = yA;
@@ -2773,8 +2889,8 @@ fragment half4 previewHybridFragment(
     }
     if ((!previewUseSpec || previewSpecHasRCAS) && rcasStrength > half(0.001)) {
         half rC, rN, rS, rE, rW;
-        if (staticW > half(0.5)) {
-            rC = saturate(previewNv12Luma(mix(yA, yB, tHalf)));
+        if (max(staticW, pdStaticW) > half(0.5)) {
+            rC = (staticW > half(0.5)) ? saturate(previewNv12Luma(mix(yA, yB, tHalf))) : pdStaticY;
             rN = saturate(previewNv12Luma(mix(
                 aTex.sample(previewSampler, clamp(uv + float2(0.0f, -pxUVStep.y), src.clampRect.xy, src.clampRect.zw)).r,
                 bTex.sample(previewSampler, clamp(uv + float2(0.0f, -pxUVStep.y), src.clampRect.xy, src.clampRect.zw)).r,
@@ -2817,14 +2933,15 @@ fragment half4 previewHybridFragment(
             rW = saturate(previewNv12Luma(lowMidTex.sample(previewSampler, fW).r));
         }
         half effectiveRCAS = rcasStrength;
-        if (staticW <= half(0.5) && (!appliedMotion || motionConf <= half(0.25))) {
+        if (max(staticW, pdStaticW) <= half(0.5) && (!appliedMotion || motionConf <= half(0.25))) {
             effectiveRCAS *= (half(1.0) - half(0.85) * haloSuppressW) * (half(1.0) - vtBorderCorruptW);
         }
         y = previewApplyLumaRCAS(
             y, saturate(y + (rN - rC)), saturate(y + (rS - rC)),
             saturate(y + (rE - rC)), saturate(y + (rW - rC)), effectiveRCAS);
     }
-    if (hdr10Deband && !preDetailHDRDeband && hdrMode >= 1u && !windowAA && vtBorderCorruptW < half(0.01)) {
+    if (hdr10Deband && !preDetailHDRDeband && hdrMode >= 1u && !windowAA
+        && vtBorderCorruptW < half(0.01) && pdStaticW < half(0.5)) {
         half rawOutY = clamp(fma(y, half(219.0 / 255.0), half(16.0 / 255.0)), half(16.0 / 255.0), half(235.0 / 255.0));
         rawOutY = debandHDR10Luma(lowMidTex, uv, px, src.clampRect, rawOutY);
         y = saturate(previewNv12Luma(rawOutY));

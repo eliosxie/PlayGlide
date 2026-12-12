@@ -299,7 +299,7 @@ static inline uint staticContrastAnchorKind(
     const float2 dirs[4] = {
         float2(1.0f, 0.0f), float2(-1.0f, 0.0f), float2(0.0f, 1.0f), float2(0.0f, -1.0f)
     };
-    const float dists[6] = { 1.0f, 2.5f, 4.5f, 6.5f, 8.5f, 10.5f };
+    const float dists[7] = { 1.0f, 2.5f, 4.5f, 6.5f, 8.5f, 10.5f, 12.5f };
     bool alive[4] = { false, false, false, false };
     half prevY[4] = { centerY, centerY, centerY, centerY };
     half2 prevC[4] = { centerC, centerC, centerC, centerC };
@@ -360,7 +360,7 @@ static inline uint staticContrastAnchorKind(
     if (adjStatic < 2) return 0u;
     if (hitChroma) return 2u;
     if (hitLuma) return 1u;
-    for (int s = 1; s < 6; ++s) {
+    for (int s = 1; s < 7; ++s) {
         bool anyAlive = false;
         bool stepHitLuma = false;
         float dist = dists[s];
@@ -426,6 +426,39 @@ static inline uint staticContrastAnchorKind(
         }
         if (stepHitLuma) return 1u;
         if (!anyAlive) break;
+    }
+    // Isotropic 8-directional diagonal fallback (Kong & Rosenfeld, CVGIP 1989): only runs when >= 2
+    // cardinal rays terminated on a moving boundary (curved/circular HUD icon diagonal quadrants).
+    // Flat slabs and straight edges (deadCardinals <= 1) exit immediately with zero extra fetches.
+    int deadCardinals = (alive[0] ? 0 : 1) + (alive[1] ? 0 : 1) + (alive[2] ? 0 : 1) + (alive[3] ? 0 : 1);
+    if (deadCardinals < 2) return 0u;
+    const float2 diagDirs[4] = {
+        float2(0.70710678f, 0.70710678f), float2(-0.70710678f, 0.70710678f),
+        float2(0.70710678f, -0.70710678f), float2(-0.70710678f, -0.70710678f)
+    };
+    const float diagDists[5] = { 1.5f, 3.5f, 5.5f, 8.0f, 10.5f };
+    bool dAlive[4] = { true, true, true, true };
+    half dPrevY[4] = { centerY, centerY, centerY, centerY };
+    for (int s = 0; s < 5; ++s) {
+        bool dAnyAlive = false;
+        float dist = diagDists[s];
+        for (int d = 0; d < 4; ++d) {
+            if (!dAlive[d]) continue;
+            float2 p = uv + diagDirs[d] * (dist * lowStep);
+            half ya = saturate(nv12Luma(lowA.sample(linearSampler, p).r));
+            half yb = saturate(nv12Luma(lowB.sample(linearSampler, p).r));
+            if (abs(ya - yb) < half(0.015)) {
+                half sm = (ya + yb) * half(0.5);
+                if (abs(sm - centerY) >= half(0.10) && (s == 0 || abs(sm - dPrevY[d]) >= half(0.05))) {
+                    return 1u;
+                }
+                dPrevY[d] = sm;
+                dAnyAlive = true;
+            } else {
+                dAlive[d] = false;
+            }
+        }
+        if (!dAnyAlive) break;
     }
     return 0u;
 }
@@ -664,16 +697,20 @@ static inline bool lkStep(
     rv += dvTex * (stepUV / max(motionScaleXY, float2(1e-7f)));
     return true;
 }
-// Precomputes per-pixel static HUD contrast anchors once per downscaled frame (`r8Unorm` 3-bit mask:
-// bit 0 = static contrast anchor, bit 1 = strict dY/dC < 0.014 for nearStaticHUD, bit 2 = chromatic
-// BT.2100-2 RGB contrast edge anchor), eliminating up to 14x redundant ray-marches per pixel inside
-// `selectMotion` (-41% GPU time, bit-exact).
+// Precomputes per-pixel static HUD contrast anchors once per downscaled frame (`rgba8Unorm` / `r8Unorm`:
+// .r bits 0..3 = luma/any/chroma static contrast anchor + multi-frame persistent HUD stripped by Pre-VT;
+// when Pre-VT runs, `stampPorterDuffAnchor` additionally packs .r bit 4 = Porter-Duff translucent/border
+// valid, .r bits 5..7 = 3-bit transmittance m = 1 - alpha (or bit 5 = 32u with bit 4 == 0 for native-4K
+// static thin-border lock fallback inside dilatedMask), and .gba = 0.5 * (cleanA + cleanB)),
+// eliminating up to 14x redundant ray-marches per pixel inside `selectMotion` (-41% GPU time, bit-exact).
 kernel void buildStaticAnchorMap(
     texture2d<half, access::sample> lowA [[texture(0)]],
     texture2d<half, access::sample> lowAChroma [[texture(1)]],
     texture2d<half, access::sample> lowB [[texture(2)]],
     texture2d<half, access::sample> lowBChroma [[texture(3)]],
     texture2d<half, access::write> anchorOut [[texture(4)]],
+    texture2d<half, access::sample> prevPersist [[texture(5)]],
+    constant uint &persistMinAge [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     uint w = anchorOut.get_width(), h = anchorOut.get_height();
@@ -695,6 +732,10 @@ kernel void buildStaticAnchorMap(
                     * half(255.0 / 224.0);
                 if (max(dC.x, dC.y) < half(0.014)) {
                     bits |= 2u;
+                    if (persistMinAge < 256u) {
+                        uint age = uint(fma(float(prevPersist.sample(nearestSampler, uv).r), 255.0f, 0.5f));
+                        if (age >= persistMinAge) bits |= 8u;
+                    }
                 }
             }
         }
@@ -735,6 +776,7 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
     bool subpixelMVRefine = (motionFlags & 2048u) != 0u;
     bool hd1080SharpnessRescue = (motionFlags & 4096u) != 0u;
     bool chromaStaticAnchor = (motionFlags & 16384u) != 0u;
+    bool preVTActive = (motionFlags & 32768u) != 0u;
     bool lowStatic = false;
     if (selectUseSpec ? selectSpecRestoreStatic : (weights.y > 0.5f)) {
         half3 la = lowBlur(lowA, lowAChroma, uv, hdrMode);
@@ -780,7 +822,12 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
         half lmY = sampleMid ? lowMid.sample(linearSampler, uv).r : lowMid.read(gid).r;
         half laY = lowA.sample(linearSampler, uv).r;
         half midDiff = abs(lmY - laY) * half(255.0 / 219.0);
-        bool needsAnchorCheck = midDiff >= half(0.024);
+        // On actively panning frames (720p fast-pan or Pre-VT panning), require precomputed
+        // static-contrast anchor verification on all lowStatic candidates (1 L1 read, skipping
+        // 4 neighbor gradient fetches) so smooth low-texture moving clouds/skies (MV=0 aperture
+        // problem, midDiff 0.009..0.023 in BT.2100 PQ) never false-lock as blocky static islands.
+        bool needsAnchorCheck = (selectUseAnchorMap && (sampleMid || preVTActive))
+            || midDiff >= half(0.024);
         if (!needsAnchorCheck && maxLocalMV >= 1.25f) {
             if (midDiff >= half(0.010)) {
                 needsAnchorCheck = true;
@@ -793,11 +840,15 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
             }
         }
         bool chromaAnchorHit = false;
+        bool persistentHUD = false;
+        bool hasPDAnchor = false;
         if (needsAnchorCheck) {
             if (selectUseAnchorMap) {
                 uint anchorBits = uint(fma(float(anchorMap.read(gid).r), 255.0f, 0.5f));
                 lowStatic = (anchorBits & 1u) != 0u;
                 chromaAnchorHit = (anchorBits & 4u) != 0u;
+                persistentHUD = (anchorBits & 8u) != 0u;
+                hasPDAnchor = preVTActive && ((anchorBits & 0xf0u) != 0u);
             } else {
                 uint anchorKind = staticContrastAnchorKind(
                     lowA, lowAChroma, lowB, lowBChroma, uv, lowStep, chromaStaticAnchor);
@@ -805,11 +856,17 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
                 chromaAnchorHit = anchorKind == 2u;
             }
         }
+        if (persistentHUD) {
+            // Exact UI/world conservation law: pixels stripped by Pre-VT inpainting (bit 3) are
+            // multi-frame persistent static HUD overlays and must unconditionally restore static lock
+            // on both 720p and 1056p despite 16x16 macroblock MV bleed or bilateral background matches.
+            detailOut.write(half4(half(0.0), half(0.0), half(2.0), half(0.0)), gid);
+            return;
+        }
         if (chromaAnchorHit && chromaStaticAnchor && !centerSmall) {
-            // Saturated low-luma static HUD lacks a strong luma edge for VTMotionEstimationSession to
-            // zero its 16x16 macroblock MV, letting moving background flow bleed into centerV. Require
-            // an actual chromatic-edge static anchor (`chromaAnchorHit`, excluding luma-only boundaries)
-            // plus >= 2 surrounding +/-2 macroblocks carrying moving background flow before locking.
+            // Saturated low-luma HUD icons can suffer 16x16 macroblock MV bleed from surrounding
+            // moving background flow. Require a verified chromatic static anchor plus >= 2
+            // surrounding +/-2 macroblocks carrying moving flow before restoring static lock.
             int movingRing = 0;
             const float2 bgCheck[4] = {
                 float2(2.0f, 0.0f), float2(-2.0f, 0.0f), float2(0.0f, 2.0f), float2(0.0f, -2.0f)
@@ -822,13 +879,19 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
                 }
             }
             if (movingRing >= 2) {
-                detailOut.write(half4(half(0.0), half(0.0), half(2.0), half(0.0)), gid);
+                detailOut.write(
+                    half4(half(0.0), half(0.0), hasPDAnchor ? half(6.0) : half(2.0), half(0.0)), gid);
                 return;
             }
         }
     }
     if (lowStatic && centerSmall) {
-        detailOut.write(half4(half(0.0), half(0.0), half(2.0), half(0.0)), gid);
+        half zOut = half(2.0);
+        if (selectUseAnchorMap && preVTActive
+            && (uint(fma(float(anchorMap.read(gid).r), 255.0f, 0.5f)) & 0xf0u) != 0u) {
+            zOut += half(4.0);
+        }
+        detailOut.write(half4(half(0.0), half(0.0), zOut, half(0.0)), gid);
         return;
     }
     half2 centerFwdRaw = hasForwardMotion
@@ -1622,8 +1685,14 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
     }
     float2 clampedDUV = clamp(bestDUV, float2(-2.0f), float2(2.0f));
     half packedW = bilateralRescued ? (wB + half(4.0)) : (hudDisoccluded ? (wB + half(2.0)) : wB);
+    half packedZ = lowStatic ? (wA + half(2.0)) : wA;
+    if (selectUseAnchorMap && preVTActive) {
+        if ((uint(fma(float(anchorMap.read(gid).r), 255.0f, 0.5f)) & 0xf0u) != 0u) {
+            packedZ += half(4.0);
+        }
+    }
     detailOut.write(
-        half4(half(clampedDUV.x), half(clampedDUV.y), lowStatic ? (wA + half(2.0)) : wA, packedW),
+        half4(half(clampedDUV.x), half(clampedDUV.y), packedZ, packedW),
         gid);
 }
 // A pixel that is unchanged in both native sources and in their blurred downscaled copies keeps the
@@ -1716,7 +1785,6 @@ kernel void merge(texture2d<half, access::sample> a [[texture(0)]],
     bool haloSuppress = (qualityFlags & 2048u) != 0u;
     bool bilateralFlowRescue = (qualityFlags & 4096u) != 0u;
     bool vtBorderGuard = (qualityFlags & 8192u) != 0u;
-    bool chromaStaticAnchor = (qualityFlags & 32768u) != 0u;
     float2 lowChromaOffset = identityLow ? 0.5f * (offsets.xy + offsets.zw) : float2(0.0f);
     half4 md = half4(0.0);
     bool lowStatic = false;
@@ -1724,6 +1792,7 @@ kernel void merge(texture2d<half, access::sample> a [[texture(0)]],
     bool hudDisocc = false;
     if (hasMotion) {
         md = motionDetail.sample(nearestSampler, uv);
+        if (md.z >= half(3.5)) md.z -= half(4.0);
         lowStatic = md.z >= half(1.5);
         if (lowStatic) md.z -= half(2.0);
         bilateralRescue = md.w >= half(3.5);
@@ -2010,6 +2079,7 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
     bool hudDisocc = false;
     if (hasMotion) {
         md = motionDetail.sample(nearestSampler, uvCenter);
+        if (md.z >= half(3.5)) md.z -= half(4.0);
         lowStatic = md.z >= half(1.5);
         if (lowStatic) md.z -= half(2.0);
         bilateralRescue = md.w >= half(3.5);
@@ -2551,4 +2621,638 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
         outChroma = mix(outChroma, mix(caUV, cbUV, tHalf), min(half(1.0), staticWeightSum * half(0.25)));
     }
     outUV.write(half4(outChroma, half(0.0), half(0.0)), gid);
+}
+
+// ============================================================================
+// Universal Pre-VT Static HUD Separation, Dekel Gradient Persistence & Pull-Push
+// (Porter & Duff SIGGRAPH 1984 / Canny TPAMI 1986 / Burt & Adelson 1983 /
+//  Kraus & Strengert Eurographics 2007 / Dekel et al. CVPR 2017 / AMD FSR 3 UI separation)
+// Removes multi-frame persistent opaque and semi-transparent HUD overlays from 1056p and
+// 720p panning VT inputs so Apple VT interpolates unobstructed world motion without HUD
+// ghosts or dark outline haze, then the 4K pass restores crisp opaque HUD via static lock
+// and semi-transparent HUD rings/borders via native 4K-sharp Porter-Duff reconstruction.
+// ============================================================================
+
+kernel void updateHUDPersistMap(
+    texture2d<half, access::read> lowA [[texture(0)]],
+    texture2d<half, access::sample> lowAChroma [[texture(1)]],
+    texture2d<half, access::read> lowB [[texture(2)]],
+    texture2d<half, access::sample> lowBChroma [[texture(3)]],
+    texture2d<half, access::read> anchorMap [[texture(4)]],
+    texture2d<half, access::read> prevPersist [[texture(5)]],
+    texture2d<half, access::write> nextPersist [[texture(6)]],
+    constant uint &sceneMoving [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = nextPersist.get_width(), h = nextPersist.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float2 uv = (float2(gid) + 0.5f) / float2(w, h);
+    half4 prev = ((sceneMoving & 2u) != 0u) ? half4(0.0) : prevPersist.read(gid);
+    uint prevOpq = uint(fma(float(prev.r), 255.0f, 0.5f));
+    uint prevEdg = uint(fma(float(prev.g), 255.0f, 0.5f));
+
+    half yA = saturate(nv12Luma(lowA.read(gid).r));
+    half yB = saturate(nv12Luma(lowB.read(gid).r));
+    half2 cA = lowAChroma.sample(linearSampler, uv).rg;
+    half2 cB = lowBChroma.sample(linearSampler, uv).rg;
+    half2 dC = abs(cA - cB) * half(255.0 / 224.0);
+    uint aBits = uint(fma(float(anchorMap.read(gid).r), 255.0f, 0.5f));
+    uint outOpq = 0u;
+    half outRefY = half(0.0);
+    // Reference-anchored opaque persistence: lock initial luma refY (.b) at age 1 and reject
+    // cumulative drift >= 0.012 across frames so slowly drifting 3D foreground silhouettes cannot
+    // random-walk to minAge while bit-exact 2D HUD overlays persist indefinitely.
+    if (abs(yA - yB) < half(0.012) && max(dC.x, dC.y) < half(0.016) && (aBits & 2u) != 0u) {
+        if (prevOpq == 0u) {
+            outOpq = ((sceneMoving & 1u) != 0u) ? 1u : 0u;
+            outRefY = (outOpq > 0u) ? yB : half(0.0);
+        } else if (abs(yB - prev.b) < half(0.012)) {
+            outOpq = ((sceneMoving & 1u) != 0u) ? min(255u, prevOpq + 1u) : prevOpq;
+            outRefY = prev.b;
+        }
+    }
+
+    // Dekel et al. (CVPR 2017 §3.1) persistent static spatial gradient for semi-transparent overlays,
+    // anchored to initial gradient angle (.a) so rotating 3D foreground contours cannot random-walk.
+    uint xm = (gid.x > 0u) ? gid.x - 1u : 0u;
+    uint xp = (gid.x + 1u < w) ? gid.x + 1u : w - 1u;
+    uint ym = (gid.y > 0u) ? gid.y - 1u : 0u;
+    uint yp = (gid.y + 1u < h) ? gid.y + 1u : h - 1u;
+    half2 gA = half2(
+        saturate(nv12Luma(lowA.read(uint2(xp, gid.y)).r)) - saturate(nv12Luma(lowA.read(uint2(xm, gid.y)).r)),
+        saturate(nv12Luma(lowA.read(uint2(gid.x, yp)).r)) - saturate(nv12Luma(lowA.read(uint2(gid.x, ym)).r))
+    ) * half(0.5);
+    half2 gB = half2(
+        saturate(nv12Luma(lowB.read(uint2(xp, gid.y)).r)) - saturate(nv12Luma(lowB.read(uint2(xm, gid.y)).r)),
+        saturate(nv12Luma(lowB.read(uint2(gid.x, yp)).r)) - saturate(nv12Luma(lowB.read(uint2(gid.x, ym)).r))
+    ) * half(0.5);
+    float mA = length(float2(gA));
+    float mB = length(float2(gB));
+    // Polarity-invariant axial gradient orientation persistence (Dekel et al. CVPR 2017 §3.1;
+    // Bigun & Granlund ICCV 1987; Freeman & Adelson TPAMI 1991): for I = a*H + (1-a)*B, the edge
+    // term (H - B) * grad(a) reverses sign (cos = -1) and varies widely in magnitude as moving
+    // background B(t) sweeps across border luminance H (e.g. shadow <-> sky behind a dark-gray
+    // ring), while its unoriented axial normal (|cos| >= 0.88) stays locked to the static HUD contour.
+    float cosSim = abs(dot(float2(gA), float2(gB))) / (mA * mB + 1e-6f);
+    uint outEdg = 0u;
+    half outRefAng = half(0.0);
+    if (mA >= 0.009f && mB >= 0.009f && cosSim >= 0.88f) {
+        if (prevEdg == 0u) {
+            outEdg = ((sceneMoving & 1u) != 0u) ? 1u : 0u;
+            if (outEdg > 0u) {
+                float angB = atan2(float(gB.y), float(gB.x));
+                outRefAng = half(angB * (1.0f / (2.0f * M_PI_F)) + 0.5f);
+            }
+        } else {
+            float refRad = (float(prev.a) - 0.5f) * (2.0f * M_PI_F);
+            float refCos = abs(dot(float2(gB) / mB, float2(cos(refRad), sin(refRad))));
+            if (refCos >= 0.88f) {
+                outEdg = ((sceneMoving & 1u) != 0u) ? min(255u, prevEdg + 1u) : prevEdg;
+                outRefAng = prev.a;
+            }
+        }
+    }
+    nextPersist.write(
+        half4(half(outOpq) * half(1.0 / 255.0), half(outEdg) * half(1.0 / 255.0), outRefY, outRefAng), gid);
+}
+
+// 4x4 max-pool onto a 1/4-resolution tile grid combining:
+//  (1) opaque persistent HUD tile density (`opqCount >= 2` at 720p / `>= 3` at 1056p rejects single-pixel
+//      tangent noise), and
+//  (2) BT.2100 chroma-aware directional static gradients (posX, negX, posY, negY) for the Stroke Width
+//      Transform opposing-polarity invariant (Epshtein et al. CVPR 2010 / Wang et al. IEEE ICME 2006),
+//      separating bounded 2D HUD graphics from one-sided 3D foreground silhouettes.
+kernel void poolPersistOpaque4x(
+    texture2d<half, access::sample> persistMap [[texture(0)]],
+    texture2d<half, access::read> lowALuma [[texture(1)]],
+    texture2d<half, access::sample> lowAChroma [[texture(2)]],
+    texture2d<half, access::read> lowBLuma [[texture(3)]],
+    texture2d<half, access::sample> lowBChroma [[texture(4)]],
+    texture2d<half, access::write> opqZoneOut [[texture(5)]],
+    texture2d<half, access::write> gradZoneOut [[texture(6)]],
+    constant uint &minAge [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint ow = opqZoneOut.get_width(), oh = opqZoneOut.get_height();
+    if (gid.x >= ow || gid.y >= oh) return;
+    uint lw = lowALuma.get_width(), lh = lowALuma.get_height();
+    float2 invL = 1.0f / float2(lw, lh);
+    float2 pStep = 1.0f / float2(persistMap.get_width(), persistMap.get_height());
+    bool subPersist = lw < persistMap.get_width();
+    uint x0 = gid.x * 4u, y0 = gid.y * 4u;
+
+    uint opqCount = 0u;
+    half maxPX = half(0.0), maxNX = half(0.0), maxPY = half(0.0), maxNY = half(0.0);
+    half sumAbsX = half(0.0), sumAbsY = half(0.0);
+    for (uint dy = 0u; dy < 4u; ++dy) {
+        uint ny = min(y0 + dy, lh - 1u);
+        uint ym = (ny > 0u) ? ny - 1u : 0u;
+        uint yp = (ny + 1u < lh) ? ny + 1u : lh - 1u;
+        for (uint dx = 0u; dx < 4u; ++dx) {
+            uint nx = min(x0 + dx, lw - 1u);
+            float2 uv = (float2(nx, ny) + 0.5f) * invL;
+            half pVal = persistMap.sample(nearestSampler, uv).r;
+            if (subPersist) {
+                pVal = max(pVal, persistMap.sample(nearestSampler, uv + float2(0.5f * pStep.x, 0.0f)).r);
+                pVal = max(pVal, persistMap.sample(nearestSampler, uv + float2(0.0f, 0.5f * pStep.y)).r);
+            }
+            uint opq = uint(fma(float(pVal), 255.0f, 0.5f));
+            if (opq >= minAge) {
+                opqCount += 1u;
+            }
+            half yA = saturate(nv12Luma(lowALuma.read(uint2(nx, ny)).r));
+            half yB = saturate(nv12Luma(lowBLuma.read(uint2(nx, ny)).r));
+            if (abs(yA - yB) >= half(0.015)) continue;
+            half2 cA = lowAChroma.sample(linearSampler, uv).rg;
+            half2 cB = lowBChroma.sample(linearSampler, uv).rg;
+            half2 dC = abs(cA - cB) * half(255.0 / 224.0);
+            if (max(dC.x, dC.y) >= half(0.018)) continue;
+
+            uint xm = (nx > 0u) ? nx - 1u : 0u;
+            uint xp = (nx + 1u < lw) ? nx + 1u : lw - 1u;
+            half yAE = saturate(nv12Luma(lowALuma.read(uint2(xp, ny)).r));
+            half yAW = saturate(nv12Luma(lowALuma.read(uint2(xm, ny)).r));
+            half yAS = saturate(nv12Luma(lowALuma.read(uint2(nx, yp)).r));
+            half yAN = saturate(nv12Luma(lowALuma.read(uint2(nx, ym)).r));
+            half yBE = saturate(nv12Luma(lowBLuma.read(uint2(xp, ny)).r));
+            half yBW = saturate(nv12Luma(lowBLuma.read(uint2(xm, ny)).r));
+            half yBS = saturate(nv12Luma(lowBLuma.read(uint2(nx, yp)).r));
+            half yBN = saturate(nv12Luma(lowBLuma.read(uint2(nx, ym)).r));
+            half gAx = (yAE - yAW) * half(0.5);
+            half gAy = (yAS - yAN) * half(0.5);
+            half gBx = (yBE - yBW) * half(0.5);
+            half gBy = (yBS - yBN) * half(0.5);
+            half pxAbsX = half(0.0), pxAbsY = half(0.0);
+            if (abs(gAx - gBx) < half(0.018) && abs(gAy - gBy) < half(0.018)) {
+                half gx = (gAx + gBx) * half(0.5);
+                half gy = (gAy + gBy) * half(0.5);
+                maxPX = max(maxPX, max(gx, half(0.0)));
+                maxNX = max(maxNX, max(-gx, half(0.0)));
+                maxPY = max(maxPY, max(gy, half(0.0)));
+                maxNY = max(maxNY, max(-gy, half(0.0)));
+                pxAbsX = abs(gx);
+                pxAbsY = abs(gy);
+            }
+            // Chroma-aware BT.2100 R/B channel static gradients preserve saturated dark-on-dark
+            // chromatic HUD icons (e.g. red wanted stars over dark night sky).
+            half2 sat = abs(cA - half2(half(128.0 / 255.0))) * half(255.0 / 224.0);
+            if (max(sat.x, sat.y) >= half(0.04)) {
+                float2 uvE = (float2(xp, ny) + 0.5f) * invL;
+                float2 uvW = (float2(xm, ny) + 0.5f) * invL;
+                float2 uvS = (float2(nx, yp) + 0.5f) * invL;
+                float2 uvN = (float2(nx, ym) + 0.5f) * invL;
+                half2 cAE = (lowAChroma.sample(linearSampler, uvE).rg - half2(half(128.0 / 255.0))) * half(255.0 / 224.0);
+                half2 cAW = (lowAChroma.sample(linearSampler, uvW).rg - half2(half(128.0 / 255.0))) * half(255.0 / 224.0);
+                half2 cAS = (lowAChroma.sample(linearSampler, uvS).rg - half2(half(128.0 / 255.0))) * half(255.0 / 224.0);
+                half2 cAN = (lowAChroma.sample(linearSampler, uvN).rg - half2(half(128.0 / 255.0))) * half(255.0 / 224.0);
+                half2 cBE = (lowBChroma.sample(linearSampler, uvE).rg - half2(half(128.0 / 255.0))) * half(255.0 / 224.0);
+                half2 cBW = (lowBChroma.sample(linearSampler, uvW).rg - half2(half(128.0 / 255.0))) * half(255.0 / 224.0);
+                half2 cBS = (lowBChroma.sample(linearSampler, uvS).rg - half2(half(128.0 / 255.0))) * half(255.0 / 224.0);
+                half2 cBN = (lowBChroma.sample(linearSampler, uvN).rg - half2(half(128.0 / 255.0))) * half(255.0 / 224.0);
+                half gRAx = ((yAE + half(1.4746) * cAE.y) - (yAW + half(1.4746) * cAW.y)) * half(0.5);
+                half gRAy = ((yAS + half(1.4746) * cAS.y) - (yAN + half(1.4746) * cAN.y)) * half(0.5);
+                half gRBx = ((yBE + half(1.4746) * cBE.y) - (yBW + half(1.4746) * cBW.y)) * half(0.5);
+                half gRBy = ((yBS + half(1.4746) * cBS.y) - (yBN + half(1.4746) * cBN.y)) * half(0.5);
+                if (abs(gRAx - gRBx) < half(0.018) && abs(gRAy - gRBy) < half(0.018)) {
+                    half gx = (gRAx + gRBx) * half(0.5);
+                    half gy = (gRAy + gRBy) * half(0.5);
+                    maxPX = max(maxPX, max(gx, half(0.0)));
+                    maxNX = max(maxNX, max(-gx, half(0.0)));
+                    maxPY = max(maxPY, max(gy, half(0.0)));
+                    maxNY = max(maxNY, max(-gy, half(0.0)));
+                    pxAbsX = max(pxAbsX, abs(gx));
+                    pxAbsY = max(pxAbsY, abs(gy));
+                }
+                half gBAx = ((yAE + half(1.8814) * cAE.x) - (yAW + half(1.8814) * cAW.x)) * half(0.5);
+                half gBAy = ((yAS + half(1.8814) * cAS.x) - (yAN + half(1.8814) * cAN.x)) * half(0.5);
+                half gBBx = ((yBE + half(1.8814) * cBE.x) - (yBW + half(1.8814) * cBW.x)) * half(0.5);
+                half gBBy = ((yBS + half(1.8814) * cBS.x) - (yBN + half(1.8814) * cBN.x)) * half(0.5);
+                if (abs(gBAx - gBBx) < half(0.018) && abs(gBAy - gBBy) < half(0.018)) {
+                    half gx = (gBAx + gBBx) * half(0.5);
+                    half gy = (gBAy + gBBy) * half(0.5);
+                    maxPX = max(maxPX, max(gx, half(0.0)));
+                    maxNX = max(maxNX, max(-gx, half(0.0)));
+                    maxPY = max(maxPY, max(gy, half(0.0)));
+                    maxNY = max(maxNY, max(-gy, half(0.0)));
+                    pxAbsX = max(pxAbsX, abs(gx));
+                    pxAbsY = max(pxAbsY, abs(gy));
+                }
+            }
+            sumAbsX += pxAbsX;
+            sumAbsY += pxAbsY;
+        }
+    }
+    // Dominant-axis structure-tensor suppression (Bigun & Granlund 1987 / Epshtein et al. CVPR 2010):
+    // reject tangential raster-staircase gradients on gently curved 3D silhouettes (e.g. cap/helmet dome
+    // apex where |gX| < 0.5 |gY|) while preserving orthogonal and 45-degree 2D HUD strokes.
+    if (sumAbsX < half(0.5) * sumAbsY) {
+        maxPX = half(0.0);
+        maxNX = half(0.0);
+    }
+    if (sumAbsY < half(0.5) * sumAbsX) {
+        maxPY = half(0.0);
+        maxNY = half(0.0);
+    }
+    uint minCount = (lw <= 1280u) ? 2u : 3u;
+    opqZoneOut.write(half4((opqCount >= minCount) ? half(1.0) : half(0.0), half(0.0), half(0.0), half(0.0)), gid);
+    gradZoneOut.write(saturate(half4(maxPX, maxNX, maxPY, maxNY)), gid);
+}
+
+// Separable 1D horizontal max-dilation of directional static gradients (posX, negX, posY, negY).
+kernel void dilateGradH1D(
+    texture2d<half, access::read> srcGrad [[texture(0)]],
+    texture2d<half, access::write> dstGrad [[texture(1)]],
+    constant int4 &params [[buffer(0)]], // x=dx, y=dy, z=rGrad
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = dstGrad.get_width(), h = dstGrad.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    int ix = int(gid.x), iy = int(gid.y);
+    int r = params.z;
+    half4 acc = half4(0.0);
+    for (int k = -r; k <= r; ++k) {
+        uint2 p = uint2(clamp(ix + k * params.x, 0, int(w) - 1), clamp(iy + k * params.y, 0, int(h) - 1));
+        acc = max(acc, srcGrad.read(p));
+    }
+    dstGrad.write(acc, gid);
+}
+
+// Fused vertical gradient dilation + SWT opposing-polarity Canny strong-seed gate (Epshtein et al.
+// CVPR 2010 / Canny TPAMI 1986): gates opaque persistent HUD seeds BEFORE hysteresis dilation so
+// verified 2D HUD graphics (oppGrad >= 0.045; real HUD 0.151..0.252) expand cleanly to their outer
+// translucent rings/borders while one-sided 3D foreground silhouettes (cap/head <= 0.015) yield 0.
+kernel void gateOpqSeedsByGradV(
+    texture2d<half, access::read> srcGradH [[texture(0)]],
+    texture2d<half, access::read> srcOpqRaw [[texture(1)]],
+    texture2d<half, access::write> dstOpqSeed [[texture(2)]],
+    constant int4 &params [[buffer(0)]], // x=dx, y=dy, z=rGrad
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = dstOpqSeed.get_width(), h = dstOpqSeed.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    if (srcOpqRaw.read(gid).r < half(0.5)) {
+        dstOpqSeed.write(half4(half(0.0)), gid);
+        return;
+    }
+    int ix = int(gid.x), iy = int(gid.y);
+    int r = params.z;
+    half4 acc = half4(0.0);
+    for (int k = -r; k <= r; ++k) {
+        uint2 p = uint2(clamp(ix + k * params.x, 0, int(w) - 1), clamp(iy + k * params.y, 0, int(h) - 1));
+        acc = max(acc, srcGradH.read(p));
+    }
+    half oppGrad = max(min(acc.x, acc.y), min(acc.z, acc.w));
+    dstOpqSeed.write(half4((oppGrad >= half(0.045)) ? half(1.0) : half(0.0), half(0.0), half(0.0), half(0.0)), gid);
+}
+
+// Separable 1D binary mask dilation (O(2r) instead of O(r^2)): used both for the 1/4-res Canny hysteresis
+// anchor zone (r=2 -> +/-8..12 px) and for Pre-VT HUD outline/ring margin dilation (r=2 720p, r=3 1056p).
+kernel void dilateMask1D(
+    texture2d<half, access::read> srcMask [[texture(0)]],
+    texture2d<half, access::write> dstMask [[texture(1)]],
+    constant int4 &params [[buffer(0)]], // x=dx, y=dy, z=radius
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = dstMask.get_width(), h = dstMask.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    int ix = int(gid.x), iy = int(gid.y);
+    int r = params.z;
+    half acc = half(0.0);
+    for (int k = -r; k <= r; ++k) {
+        int nx = clamp(ix + k * params.x, 0, int(w) - 1);
+        int ny = clamp(iy + k * params.y, 0, int(h) - 1);
+        if (srcMask.read(uint2(nx, ny)).r > half(0.5)) {
+            acc = half(1.0);
+            break;
+        }
+    }
+    dstMask.write(half4(acc, half(0.0), half(0.0), half(0.0)), gid);
+}
+
+kernel void buildHUDInpaintMask(
+    texture2d<half, access::sample> refALuma [[texture(0)]],
+    texture2d<half, access::sample> refAChroma [[texture(1)]],
+    texture2d<half, access::sample> refBLuma [[texture(2)]],
+    texture2d<half, access::sample> refBChroma [[texture(3)]],
+    texture2d<half, access::sample> persistMap [[texture(4)]],
+    texture2d<half, access::sample> opqAnchorZone [[texture(5)]],
+    texture2d<half, access::write> maskOut [[texture(6)]],
+    constant uint &minAge [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = maskOut.get_width(), h = maskOut.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float2 uv = (float2(gid) + 0.5f) / float2(w, h);
+    if (opqAnchorZone.sample(nearestSampler, uv).r < half(0.5)) {
+        maskOut.write(half4(half(0.0)), gid);
+        return;
+    }
+    float2 pStep = 1.0f / float2(persistMap.get_width(), persistMap.get_height());
+    // Sample the full 3x3 persistMap-resolution sub-footprint when building a coarser (e.g. 720p)
+    // Pre-VT mask and test 0-frame instant-exit at persistMap resolution (refALuma/refBLuma) so
+    // 2px 4K static HUD borders are not diluted by adjacent moving background inside a 3x3 4K texel,
+    // while both opaque and translucent edges drop out immediately in 0 frames when a HUD hides.
+    const float2 offs[9] = {
+        float2(0.0f, 0.0f),
+        float2(-0.5f * pStep.x, 0.0f), float2( 0.5f * pStep.x, 0.0f),
+        float2(0.0f, -0.5f * pStep.y), float2(0.0f,  0.5f * pStep.y),
+        float2(-0.5f * pStep.x, -0.5f * pStep.y), float2( 0.5f * pStep.x, -0.5f * pStep.y),
+        float2(-0.5f * pStep.x,  0.5f * pStep.y), float2( 0.5f * pStep.x,  0.5f * pStep.y)
+    };
+    int count = (w < persistMap.get_width()) ? 9 : 1;
+    bool hit = false;
+    float2 refStep = 1.0f / float2(refBLuma.get_width(), refBLuma.get_height());
+    for (int k = 0; k < count; ++k) {
+        float2 suv = uv + offs[k];
+        half4 p = persistMap.sample(nearestSampler, suv);
+        uint opqAge = uint(fma(float(p.r), 255.0f, 0.5f));
+        uint edgAge = uint(fma(float(p.g), 255.0f, 0.5f));
+        if (edgAge >= minAge) {
+            float2 rCenter = (floor(suv * float2(refBLuma.get_width(), refBLuma.get_height())) + 0.5f) * refStep;
+            half gx = (saturate(nv12Luma(refBLuma.sample(nearestSampler, rCenter + float2(refStep.x, 0.0f)).r))
+                     - saturate(nv12Luma(refBLuma.sample(nearestSampler, rCenter - float2(refStep.x, 0.0f)).r))) * half(0.5);
+            half gy = (saturate(nv12Luma(refBLuma.sample(nearestSampler, rCenter + float2(0.0f, refStep.y)).r))
+                     - saturate(nv12Luma(refBLuma.sample(nearestSampler, rCenter - float2(0.0f, refStep.y)).r))) * half(0.5);
+            float mB = length(float2(gx, gy));
+            if (mB >= 0.009f) {
+                float refRad = (float(p.a) - 0.5f) * (2.0f * M_PI_F);
+                float refCos = abs(dot(float2(gx, gy) / mB, float2(cos(refRad), sin(refRad))));
+                if (refCos >= 0.85f) {
+                    hit = true;
+                    break;
+                }
+            }
+        }
+        if (opqAge >= minAge) {
+            half yA = saturate(nv12Luma(refALuma.sample(nearestSampler, suv).r));
+            half yB = saturate(nv12Luma(refBLuma.sample(nearestSampler, suv).r));
+            if (abs(yA - yB) < half(0.016)) {
+                half2 cA = refAChroma.sample(linearSampler, suv).rg;
+                half2 cB = refBChroma.sample(linearSampler, suv).rg;
+                half2 dC = abs(cA - cB) * half(255.0 / 224.0);
+                if (max(dC.x, dC.y) < half(0.018)) {
+                    hit = true;
+                    break;
+                }
+            }
+        }
+    }
+    maskOut.write(half4(hit ? half(1.0) : half(0.0), half(0.0), half(0.0), half(0.0)), gid);
+}
+
+// Seeds premultiplied Pull-Push directly at half-res L1 (w/2 x h/2) from 2x2 luma + 1x1 4:2:0 chroma,
+// eliminating full-res L0 rgba8Unorm allocation & ~64 MB/frame VRAM traffic (Kraus & Strengert 2007 §3.2).
+kernel void seedHUDInpaintL1(
+    texture2d<half, access::read> lowALuma [[texture(0)]],
+    texture2d<half, access::read> lowAChroma [[texture(1)]],
+    texture2d<half, access::read> lowBLuma [[texture(2)]],
+    texture2d<half, access::read> lowBChroma [[texture(3)]],
+    texture2d<half, access::read> dilatedMask [[texture(4)]],
+    texture2d<half, access::write> seedAOut [[texture(5)]],
+    texture2d<half, access::write> seedBOut [[texture(6)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint cw = seedAOut.get_width(), ch = seedAOut.get_height();
+    if (gid.x >= cw || gid.y >= ch) return;
+    uint x0 = gid.x * 2u, y0 = gid.y * 2u;
+    half m0 = (dilatedMask.read(uint2(x0, y0)).r > half(0.5)) ? half(0.0) : half(1.0);
+    half m1 = (dilatedMask.read(uint2(x0 + 1u, y0)).r > half(0.5)) ? half(0.0) : half(1.0);
+    half m2 = (dilatedMask.read(uint2(x0, y0 + 1u)).r > half(0.5)) ? half(0.0) : half(1.0);
+    half m3 = (dilatedMask.read(uint2(x0 + 1u, y0 + 1u)).r > half(0.5)) ? half(0.0) : half(1.0);
+    half wSum = m0 + m1 + m2 + m3;
+    if (wSum > half(0.5)) {
+        half invW = half(1.0) / wSum;
+        half yA = (lowALuma.read(uint2(x0, y0)).r * m0
+                 + lowALuma.read(uint2(x0 + 1u, y0)).r * m1
+                 + lowALuma.read(uint2(x0, y0 + 1u)).r * m2
+                 + lowALuma.read(uint2(x0 + 1u, y0 + 1u)).r * m3) * invW;
+        half yB = (lowBLuma.read(uint2(x0, y0)).r * m0
+                 + lowBLuma.read(uint2(x0 + 1u, y0)).r * m1
+                 + lowBLuma.read(uint2(x0, y0 + 1u)).r * m2
+                 + lowBLuma.read(uint2(x0 + 1u, y0 + 1u)).r * m3) * invW;
+        half2 cA = lowAChroma.read(gid).rg;
+        half2 cB = lowBChroma.read(gid).rg;
+        seedAOut.write(half4(yA, cA.x, cA.y, half(1.0)), gid);
+        seedBOut.write(half4(yB, cB.x, cB.y, half(1.0)), gid);
+    } else {
+        seedAOut.write(half4(half(0.0)), gid);
+        seedBOut.write(half4(half(0.0)), gid);
+    }
+}
+
+// Stamps Porter-Duff semi-transparent static HUD / thin border metadata onto `rgba8Unorm` `anchorOut`
+// ONLY when Pre-VT ran on the current pair (~0.04 ms GPU, zero cost when Pre-VT is OFF):
+//   .r bits 0..3 = existing static contrast anchor + persistentHUD bits
+//   .r bit  4    = porterDuffValid (16u: verified translucent ring / thin static border inside dilatedMask)
+//   .r bits 5..7 = 3-bit quantized transmittance m = 1 - alpha in [0, 1] when bit 4 == 1;
+//                  bit 5 (32u, bit 4 == 0) marks dilatedMask fallback for native-4K thin-border lock
+//                  when coarse Pull-Push background bleed rejects the 1056p Porter-Duff sign check.
+//   .gba         = 0.5 * (cleanA + cleanB) in (rawY, Cb, Cr) for native 4K-sharp Porter-Duff reconstruction.
+kernel void stampPorterDuffAnchor(
+    texture2d<half, access::read> lowA [[texture(0)]],
+    texture2d<half, access::sample> lowAChroma [[texture(1)]],
+    texture2d<half, access::read> lowB [[texture(2)]],
+    texture2d<half, access::sample> lowBChroma [[texture(3)]],
+    texture2d<half, access::sample> cleanA [[texture(4)]],
+    texture2d<half, access::sample> cleanAChroma [[texture(5)]],
+    texture2d<half, access::sample> cleanB [[texture(6)]],
+    texture2d<half, access::sample> cleanBChroma [[texture(7)]],
+    texture2d<half, access::sample> dilatedMask [[texture(8)]],
+    texture2d<half, access::read> anchorIn [[texture(9)]],
+    texture2d<half, access::write> anchorOut [[texture(10)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = anchorOut.get_width(), h = anchorOut.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    uint bits = uint(fma(float(anchorIn.read(gid).r), 255.0f, 0.5f));
+    float2 uv = (float2(gid) + 0.5f) / float2(w, h);
+    if ((bits & 8u) != 0u || dilatedMask.sample(nearestSampler, uv).r < half(0.5)) {
+        anchorOut.write(half4(half(bits) * half(1.0 / 255.0), half(0.0), half(0.5), half(0.5)), gid);
+        return;
+    }
+    half rawCleanAY = cleanA.sample(linearSampler, uv).r;
+    half rawCleanBY = cleanB.sample(linearSampler, uv).r;
+    half2 cleanAC = cleanAChroma.sample(linearSampler, uv).rg;
+    half2 cleanBC = cleanBChroma.sample(linearSampler, uv).rg;
+    half avgCleanY = half(0.5) * (rawCleanAY + rawCleanBY);
+    half2 avgCleanC = half(0.5) * (cleanAC + cleanBC);
+
+    half yA = saturate(nv12Luma(lowA.read(gid).r));
+    half yB = saturate(nv12Luma(lowB.read(gid).r));
+    half bA = saturate(nv12Luma(rawCleanAY));
+    half bB = saturate(nv12Luma(rawCleanBY));
+    half dYA = yA - bA;
+    half dYB = yB - bB;
+    half2 cA = lowAChroma.sample(linearSampler, uv).rg;
+    half2 cB = lowBChroma.sample(linearSampler, uv).rg;
+    half2 dCA = (cA - cleanAC) * half(255.0 / 224.0);
+    half2 dCB = (cB - cleanBC) * half(255.0 / 224.0);
+
+    half dI = yB - yA;
+    half dB = bB - bA;
+    bool isStaticThin = abs(dI) < half(0.015)
+        && max(abs(cA.x - cB.x), abs(cA.y - cB.y)) * half(255.0 / 224.0) < half(0.018);
+    bool lumaSameSign = (dYA * dYB > half(0.0)) && (min(abs(dYA), abs(dYB)) >= half(0.014));
+    bool cbSameSign = (dCA.x * dCB.x > half(0.0)) && (min(abs(dCA.x), abs(dCB.x)) >= half(0.018));
+    bool crSameSign = (dCA.y * dCB.y > half(0.0)) && (min(abs(dCA.y), abs(dCB.y)) >= half(0.018));
+    // Porter-Duff physics invariant: |I_B - I_A| = (1 - a)|B_B - B_A| <= |dB| + eps; also accept
+    // strong same-sign persistent offsets (min(|dYA|, |dYB|) >= 0.035) moving in the same temporal
+    // direction as Pull-Push (dI * dB >= 0) when Pull-Push smooths away a narrow shadow beneath a
+    // translucent HUD track (underestimating |dB| relative to true |B_B - B_A|).
+    bool strongPersistentOffset = lumaSameSign
+        && (min(abs(dYA), abs(dYB)) >= half(0.035))
+        && ((dI * dB >= half(0.0)) || abs(dB) < half(0.025));
+    bool attenuated = (abs(dI) <= max(abs(dB) * half(0.92), half(0.015)) + half(0.012))
+        || strongPersistentOffset;
+
+    if (isStaticThin || ((lumaSameSign || cbSameSign || crSameSign) && attenuated)) {
+        float m = 1.0f;
+        if (isStaticThin) {
+            m = 0.0f;
+        } else if (abs(float(dB)) >= 0.025f && (float(dI) * float(dB) >= 0.0f)) {
+            float wSlope = smoothstep(0.025f, 0.055f, abs(float(dB)));
+            float mEst = clamp(float(dI) / float(dB), 0.0f, 1.0f);
+            m = mix(1.0f, mEst, wSlope);
+        }
+        uint mQ = uint(clamp(round(m * 7.0f), 0.0f, 7.0f));
+        bits |= 16u | (mQ << 5);
+    } else {
+        bits |= 32u;
+    }
+    anchorOut.write(half4(half(bits) * half(1.0 / 255.0), avgCleanY, avgCleanC.x, avgCleanC.y), gid);
+}
+
+// Fused A+B Pull-Push downsample (halves dispatch count & barriers across pyramid levels).
+kernel void pullPushDownPair(
+    texture2d<half, access::read> fineA [[texture(0)]],
+    texture2d<half, access::write> coarseA [[texture(1)]],
+    texture2d<half, access::read> fineB [[texture(2)]],
+    texture2d<half, access::write> coarseB [[texture(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint cw = coarseA.get_width(), ch = coarseA.get_height();
+    if (gid.x >= cw || gid.y >= ch) return;
+    uint fw = fineA.get_width(), fh = fineA.get_height();
+    uint x0 = min(gid.x * 2u, fw - 1u), x1 = min(gid.x * 2u + 1u, fw - 1u);
+    uint y0 = min(gid.y * 2u, fh - 1u), y1 = min(gid.y * 2u + 1u, fh - 1u);
+    half4 a0 = fineA.read(uint2(x0, y0));
+    half4 a1 = fineA.read(uint2(x1, y0));
+    half4 a2 = fineA.read(uint2(x0, y1));
+    half4 a3 = fineA.read(uint2(x1, y1));
+    half wA = a0.a + a1.a + a2.a + a3.a;
+    if (wA > half(1e-4)) {
+        coarseA.write(half4((a0.rgb + a1.rgb + a2.rgb + a3.rgb) / wA, half(1.0)), gid);
+    } else {
+        coarseA.write(half4(half(0.0)), gid);
+    }
+    half4 b0 = fineB.read(uint2(x0, y0));
+    half4 b1 = fineB.read(uint2(x1, y0));
+    half4 b2 = fineB.read(uint2(x0, y1));
+    half4 b3 = fineB.read(uint2(x1, y1));
+    half wB = b0.a + b1.a + b2.a + b3.a;
+    if (wB > half(1e-4)) {
+        coarseB.write(half4((b0.rgb + b1.rgb + b2.rgb + b3.rgb) / wB, half(1.0)), gid);
+    } else {
+        coarseB.write(half4(half(0.0)), gid);
+    }
+}
+
+// Fused A+B Pull-Push upsample with exact premultiplied harmonic normalization (c.rgb / c.a).
+kernel void pullPushUpPair(
+    texture2d<half, access::read> fineA [[texture(0)]],
+    texture2d<half, access::sample> coarseA [[texture(1)]],
+    texture2d<half, access::write> outA [[texture(2)]],
+    texture2d<half, access::read> fineB [[texture(3)]],
+    texture2d<half, access::sample> coarseB [[texture(4)]],
+    texture2d<half, access::write> outB [[texture(5)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint fw = outA.get_width(), fh = outA.get_height();
+    if (gid.x >= fw || gid.y >= fh) return;
+    float2 uv = (float2(gid) + 0.5f) / float2(fw, fh);
+    half4 fA = fineA.read(gid);
+    if (fA.a >= half(0.99)) {
+        outA.write(fA, gid);
+    } else {
+        half4 cA = coarseA.sample(linearSampler, uv);
+        outA.write((cA.a > half(1e-4)) ? half4(cA.rgb / cA.a, half(1.0)) : half4(half(0.0)), gid);
+    }
+    half4 fB = fineB.read(gid);
+    if (fB.a >= half(0.99)) {
+        outB.write(fB, gid);
+    } else {
+        half4 cB = coarseB.sample(linearSampler, uv);
+        outB.write((cB.a > half(1e-4)) ? half4(cB.rgb / cB.a, half(1.0)) : half4(half(0.0)), gid);
+    }
+}
+
+// Fused single-pass half-res NV12 finalize for BOTH cleanA & cleanB (writes 2x2 Y + 1x1 UV per thread):
+// ~97% unmasked blocks copy original luma/chroma directly with zero pushedL1 samples!
+kernel void finalizeHUDInpaintPair(
+    texture2d<half, access::read> lowALuma [[texture(0)]],
+    texture2d<half, access::read> lowAChroma [[texture(1)]],
+    texture2d<half, access::read> lowBLuma [[texture(2)]],
+    texture2d<half, access::read> lowBChroma [[texture(3)]],
+    texture2d<half, access::read> dilatedMask [[texture(4)]],
+    texture2d<half, access::sample> pushedA [[texture(5)]],
+    texture2d<half, access::sample> pushedB [[texture(6)]],
+    texture2d<half, access::write> outAY [[texture(7)]],
+    texture2d<half, access::write> outAC [[texture(8)]],
+    texture2d<half, access::write> outBY [[texture(9)]],
+    texture2d<half, access::write> outBC [[texture(10)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint cw = outAC.get_width(), ch = outAC.get_height();
+    if (gid.x >= cw || gid.y >= ch) return;
+    uint x0 = gid.x * 2u, y0 = gid.y * 2u;
+    uint2 p00 = uint2(x0, y0), p10 = uint2(x0 + 1u, y0);
+    uint2 p01 = uint2(x0, y0 + 1u), p11 = uint2(x0 + 1u, y0 + 1u);
+    half m0 = (dilatedMask.read(p00).r > half(0.5)) ? half(0.0) : half(1.0);
+    half m1 = (dilatedMask.read(p10).r > half(0.5)) ? half(0.0) : half(1.0);
+    half m2 = (dilatedMask.read(p01).r > half(0.5)) ? half(0.0) : half(1.0);
+    half m3 = (dilatedMask.read(p11).r > half(0.5)) ? half(0.0) : half(1.0);
+    half wSum = m0 + m1 + m2 + m3;
+    if (wSum >= half(3.99)) {
+        outAY.write(half4(lowALuma.read(p00).r, half(0.0), half(0.0), half(1.0)), p00);
+        outAY.write(half4(lowALuma.read(p10).r, half(0.0), half(0.0), half(1.0)), p10);
+        outAY.write(half4(lowALuma.read(p01).r, half(0.0), half(0.0), half(1.0)), p01);
+        outAY.write(half4(lowALuma.read(p11).r, half(0.0), half(0.0), half(1.0)), p11);
+        outBY.write(half4(lowBLuma.read(p00).r, half(0.0), half(0.0), half(1.0)), p00);
+        outBY.write(half4(lowBLuma.read(p10).r, half(0.0), half(0.0), half(1.0)), p10);
+        outBY.write(half4(lowBLuma.read(p01).r, half(0.0), half(0.0), half(1.0)), p01);
+        outBY.write(half4(lowBLuma.read(p11).r, half(0.0), half(0.0), half(1.0)), p11);
+        half2 cA = lowAChroma.read(gid).rg;
+        half2 cB = lowBChroma.read(gid).rg;
+        outAC.write(half4(cA.x, cA.y, half(0.0), half(1.0)), gid);
+        outBC.write(half4(cB.x, cB.y, half(0.0), half(1.0)), gid);
+        return;
+    }
+    float2 invFull = 1.0f / float2(cw * 2u, ch * 2u);
+    uint2 pts[4] = { p00, p10, p01, p11 };
+    half ms[4] = { m0, m1, m2, m3 };
+    for (int k = 0; k < 4; ++k) {
+        if (ms[k] > half(0.5)) {
+            outAY.write(half4(lowALuma.read(pts[k]).r, half(0.0), half(0.0), half(1.0)), pts[k]);
+            outBY.write(half4(lowBLuma.read(pts[k]).r, half(0.0), half(0.0), half(1.0)), pts[k]);
+        } else {
+            float2 puv = (float2(pts[k]) + 0.5f) * invFull;
+            half4 fA = pushedA.sample(linearSampler, puv);
+            half4 fB = pushedB.sample(linearSampler, puv);
+            half yA = (fA.a > half(1e-4)) ? (fA.r / fA.a) : half(16.0 / 255.0);
+            half yB = (fB.a > half(1e-4)) ? (fB.r / fB.a) : half(16.0 / 255.0);
+            outAY.write(half4(yA, half(0.0), half(0.0), half(1.0)), pts[k]);
+            outBY.write(half4(yB, half(0.0), half(0.0), half(1.0)), pts[k]);
+        }
+    }
+    float2 uvC = (float2(gid) + 0.5f) / float2(cw, ch);
+    half4 cFA = pushedA.sample(linearSampler, uvC);
+    half4 cFB = pushedB.sample(linearSampler, uvC);
+    half2 uvA = (cFA.a > half(1e-4)) ? (cFA.gb / cFA.a) : half2(half(128.0 / 255.0));
+    half2 uvB = (cFB.a > half(1e-4)) ? (cFB.gb / cFB.a) : half2(half(128.0 / 255.0));
+    if (wSum > half(0.5)) {
+        uvA = mix(uvA, lowAChroma.read(gid).rg, wSum * half(0.25));
+        uvB = mix(uvB, lowBChroma.read(gid).rg, wSum * half(0.25));
+    }
+    outAC.write(half4(uvA.x, uvA.y, half(0.0), half(1.0)), gid);
+    outBC.write(half4(uvB.x, uvB.y, half(0.0), half(1.0)), gid);
 }

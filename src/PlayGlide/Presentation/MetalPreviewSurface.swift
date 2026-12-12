@@ -1299,7 +1299,7 @@ final class PreviewImageRenderer {
         qualityFlags |=
             (shaderGatherOpt ? 512 : 0) | (staticContourGuard ? 1024 : 0) | (haloSuppress ? 2048 : 0)
             | (bilateralFlowRescue ? 4096 : 0) | (vtBorderGuard ? 8192 : 0) | (hudDehaloV2 ? 16384 : 0)
-            | (chromaStaticAnchor ? 32768 : 0)
+            | (chromaStaticAnchor ? 32768 : 0) | (recipe.preVTHUDInpaintApplied ? 65536 : 0)
         var uniforms = HybridPreviewUniforms(
             primary: primaryUniforms,
             split: SIMD4<Float>(

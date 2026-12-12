@@ -1623,10 +1623,11 @@ actor FrameProcessor: VideoProcessingStage {
         var useFastFlowScale =
             hybrid.supportsAdaptiveFlowScale && adaptiveFlowScale.isFastScale && !fastPanGuard.isActive
         var preSwitchedFastFlowScale = false
+        var preEstimate: FastPanPreSwitchEstimator.Estimate = .calm
         if !useFastFlowScale && hybrid.supportsAdaptiveFlowScale && !fastPanGuard.isActive
             && adaptiveFlowScalePreSwitchEnabled
         {
-            let preEstimate = fastPanPreSwitch.estimate(
+            preEstimate = fastPanPreSwitch.estimate(
                 previousFrame: previous, previousLow: previousLow1080,
                 currentFrame: current, currentLow: currentLow1080)
             if preEstimate.shouldPreSwitch {
@@ -1634,13 +1635,17 @@ actor FrameProcessor: VideoProcessingStage {
                 preSwitchedFastFlowScale = true
             }
         }
+        let selectPairIDs = (ObjectIdentifier(previousLow1080), ObjectIdentifier(currentLow1080))
         var activePreviousLow = previousLow1080
         var activeCurrentLow = currentLow1080
+        var vtPreviousLow = previousLow1080
+        var vtCurrentLow = currentLow1080
         var activeLowSize = hybrid.low
         var activeVTSession = hybrid.session
         var destinations: [VTFrameProcessorFrame] = []
         let destinationIsHDR10 =
             hybrid.input == hybrid.low && current.pixelBuffer.withUnsafeBuffer { PixelConverter.isHDR10PQ($0) }
+        var preVTHUDInpaintApplied = false
         if useFastFlowScale, let fastSession = hybrid.adaptiveFastSession {
             if let fastPrev = try? hybrid.fastLowFrame(previous, from: previousLow1080),
                 let fastCurr = try? hybrid.fastLowFrame(current, from: currentLow1080),
@@ -1648,6 +1653,18 @@ actor FrameProcessor: VideoProcessingStage {
             {
                 activePreviousLow = fastPrev
                 activeCurrentLow = fastCurr
+                if let cleanPair = hybrid.inpaintLowPair(
+                    previousLow: fastPrev, currentLow: fastCurr,
+                    size: HybridInterpolator.adaptiveFlowScaleSize, selectPairIDs: selectPairIDs,
+                    persistReferencePrevious: previousLow1080, persistReferenceCurrent: currentLow1080)
+                {
+                    vtPreviousLow = cleanPair.previous
+                    vtCurrentLow = cleanPair.current
+                    preVTHUDInpaintApplied = true
+                } else {
+                    vtPreviousLow = fastPrev
+                    vtCurrentLow = fastCurr
+                }
                 activeLowSize = HybridInterpolator.adaptiveFlowScaleSize
                 activeVTSession = fastSession
                 destinations = fastDests
@@ -1657,6 +1674,20 @@ actor FrameProcessor: VideoProcessingStage {
             }
         }
         if !useFastFlowScale {
+            let preEstimatePanOnset =
+                preEstimate.tiles.filter {
+                    $0.psr >= FastPanPreSwitchEstimator.minimumPSR && $0.magNorm >= 0.004
+                }.count >= 2
+            if hybrid.supportsAdaptiveFlowScale && !fastPanGuard.isActive
+                && (hybrid.shouldInpaintBaseLowForPan || preEstimatePanOnset),
+                let cleanPair = hybrid.inpaintLowPair(
+                    previousLow: previousLow1080, currentLow: currentLow1080,
+                    size: hybrid.low, selectPairIDs: selectPairIDs)
+            {
+                vtPreviousLow = cleanPair.previous
+                vtCurrentLow = cleanPair.current
+                preVTHUDInpaintApplied = true
+            }
             destinations = try placements.map {
                 try hybrid.destination(
                     at: $0.time, hdr10PQ: destinationIsHDR10, copyChromaLocationFrom: current.pixelBuffer)
@@ -1665,10 +1696,10 @@ actor FrameProcessor: VideoProcessingStage {
         activePairUsedFastFlowScale = useFastFlowScale
         var previousVT: VTFrameProcessorFrame?
         var currentVT: VTFrameProcessorFrame?
-        activePreviousLow.withUnsafeBuffer {
+        vtPreviousLow.withUnsafeBuffer {
             previousVT = VTFrameProcessorFrame(buffer: $0, presentationTimeStamp: previous.presentationTime)
         }
-        activeCurrentLow.withUnsafeBuffer {
+        vtCurrentLow.withUnsafeBuffer {
             currentVT = VTFrameProcessorFrame(buffer: $0, presentationTimeStamp: current.presentationTime)
         }
         guard let previousVT, let currentVT,
@@ -1747,6 +1778,7 @@ actor FrameProcessor: VideoProcessingStage {
                         }
                         fastPanBypass = fastPanGuard.evaluate(metrics: panMetrics, enabled: isFastPanGuardEnabled)
                         adaptiveFlowScale.evaluate(metrics: panMetrics, enabled: hybrid.supportsAdaptiveFlowScale)
+                        hybrid.recordSceneMotion(panP80: panMetrics.p80)
                         if fastPanBypass != fastPanGuardWasActive {
                             fastPanGuardWasActive = fastPanBypass
                             mailbox.mutate(generation) { $0.fastPanGuardActive = fastPanBypass }
@@ -1775,7 +1807,8 @@ actor FrameProcessor: VideoProcessingStage {
                                 motionField: resolvedMotion, lowSize: activeLowSize,
                                 selectPreviousLow: useFastFlowScale ? previousLow1080 : nil,
                                 selectCurrentLow: useFastFlowScale ? currentLow1080 : nil,
-                                selectLowSize: useFastFlowScale ? hybrid.low : nil)
+                                selectLowSize: useFastFlowScale ? hybrid.low : nil,
+                                preVTHUDInpaintApplied: preVTHUDInpaintApplied)
                         } else {
                             deferredRecipe = nil
                         }
@@ -1793,7 +1826,8 @@ actor FrameProcessor: VideoProcessingStage {
                                 lowSize: activeLowSize,
                                 selectPreviousLow: useFastFlowScale ? previousLow1080 : nil,
                                 selectCurrentLow: useFastFlowScale ? currentLow1080 : nil,
-                                selectLowSize: useFastFlowScale ? hybrid.low : nil)
+                                selectLowSize: useFastFlowScale ? hybrid.low : nil,
+                                preVTHUDInpaintApplied: preVTHUDInpaintApplied)
                         }
                     }
                     let composed = mediaHostTime()

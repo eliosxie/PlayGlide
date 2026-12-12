@@ -94,7 +94,7 @@ final class MotionDetailSlotPool: @unchecked Sendable {
                     return nil
                 }
                 let anchorDesc = MTLTextureDescriptor.texture2DDescriptor(
-                    pixelFormat: .r8Unorm, width: selectSize.width, height: selectSize.height, mipmapped: false)
+                    pixelFormat: .rgba8Unorm, width: selectSize.width, height: selectSize.height, mipmapped: false)
                 anchorDesc.storageMode = .private
                 anchorDesc.usage = [.shaderRead, .shaderWrite]
                 let anchorTexture = device.makeTexture(descriptor: anchorDesc)
@@ -198,6 +198,7 @@ struct HybridPreviewRecipe: Sendable {
     let selectPreviousLow: CVReadOnlyPixelBuffer?
     let selectCurrentLow: CVReadOnlyPixelBuffer?
     let selectLowSize: VideoSize?
+    let preVTHUDInpaintApplied: Bool
 
     init(
         previous: CVReadOnlyPixelBuffer, current: CVReadOnlyPixelBuffer,
@@ -208,7 +209,7 @@ struct HybridPreviewRecipe: Sendable {
         motionSize: VideoSize, forwardMotionSize: VideoSize, selectSize: VideoSize,
         isHDR10PQ: Bool, isBGRA: Bool = false, precomputedMotionDetail: PrecomputedMotionDetail? = nil,
         selectPreviousLow: CVReadOnlyPixelBuffer? = nil, selectCurrentLow: CVReadOnlyPixelBuffer? = nil,
-        selectLowSize: VideoSize? = nil
+        selectLowSize: VideoSize? = nil, preVTHUDInpaintApplied: Bool = false
     ) {
         self.previous = previous
         self.current = current
@@ -231,6 +232,7 @@ struct HybridPreviewRecipe: Sendable {
         self.selectPreviousLow = selectPreviousLow
         self.selectCurrentLow = selectCurrentLow
         self.selectLowSize = selectLowSize
+        self.preVTHUDInpaintApplied = preVTHUDInpaintApplied
     }
 }
 
