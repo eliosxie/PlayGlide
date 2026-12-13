@@ -568,6 +568,7 @@ final class HybridInterpolator {
     private var lastMotionCurrentBufferID: ObjectIdentifier?
     private(set) var lastMotionUsedReferenceHint = false
     private let motionEpochBox = EpochCounter()
+    private let sessionsEnded = Atomic<Bool>(false)
     private var motionPairCounter: UInt64 = 0
     private var activeMotionHandle: MotionEstimationHandle?
     /// Fuses hybrid midpoint composition directly into the Metal preview render pass, removing the 12.4 MB
@@ -1289,10 +1290,23 @@ final class HybridInterpolator {
         return retainedExtra
     }
 
-    deinit {
+    /// Deterministically ends active VideoToolbox sessions once (idempotent with `deinit`).
+    func endSessions() {
+        let (exchanged, _) = sessionsEnded.compareExchange(
+            expected: false, desired: true, ordering: .acquiringAndReleasing)
+        guard exchanged else { return }
         motionEpochBox.advance()
         fastSession?.endSession()
         session.endSession()
+    }
+
+    /// Cancels any pending motion-estimation continuation checks for the current epoch.
+    func cancelPendingMotionEstimation() {
+        motionEpochBox.advance()
+    }
+
+    deinit {
+        endSessions()
     }
 
     func reset() {

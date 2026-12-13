@@ -957,6 +957,85 @@ actor FrameProcessor: VideoProcessingStage {
                 || supportsWindowHybrid(size: size, settings: settings, windowHybridAllowed: windowHybridAllowed))
     }
 
+    static let videoProcessingErrorDomain = "com.apple.VideoProcessing"
+    static let videoProcessingNotInitializedCode = -12911
+    static let hybridLowFallbackHeight = 720
+
+    enum HybridVTStreamInjectionResult: Sendable {
+        /// Run the real VideoToolbox frame processor output stream.
+        case passthrough
+        /// Fail immediately when consuming the first output (mirrors M5 / macOS 26.6.2 `-12911`).
+        case failImmediately(any Error)
+        /// Deliver `count` outputs from the real VT session before throwing `error`.
+        case failAfterDelivering(count: Int, error: any Error)
+    }
+
+    typealias HybridVTStreamObserver = @Sendable (VideoSize) -> HybridVTStreamInjectionResult
+
+    struct ErrorChainEntry: Sendable, Equatable {
+        let domain: String
+        let code: Int
+        let description: String
+    }
+
+    /// Walks an error and its `NSUnderlyingErrorKey` / `NSMultipleUnderlyingErrorsKey` chain
+    /// (bounded and cycle-safe) for diagnostic logging and strict domain+code matching.
+    static func errorChainEntries(_ error: any Error, maxDepth: Int = 8) -> [ErrorChainEntry] {
+        var result: [ErrorChainEntry] = []
+        var visited: Set<ObjectIdentifier> = []
+        var stack: [(NSError, Int)] = [(error as NSError, 0)]
+        while let (current, depth) = stack.popLast() {
+            let id = ObjectIdentifier(current)
+            guard depth < maxDepth, visited.insert(id).inserted else { continue }
+            result.append(
+                ErrorChainEntry(
+                    domain: current.domain, code: current.code, description: current.localizedDescription))
+            var nextErrors: [NSError] = []
+            if let multiple = current.userInfo[NSMultipleUnderlyingErrorsKey] as? [NSError] {
+                nextErrors.append(contentsOf: multiple)
+            } else if let multipleAny = current.userInfo[NSMultipleUnderlyingErrorsKey] as? [any Error] {
+                nextErrors.append(contentsOf: multipleAny.map { $0 as NSError })
+            }
+            if let underlying = current.userInfo[NSUnderlyingErrorKey] as? NSError {
+                nextErrors.append(underlying)
+            } else if let underlyingAny = current.userInfo[NSUnderlyingErrorKey] as? any Error {
+                nextErrors.append(underlyingAny as NSError)
+            }
+            for child in nextErrors.reversed() {
+                stack.append((child, depth + 1))
+            }
+        }
+        return result
+    }
+
+    static func formatErrorChain(_ error: any Error) -> String {
+        errorChainEntries(error)
+            .map { "\($0.domain):\($0.code) (\($0.description))" }
+            .joined(separator: " -> ")
+    }
+
+    /// Matches errors that indicate VideoToolbox low-latency interpolation failed to initialize or
+    /// process the configured high internal resolution (`com.apple.VideoProcessing` `-12911` anywhere
+    /// in the underlying error chain, or `VTFrameProcessorErrorDomain` unsupported resolution /
+    /// initialization failure per `VTFrameProcessorErrors.h:31,41`). Excludes `CancellationError`
+    /// and same-code errors from unrelated domains (e.g. `VTErrors.h:40` decoder `-12911`).
+    static func isHybridLowFallbackError(_ error: any Error) -> Bool {
+        guard !(error is CancellationError) else { return false }
+        let entries = errorChainEntries(error)
+        return entries.contains { entry in
+            if entry.domain == videoProcessingErrorDomain && entry.code == videoProcessingNotInitializedCode {
+                return true
+            }
+            if entry.domain == VTFrameProcessorErrorDomain
+                && (entry.code == VTFrameProcessorError.unsupportedResolution.rawValue
+                    || entry.code == VTFrameProcessorError.initializationFailed.rawValue)
+            {
+                return true
+            }
+            return false
+        }
+    }
+
     private var settings: SessionDraft
     private let generation: UUID
     private let mailbox: FrameMailbox
@@ -989,6 +1068,11 @@ actor FrameProcessor: VideoProcessingStage {
     private var readOnlyOutputPool: PixelBufferPool?
     private let converter = PixelConverter()
     private var consecutiveTransientVTErrors = 0
+    private var hybridLowHeightFallback: Int?
+    private var hybridLowFallbackFromSize: VideoSize?
+    private var hybridLowFallbackCount = 0
+    private var hasDeliveredHybridMidpoint = false
+    private let hybridVTStreamObserver: HybridVTStreamObserver?
     private var previous: (converted: VideoFrame?, original: VideoFrame)?
     private var submittedPair = false
     private var inFlight: Task<Void, Error>?
@@ -1011,6 +1095,8 @@ actor FrameProcessor: VideoProcessingStage {
 
     func activeQoSClass() -> qos_class_t { qos_class_self() }
     var activePlan: ProcessingPlan? { plan }
+    var activeHybridLowSize: VideoSize? { hybrid?.low }
+    var activeHybridLowFallbackCount: Int { hybridLowFallbackCount }
     var activeBackendObjectID: ObjectIdentifier? {
         if let hybrid { return ObjectIdentifier(hybrid) }
         if let flowInterpolator { return ObjectIdentifier(flowInterpolator) }
@@ -1029,7 +1115,8 @@ actor FrameProcessor: VideoProcessingStage {
         preserveContinuousClockEnabled: Bool = LivePresentationController.preserveContinuousClockEnabled,
         spatialHotToggleEnabled: Bool = FrameProcessor.spatialHotToggleEnabled,
         zeroCopyVTInputEnabled: Bool = FrameProcessor.zeroCopyVTInputEnabled,
-        adaptiveFlowScalePreSwitchEnabled: Bool = HybridInterpolator.adaptiveFlowScalePreSwitchEnabled
+        adaptiveFlowScalePreSwitchEnabled: Bool = HybridInterpolator.adaptiveFlowScalePreSwitchEnabled,
+        hybridVTStreamObserver: HybridVTStreamObserver? = nil
     ) {
         self.settings = settings
         self.generation = generation
@@ -1048,6 +1135,7 @@ actor FrameProcessor: VideoProcessingStage {
         self.spatialHotToggleEnabled = spatialHotToggleEnabled
         self.zeroCopyVTInputEnabled = zeroCopyVTInputEnabled
         self.adaptiveFlowScalePreSwitchEnabled = adaptiveFlowScalePreSwitchEnabled
+        self.hybridVTStreamObserver = hybridVTStreamObserver
         usesStableWindowCadence = settings.usesStableWindowCadence
     }
 
@@ -1068,6 +1156,7 @@ actor FrameProcessor: VideoProcessingStage {
             $0.opticalFlowLatencies = OpticalFlowLatencies()
         }
         flowInterpolator = nil
+        hybrid?.endSessions()
         hybrid = nil
         sourcePool = nil
         destinationPool = nil
@@ -1087,7 +1176,13 @@ actor FrameProcessor: VideoProcessingStage {
             && settings.backend == .automatic && settings.source != .window
             && (size == InputPreset.uhd4K.size || size == InputPreset.qhd1440.size)
         // Tall windows can pass VT's size limits and still fail during frame processing.
-        let hybridHeight = settings.hybridQuality.maxLowHeight ?? (settings.source == .window ? 1080 : nil)
+        let requestedHybridHeight = settings.hybridQuality.maxLowHeight ?? (settings.source == .window ? 1080 : nil)
+        let hybridHeight: Int? =
+            if let fallbackHeight = hybridLowHeightFallback {
+                requestedHybridHeight.map { min($0, fallbackHeight) } ?? fallbackHeight
+            } else {
+                requestedHybridHeight
+            }
         if hybrid2x || hybridHighRefresh,
             let baseLow = HybridInterpolator.lowSize(
                 for: size, maxHeight: plan.multiplier >= 3 ? 720 : hybridHeight,
@@ -1104,15 +1199,35 @@ actor FrameProcessor: VideoProcessingStage {
                         size: size, low: low, multiplier: plan.multiplier, enablesMotionEstimation: enablesME)
                     hybrid.hdr10ReferencePQOverride = settings.hdrDisplayStyle == .reference ? true : nil
                     self.hybrid = hybrid
+                    let fallbackFrom = hybridLowFallbackFromSize
+                    let fallbackCount = hybridLowFallbackCount
                     mailbox.mutate(generation) {
-                        $0.backend = AppText(
-                            "原尺寸原帧 + VT \(hybrid.low) 中间帧 \(plan.multiplier)×",
-                            "Native originals + VT \(hybrid.low) interpolated frames \(plan.multiplier)×")
+                        $0.hybridLowFallbackCount = fallbackCount
+                        if let fallbackFrom, hybrid.low.height < fallbackFrom.height {
+                            $0.backend = AppText(
+                                "原尺寸原帧 + VT \(hybrid.low) 中间帧 \(plan.multiplier)×（\(fallbackFrom) 已自动降级）",
+                                "Native originals + VT \(hybrid.low) interpolated frames \(plan.multiplier)×"
+                                    + " (auto-fallback from \(fallbackFrom))")
+                        } else {
+                            $0.backend = AppText(
+                                "原尺寸原帧 + VT \(hybrid.low) 中间帧 \(plan.multiplier)×",
+                                "Native originals + VT \(hybrid.low) interpolated frames \(plan.multiplier)×")
+                        }
                     }
                     return
                 } catch {
                     lastError = error
                 }
+            }
+            if let lastError, hybridLowHeightFallback != nil {
+                let chain = Self.formatErrorChain(lastError)
+                let failedFrom = hybridLowFallbackFromSize?.description ?? "1080p"
+                throw PipelineError(
+                    AppText(
+                        "\(failedFrom) 与自动降级 720p 的 VideoToolbox 低延迟插帧均初始化失败（\(chain)）；请切换其他插帧后端或关闭补帧",
+                        "VideoToolbox low-latency interpolation failed at both \(failedFrom)"
+                            + " and the automatic 720p fallback (\(chain))."
+                            + " Switch to another interpolation backend or turn interpolation off."))
             }
             // Gracefully fall back if an exotic aspect ratio is rejected by VT.
             if let lastError, !windowHybrid2x && !lowLatencyHybrid2x { throw lastError }
@@ -1381,15 +1496,68 @@ actor FrameProcessor: VideoProcessingStage {
                     try configureOpticalFlow(size: frame.size)
                     self.hybrid = nil
                 } catch {
+                    if canFallbackHybridLowTo720(error: error, hybrid: hybrid, plan: plan) {
+                        let failedLow = hybrid.low
+                        let targetLow = HybridInterpolator.lowSize(
+                            for: plan.input, maxHeight: Self.hybridLowFallbackHeight,
+                            allowIdentity: hybrid1080pAllowed && plan.multiplier == 2)
+                        hybridLowHeightFallback = Self.hybridLowFallbackHeight
+                        hybridLowFallbackFromSize = failedLow
+                        hybridLowFallbackCount += 1
+                        consecutiveTransientVTErrors = 0
+                        let chain = Self.formatErrorChain(error)
+                        let fallbackCount = hybridLowFallbackCount
+                        print(
+                            "PLAYGLIDE_VT_LOW_FALLBACK generation=\(generation) input=\(plan.input)"
+                                + " requestedBackend=\(settings.backend.rawValue) activeBackend=hybrid"
+                                + " requestedQuality=\(settings.hybridQuality.rawValue)"
+                                + " failedLow=\(failedLow) fallbackLow=\(targetLow?.description ?? "720p")"
+                                + " count=\(fallbackCount) errorChain=\"\(chain)\"")
+                        hybrid.endSessions()
+                        self.plan = nil
+                        self.hybrid = nil
+                        self.processor = nil
+                        submittedPair = false
+                        mailbox.mutate(generation) { $0.hybridLowFallbackCount = fallbackCount }
+                        if !probe {
+                            emitPassthrough(
+                                frame, duration: frame.duration, anchor: anchor, plan: plan,
+                                countAsPassthrough: false, activatePassthrough: false, emit: emit)
+                        }
+                        return
+                    }
+                    if hybridLowHeightFallback != nil, !hasDeliveredHybridMidpoint,
+                        Self.isHybridLowFallbackError(error)
+                    {
+                        let chain = Self.formatErrorChain(error)
+                        let failedFrom = hybridLowFallbackFromSize?.description ?? "1080p"
+                        print(
+                            "PLAYGLIDE_VT_LOW_FALLBACK_FAILED generation=\(generation) input=\(plan.input)"
+                                + " failedFrom=\(failedFrom) fallbackLow=\(hybrid.low) errorChain=\"\(chain)\"")
+                        hybrid.endSessions()
+                        self.plan = nil
+                        self.hybrid = nil
+                        self.processor = nil
+                        submittedPair = false
+                        throw PipelineError(
+                            AppText(
+                                "\(failedFrom) 与自动降级 \(hybrid.low) 的 VideoToolbox 低延迟插帧均失败（\(chain)）；请切换其他插帧后端或关闭补帧",
+                                "VideoToolbox low-latency interpolation failed at both \(failedFrom)"
+                                    + " and the automatic \(hybrid.low) fallback (\(chain))."
+                                    + " Switch to another interpolation backend or turn interpolation off."))
+                    }
                     guard !(error is CancellationError), consecutiveTransientVTErrors < 2 else { throw error }
                     consecutiveTransientVTErrors += 1
+                    hybrid.endSessions()
                     self.plan = nil
                     self.hybrid = nil
                     self.processor = nil
                     submittedPair = false
-                    emitPassthrough(
-                        frame, duration: frame.duration, anchor: anchor, plan: plan,
-                        countAsPassthrough: false, activatePassthrough: false, emit: emit)
+                    if !probe {
+                        emitPassthrough(
+                            frame, duration: frame.duration, anchor: anchor, plan: plan,
+                            countAsPassthrough: false, activatePassthrough: false, emit: emit)
+                    }
                     return
                 }
             }
@@ -1754,6 +1922,26 @@ actor FrameProcessor: VideoProcessingStage {
                 destinationFrames: destinations)
         else { throw PipelineError(AppText("混合插帧参数创建失败", "Could not create hybrid interpolation frame parameters.")) }
         let downscaled = mediaHostTime()
+        let streamInjection = hybridVTStreamObserver?(activeLowSize) ?? .passthrough
+        if case .failImmediately(let injectedError) = streamInjection {
+            let motionHandle = hybrid.startMotionEstimation(previous: previous, current: current)
+            _ = hybrid.drainLowFramePreparation(preSwitchCPU: preSwitchCPU)
+            let canFallback =
+                settings.source == .window && multiplier == 2 && !(injectedError is CancellationError)
+            hybrid.cancelPendingMotionEstimation()
+            _ = await motionHandle?.value
+            if canFallback { return false }
+            throw injectedError
+        }
+        let failAfterCount: Int?
+        let failAfterError: (any Error)?
+        if case .failAfterDelivering(let count, let injectedError) = streamInjection {
+            failAfterCount = count
+            failAfterError = injectedError
+        } else {
+            failAfterCount = nil
+            failAfterError = nil
+        }
         // Submit ANE VT before kicking off auxiliary 540p downscale + media-engine motion estimation.
         let vtOutputs = Self.streamVTOutputs(activeVTSession, parameters: parameters)
         let motionHandle = hybrid.startMotionEstimation(previous: previous, current: current)
@@ -1902,7 +2090,11 @@ actor FrameProcessor: VideoProcessingStage {
                         forward: hybridTiming.vtReady, backward: hybridTiming.motionWait,
                         reconstruction: composed - interpolated, hybrid: hybridTiming)
                     emit(packetFrame)
+                    hasDeliveredHybridMidpoint = true
                     nextIndex += 1
+                    if let failAfterCount, let failAfterError, nextIndex >= failAfterCount {
+                        throw failAfterError
+                    }
                 }
             }
             guard nextIndex == destinations.count else {
@@ -1913,11 +2105,35 @@ actor FrameProcessor: VideoProcessingStage {
             let canFallback =
                 settings.source == .window && multiplier == 2 && nextIndex == 0
                 && !(error is CancellationError)
-            if canFallback || (!boundedMotionWaitEnabled && !awaitedMotion) { _ = await motionHandle?.value }
+            if !awaitedMotion {
+                hybrid.cancelPendingMotionEstimation()
+                _ = await motionHandle?.value
+            }
             if canFallback { return false }
             throw error
         }
         if !boundedMotionWaitEnabled && !awaitedMotion { _ = await motionHandle?.value }
+        return true
+    }
+
+    private func canFallbackHybridLowTo720(
+        error: any Error, hybrid: HybridInterpolator, plan: ProcessingPlan
+    ) -> Bool {
+        guard settings.source == .captureCard,
+            settings.backend == .automatic,
+            plan.multiplier == 2,
+            settings.hybridQuality == .hd1080,
+            hybridLowHeightFallback == nil,
+            !hasDeliveredHybridMidpoint,
+            hybrid.low.height > Self.hybridLowFallbackHeight,
+            Self.isHybridLowFallbackError(error)
+        else { return false }
+        guard
+            let targetLow = HybridInterpolator.lowSize(
+                for: plan.input, maxHeight: Self.hybridLowFallbackHeight,
+                allowIdentity: hybrid1080pAllowed && plan.multiplier == 2),
+            targetLow.height < hybrid.low.height
+        else { return false }
         return true
     }
 
@@ -2186,10 +2402,16 @@ actor FrameProcessor: VideoProcessingStage {
         processor?.endSession()
         processor = nil
         flowInterpolator = nil
+        hybrid?.endSessions()
         hybrid = nil
         previous = nil
         plan = nil
         submittedPair = false
+        consecutiveTransientVTErrors = 0
+        hybridLowHeightFallback = nil
+        hybridLowFallbackFromSize = nil
+        hybridLowFallbackCount = 0
+        hasDeliveredHybridMidpoint = false
         presentation = LivePresentationController()
         activePair = nil
         fastPanGuard.reset()
@@ -2210,9 +2432,15 @@ actor FrameProcessor: VideoProcessingStage {
         processor?.endSession()
         processor = nil
         flowInterpolator = nil
+        hybrid?.endSessions()
         hybrid = nil
         previous = nil
         plan = nil
+        consecutiveTransientVTErrors = 0
+        hybridLowHeightFallback = nil
+        hybridLowFallbackFromSize = nil
+        hybridLowFallbackCount = 0
+        hasDeliveredHybridMidpoint = false
         presentation = LivePresentationController()
         activePair = nil
         fastPanGuard.reset()
