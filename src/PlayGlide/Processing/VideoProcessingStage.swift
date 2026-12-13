@@ -1805,7 +1805,7 @@ actor FrameProcessor: VideoProcessingStage {
         var fastScalePrepared = false
 
         // Path A (sustained fast-pan, no CPU fastPanPreSwitch readback): batch low1080 + fast720 + HUD inpaint
-        // into one serial MTLCommandBuffer when PLAYGLIDE_PREVT_BATCH_CMD=1.
+        // into one serial MTLCommandBuffer unless opted out via PLAYGLIDE_PREVT_BATCH_CMD=0.
         if useFastFlowScale, let fastSession = hybrid.adaptiveFastSession,
             hybrid.isPreVTBatchCommandEnabled,
             let batched = hybrid.prepareFastLowPairBatched(previous: previous, current: current),
@@ -1846,7 +1846,7 @@ actor FrameProcessor: VideoProcessingStage {
         let selectPairIDs = (ObjectIdentifier(previousLow1080), ObjectIdentifier(currentLow1080))
         if useFastFlowScale, !fastScalePrepared, let fastSession = hybrid.adaptiveFastSession {
             // Path B (pre-switched fast-pan after CPU fastPanPreSwitch readback): batch fast720 + HUD inpaint
-            // into one serial MTLCommandBuffer when PLAYGLIDE_PREVT_BATCH_CMD=1.
+            // into one serial MTLCommandBuffer unless opted out via PLAYGLIDE_PREVT_BATCH_CMD=0.
             if hybrid.isPreVTBatchCommandEnabled,
                 let batched = hybrid.prepareFastLowPairBatched(
                     previous: previous, current: current,

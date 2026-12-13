@@ -422,17 +422,17 @@ final class HybridInterpolator {
         ProcessInfo.processInfo.environment["PLAYGLIDE_PRE_VT_HUD_INPAINT"] != "0"
     /// Batches dependent Pre-VT GPU downscale (`lowFrame` / `fastLowFrame`) and Pull-Push HUD inpainting
     /// (`inpaintLowPair`) into a single serial `MTLCommandBuffer` + `waitUntilCompleted()` on paths without
-    /// intervening CPU readbacks (`PLAYGLIDE_PREVT_BATCH_CMD=1`, Opt-In default OFF for ABBA validation).
+    /// intervening CPU readbacks (`PLAYGLIDE_PREVT_BATCH_CMD=0` opts out for A/B rollback).
     static let preVTBatchCommandEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_PREVT_BATCH_CMD"] == "1"
+        ProcessInfo.processInfo.environment["PLAYGLIDE_PREVT_BATCH_CMD"] != "0"
     var preVTBatchCommandOverride: Bool?
     var isPreVTBatchCommandEnabled: Bool { preVTBatchCommandOverride ?? Self.preVTBatchCommandEnabled }
     /// Replaces the 8-pass Pre-VT HUD zone/mask front-end (`poolPersistOpaque4x` + separable dilations)
     /// with a bit-exact 6-pass threadgroup-fused sparse front-end (`poolOpqZoneRaw4x` + `poolGradZoneSparseTG4x`
     /// + `gateOpqSeedsTG` + `dilateMask2DTG` + `dilateMask2DSparseTG`), skipping ~93% of non-HUD tiles
-    /// (`PLAYGLIDE_PREVT_SPARSE_GRAD=1`, Opt-In default OFF for ABBA validation).
+    /// (`PLAYGLIDE_PREVT_SPARSE_GRAD=0` opts out for A/B rollback).
     static let preVTSparseGradEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_PREVT_SPARSE_GRAD"] == "1"
+        ProcessInfo.processInfo.environment["PLAYGLIDE_PREVT_SPARSE_GRAD"] != "0"
     var preVTSparseGradOverride: Bool?
     var isPreVTSparseGradEnabled: Bool { preVTSparseGradOverride ?? Self.preVTSparseGradEnabled }
 
@@ -1636,10 +1636,11 @@ final class HybridInterpolator {
         encoder.dispatchThreads(halfGrid, threadsPerThreadgroup: tg)
     }
 
-    /// Single-command-buffer Pre-VT preparation for fast-pan (`720p`) pairs when `PLAYGLIDE_PREVT_BATCH_CMD=1`:
-    /// batches uncached `4K -> 1056p` shrink (when `existing*Low` are nil and GPU shrink applies), uncached
-    /// `1056p -> 720p` shrink, and 19-pass HUD Pull-Push inpainting into one serial `MTLCommandBuffer` and one
-    /// `waitUntilCompleted()`. Publishes caches only after GPU completion and returns nil on any fallback path.
+    /// Single-command-buffer Pre-VT preparation for fast-pan (`720p`) pairs (enabled by default; opt out via
+    /// `PLAYGLIDE_PREVT_BATCH_CMD=0`): batches uncached `4K -> 1056p` shrink (when `existing*Low` are nil and GPU
+    /// shrink applies), uncached `1056p -> 720p` shrink, and HUD Pull-Push inpainting into one serial
+    /// `MTLCommandBuffer` and one `waitUntilCompleted()`. Publishes caches only after GPU completion and returns nil
+    /// on any fallback path.
     func prepareFastLowPairBatched(
         previous: VideoFrame, current: VideoFrame,
         existingPreviousLow: CVReadOnlyPixelBuffer? = nil,
