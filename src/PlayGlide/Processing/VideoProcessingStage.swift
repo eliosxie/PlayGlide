@@ -1616,40 +1616,84 @@ actor FrameProcessor: VideoProcessingStage {
     ) async throws -> Bool {
         let started = mediaHostTime()
         _ = hybrid.drainLowFramePreparation()
-        let previousLow1080 = try hybrid.lowFrame(previous)
-        let currentLow1080 = try hybrid.lowFrame(current)
         let phases = ContentCadence.lowLatencyPhases(count: placements.count, multiplier: multiplier)
         var useFastFlowScale =
             hybrid.supportsAdaptiveFlowScale && adaptiveFlowScale.isFastScale && !fastPanGuard.isActive
         var preSwitchedFastFlowScale = false
         var preSwitchCPU: Double = 0
         var preEstimate: FastPanPreSwitchEstimator.Estimate = .calm
-        if !useFastFlowScale && hybrid.supportsAdaptiveFlowScale && !fastPanGuard.isActive
-            && adaptiveFlowScalePreSwitchEnabled
-        {
-            let preSwitchStarted = mediaHostTime()
-            preEstimate = fastPanPreSwitch.estimate(
-                previousFrame: previous, previousLow: previousLow1080,
-                currentFrame: current, currentLow: currentLow1080)
-            preSwitchCPU = max(0, mediaHostTime() - preSwitchStarted)
-            if preEstimate.shouldPreSwitch {
-                useFastFlowScale = true
-                preSwitchedFastFlowScale = true
-            }
-        }
-        let selectPairIDs = (ObjectIdentifier(previousLow1080), ObjectIdentifier(currentLow1080))
-        var activePreviousLow = previousLow1080
-        var activeCurrentLow = currentLow1080
-        var vtPreviousLow = previousLow1080
-        var vtCurrentLow = currentLow1080
+        let previousLow1080: CVReadOnlyPixelBuffer
+        let currentLow1080: CVReadOnlyPixelBuffer
+        var activePreviousLow: CVReadOnlyPixelBuffer
+        var activeCurrentLow: CVReadOnlyPixelBuffer
+        var vtPreviousLow: CVReadOnlyPixelBuffer
+        var vtCurrentLow: CVReadOnlyPixelBuffer
         var activeLowSize = hybrid.low
         var activeVTSession = hybrid.session
         var destinations: [VTFrameProcessorFrame] = []
         let destinationIsHDR10 =
             hybrid.input == hybrid.low && current.pixelBuffer.withUnsafeBuffer { PixelConverter.isHDR10PQ($0) }
         var preVTHUDInpaintApplied = false
-        if useFastFlowScale, let fastSession = hybrid.adaptiveFastSession {
-            if let fastPrev = try? hybrid.fastLowFrame(previous, from: previousLow1080),
+        var fastScalePrepared = false
+
+        // Path A (sustained fast-pan, no CPU fastPanPreSwitch readback): batch low1080 + fast720 + HUD inpaint
+        // into one serial MTLCommandBuffer when PLAYGLIDE_PREVT_BATCH_CMD=1.
+        if useFastFlowScale, let fastSession = hybrid.adaptiveFastSession,
+            hybrid.isPreVTBatchCommandEnabled,
+            let batched = hybrid.prepareFastLowPairBatched(previous: previous, current: current),
+            let fastDests = try? placements.map({ try hybrid.fastDestination(at: $0.time, hdr10PQ: false) })
+        {
+            previousLow1080 = batched.previousLow1080
+            currentLow1080 = batched.currentLow1080
+            activePreviousLow = batched.fastPrevious
+            activeCurrentLow = batched.fastCurrent
+            vtPreviousLow = batched.vtPrevious
+            vtCurrentLow = batched.vtCurrent
+            preVTHUDInpaintApplied = batched.preVTHUDInpaintApplied
+            activeLowSize = HybridInterpolator.adaptiveFlowScaleSize
+            activeVTSession = fastSession
+            destinations = fastDests
+            fastScalePrepared = true
+        } else {
+            previousLow1080 = try hybrid.lowFrame(previous)
+            currentLow1080 = try hybrid.lowFrame(current)
+            if !useFastFlowScale && hybrid.supportsAdaptiveFlowScale && !fastPanGuard.isActive
+                && adaptiveFlowScalePreSwitchEnabled
+            {
+                let preSwitchStarted = mediaHostTime()
+                preEstimate = fastPanPreSwitch.estimate(
+                    previousFrame: previous, previousLow: previousLow1080,
+                    currentFrame: current, currentLow: currentLow1080)
+                preSwitchCPU = max(0, mediaHostTime() - preSwitchStarted)
+                if preEstimate.shouldPreSwitch {
+                    useFastFlowScale = true
+                    preSwitchedFastFlowScale = true
+                }
+            }
+            activePreviousLow = previousLow1080
+            activeCurrentLow = currentLow1080
+            vtPreviousLow = previousLow1080
+            vtCurrentLow = currentLow1080
+        }
+        let selectPairIDs = (ObjectIdentifier(previousLow1080), ObjectIdentifier(currentLow1080))
+        if useFastFlowScale, !fastScalePrepared, let fastSession = hybrid.adaptiveFastSession {
+            // Path B (pre-switched fast-pan after CPU fastPanPreSwitch readback): batch fast720 + HUD inpaint
+            // into one serial MTLCommandBuffer when PLAYGLIDE_PREVT_BATCH_CMD=1.
+            if hybrid.isPreVTBatchCommandEnabled,
+                let batched = hybrid.prepareFastLowPairBatched(
+                    previous: previous, current: current,
+                    existingPreviousLow: previousLow1080, existingCurrentLow: currentLow1080),
+                let fastDests = try? placements.map({ try hybrid.fastDestination(at: $0.time, hdr10PQ: false) })
+            {
+                activePreviousLow = batched.fastPrevious
+                activeCurrentLow = batched.fastCurrent
+                vtPreviousLow = batched.vtPrevious
+                vtCurrentLow = batched.vtCurrent
+                preVTHUDInpaintApplied = batched.preVTHUDInpaintApplied
+                activeLowSize = HybridInterpolator.adaptiveFlowScaleSize
+                activeVTSession = fastSession
+                destinations = fastDests
+            } else if let fastPrev = try? hybrid.fastLowFrame(previous, from: previousLow1080),
                 let fastCurr = try? hybrid.fastLowFrame(current, from: currentLow1080),
                 let fastDests = try? placements.map({ try hybrid.fastDestination(at: $0.time, hdr10PQ: false) })
             {
