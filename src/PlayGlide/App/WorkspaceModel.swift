@@ -838,6 +838,7 @@ final class WorkspaceModel {
                 let snapshots = self.mailbox.frameTraceSnapshots(token)
                 let firstMissedSnapshot = self.mailbox.firstMissedSlotTraceSnapshot(token)
                 let normalWindowSnapshot = self.mailbox.normalWindowTraceSnapshot(token)
+                let steadySnapshots = self.mailbox.steadyStateTraceSnapshots(token)
                 let startedAt = self.sessionStartedAt
                 if let run = self.mailbox.takeFinishedPresentationRun(token) {
                     let settings = self.applied
@@ -891,6 +892,7 @@ final class WorkspaceModel {
                         for snapshot in snapshots { print(snapshot.log(generation: token)) }
                         if let firstMissedSnapshot { print(firstMissedSnapshot.log(generation: token)) }
                         if let normalWindowSnapshot { print(normalWindowSnapshot.log(generation: token)) }
+                        for snapshot in steadySnapshots { print(snapshot.log(generation: token)) }
                     }
                 }
                 self.pollTask?.cancel()

@@ -7,12 +7,48 @@ import Vision
 struct HybridDownscaleTiming: Sendable, Equatable {
     let cacheHits: Int
     let cacheMisses: Int
-    /// Caller-thread wall-clock time spent in Metal `commit() + waitUntilCompleted()` during low-res downscale.
+    /// Caller-thread wall-clock time spent in Metal `commit() + waitUntilCompleted()` during primary low-res downscale.
     let gpuWait: Double
-    /// Metal GPU kernel execution time (`gpuEndTime - gpuStartTime`) for low-res downscale.
+    /// Metal GPU kernel execution time (`gpuEndTime - gpuStartTime`) for primary low-res downscale.
     let gpuExecution: Double
     /// CPU 2:1 SIMD shrink duration when used.
     let cpuDuration: Double
+    /// Caller-thread wait and GPU execution time for `1056p -> 720p` fast-pan downscale (`fastLowFrame`).
+    let fastLowGPUWait: Double
+    let fastLowGPUExecution: Double
+    /// CPU phase-correlation pre-switch estimator duration (`fastPanPreSwitch.estimate`).
+    let preSwitchCPU: Double
+    /// Caller-thread wait and GPU execution time for Pre-VT HUD Pull-Push inpainting (`inpaintLowPair`).
+    let inpaintGPUWait: Double
+    let inpaintGPUExecution: Double
+    /// Synchronous CPU 2:1 forward motion reference shrink duration (`forwardLowFrame`) before ME launch.
+    let forwardShrinkCPU: Double
+
+    init(
+        cacheHits: Int,
+        cacheMisses: Int,
+        gpuWait: Double,
+        gpuExecution: Double,
+        cpuDuration: Double,
+        fastLowGPUWait: Double = 0,
+        fastLowGPUExecution: Double = 0,
+        preSwitchCPU: Double = 0,
+        inpaintGPUWait: Double = 0,
+        inpaintGPUExecution: Double = 0,
+        forwardShrinkCPU: Double = 0
+    ) {
+        self.cacheHits = cacheHits
+        self.cacheMisses = cacheMisses
+        self.gpuWait = gpuWait
+        self.gpuExecution = gpuExecution
+        self.cpuDuration = cpuDuration
+        self.fastLowGPUWait = fastLowGPUWait
+        self.fastLowGPUExecution = fastLowGPUExecution
+        self.preSwitchCPU = preSwitchCPU
+        self.inpaintGPUWait = inpaintGPUWait
+        self.inpaintGPUExecution = inpaintGPUExecution
+        self.forwardShrinkCPU = forwardShrinkCPU
+    }
 }
 
 struct HybridReadinessTiming: Sendable, Equatable {
@@ -28,6 +64,12 @@ struct HybridReadinessTiming: Sendable, Equatable {
     let criticalPath: Double
     /// Breakdown of low-res reference preparation (cache hits, CPU vs GPU shrink wait & execution).
     let downscaleDetail: HybridDownscaleTiming?
+    /// Whether this pair ran the adaptive fast-pan low scale (`720p`) instead of full low scale (`1056p`/`1080p`).
+    let usedFastScale: Bool
+    /// Whether Pre-VT HUD inpainting was applied to the VT input pair.
+    let preVTHUDInpaint: Bool
+    /// Resolved motion-field availability at midpoint emission (`both`, `backward`, `timeout_bwd`, `timeout_none`, `none`).
+    let motionOutcome: String?
 
     static func compute(
         submittedAt: Double,
@@ -37,7 +79,10 @@ struct HybridReadinessTiming: Sendable, Equatable {
         forwardFinishedAt: Double?,
         afterMotionWaitAt: Double,
         timedOut: Bool = false,
-        downscaleDetail: HybridDownscaleTiming? = nil
+        downscaleDetail: HybridDownscaleTiming? = nil,
+        usedFastScale: Bool = false,
+        preVTHUDInpaint: Bool = false,
+        motionOutcome: String? = nil
     ) -> HybridReadinessTiming {
         let vtReady = max(0, vtReadyAt - submittedAt)
         let backward: Double? =
@@ -67,7 +112,10 @@ struct HybridReadinessTiming: Sendable, Equatable {
             forwardMotion: forward,
             motionWait: motionWait,
             criticalPath: criticalPath,
-            downscaleDetail: downscaleDetail)
+            downscaleDetail: downscaleDetail,
+            usedFastScale: usedFastScale,
+            preVTHUDInpaint: preVTHUDInpaint,
+            motionOutcome: motionOutcome)
     }
 }
 

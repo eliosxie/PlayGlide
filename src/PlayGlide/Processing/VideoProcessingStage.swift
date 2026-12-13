@@ -1618,18 +1618,20 @@ actor FrameProcessor: VideoProcessingStage {
         _ = hybrid.drainLowFramePreparation()
         let previousLow1080 = try hybrid.lowFrame(previous)
         let currentLow1080 = try hybrid.lowFrame(current)
-        let lowPreparationTiming = hybrid.drainLowFramePreparation()
         let phases = ContentCadence.lowLatencyPhases(count: placements.count, multiplier: multiplier)
         var useFastFlowScale =
             hybrid.supportsAdaptiveFlowScale && adaptiveFlowScale.isFastScale && !fastPanGuard.isActive
         var preSwitchedFastFlowScale = false
+        var preSwitchCPU: Double = 0
         var preEstimate: FastPanPreSwitchEstimator.Estimate = .calm
         if !useFastFlowScale && hybrid.supportsAdaptiveFlowScale && !fastPanGuard.isActive
             && adaptiveFlowScalePreSwitchEnabled
         {
+            let preSwitchStarted = mediaHostTime()
             preEstimate = fastPanPreSwitch.estimate(
                 previousFrame: previous, previousLow: previousLow1080,
                 currentFrame: current, currentLow: currentLow1080)
+            preSwitchCPU = max(0, mediaHostTime() - preSwitchStarted)
             if preEstimate.shouldPreSwitch {
                 useFastFlowScale = true
                 preSwitchedFastFlowScale = true
@@ -1711,6 +1713,7 @@ actor FrameProcessor: VideoProcessingStage {
         // Submit ANE VT before kicking off auxiliary 540p downscale + media-engine motion estimation.
         let vtOutputs = Self.streamVTOutputs(activeVTSession, parameters: parameters)
         let motionHandle = hybrid.startMotionEstimation(previous: previous, current: current)
+        let lowPreparationTiming = hybrid.drainLowFramePreparation(preSwitchCPU: preSwitchCPU)
         let usesDeferredCompose =
             HybridInterpolator.deferredComposeEnabled
             && (!plan.spatial || HybridInterpolator.spatialDeferredComposeEnabled)
@@ -1757,6 +1760,16 @@ actor FrameProcessor: VideoProcessingStage {
                         resolvedMotion = latest
                     }
                     let interpolated = mediaHostTime()
+                    let motionOutcome: String
+                    if motionTimedOut {
+                        motionOutcome = resolvedMotion?.backward != nil ? "timeout_bwd" : "timeout_none"
+                    } else if resolvedMotion?.forward != nil && resolvedMotion?.backward != nil {
+                        motionOutcome = "both"
+                    } else if resolvedMotion?.backward != nil {
+                        motionOutcome = "backward"
+                    } else {
+                        motionOutcome = "none"
+                    }
                     let hybridTiming = HybridReadinessTiming.compute(
                         submittedAt: downscaled,
                         vtReadyAt: entry.vtReadyAt,
@@ -1765,7 +1778,10 @@ actor FrameProcessor: VideoProcessingStage {
                         forwardFinishedAt: resolvedMotion?.timing?.forwardFinishedAt,
                         afterMotionWaitAt: interpolated,
                         timedOut: motionTimedOut,
-                        downscaleDetail: nextIndex == 0 ? lowPreparationTiming : nil)
+                        downscaleDetail: nextIndex == 0 ? lowPreparationTiming : nil,
+                        usedFastScale: useFastFlowScale,
+                        preVTHUDInpaint: preVTHUDInpaintApplied,
+                        motionOutcome: motionOutcome)
                     let fastPanBypass: Bool
                     if nextIndex == 0 {
                         let needsMetrics = isFastPanGuardEnabled || hybrid.supportsAdaptiveFlowScale

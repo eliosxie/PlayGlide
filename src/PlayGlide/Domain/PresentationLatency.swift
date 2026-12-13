@@ -617,14 +617,17 @@ struct LiveFrameTiming: Sendable {
     let deadline: Double
     let requiredDelay: Double
     let queuePolicy: FrameTimeline.QueuePolicy
+    var audioDelayFloor: Double = 0
     var immediate: Bool { queuePolicy == .latest }
 
     func allowingAudioPlayback(pts: Double, mode: PresentationMode) -> LiveFrameTiming {
         var pair = pair
-        pair.delay = max(pair.delay, mode.audioVideoDelayFloor(multiplier: pair.multiplier))
+        let floor = mode.audioVideoDelayFloor(multiplier: pair.multiplier)
+        pair.delay = max(pair.delay, floor)
         return LiveFrameTiming(
             pair: pair, deadline: max(deadline, pair.anchor + pair.delay + pts - pair.sourcePTS),
-            requiredDelay: requiredDelay, queuePolicy: queuePolicy == .latest ? .trimMidpoints : queuePolicy)
+            requiredDelay: requiredDelay, queuePolicy: queuePolicy == .latest ? .trimMidpoints : queuePolicy,
+            audioDelayFloor: floor)
     }
 }
 

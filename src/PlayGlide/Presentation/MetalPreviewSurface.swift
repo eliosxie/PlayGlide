@@ -2997,7 +2997,9 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
                 }
                 mailbox.completeGPU(
                     generation: frame.generation, submittedAt: submittedAt, completedAt: mediaHostTime(),
-                    gpuDuration: gpuDuration, error: completed.error, frameID: completedFrameID)
+                    gpuDuration: gpuDuration, error: completed.error, frameID: completedFrameID,
+                    gpuStartTime: completed.gpuStartTime > 0 ? completed.gpuStartTime : nil,
+                    gpuEndTime: completed.gpuEndTime > 0 ? completed.gpuEndTime : nil)
             }
             // Schedule presentation through the command buffer so WindowServer never races ahead of GPU scheduling.
             command.present(drawable)

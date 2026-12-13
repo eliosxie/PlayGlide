@@ -534,6 +534,11 @@ final class HybridInterpolator {
     private var pendingLowGPUWait: Double = 0
     private var pendingLowGPUExecution: Double = 0
     private var pendingLowCPUDuration: Double = 0
+    private var pendingFastLowGPUWait: Double = 0
+    private var pendingFastLowGPUExecution: Double = 0
+    private var pendingInpaintGPUWait: Double = 0
+    private var pendingInpaintGPUExecution: Double = 0
+    private var pendingForwardShrinkCPU: Double = 0
     private let cachedForwardLow = ForwardLowCache()
     private var lastMotionCurrentBufferID: ObjectIdentifier?
     private(set) var lastMotionUsedReferenceHint = false
@@ -1556,9 +1561,14 @@ final class HybridInterpolator {
                 encoder.setTexture(cBC, index: 10)
                 encoder.dispatchThreads(halfGrid, threadsPerThreadgroup: tg)
                 encoder.endEncoding()
+                let waitStarted = mediaHostTime()
                 withExtendedLifetime((lowA, lowB, refPlanesA, refPlanesB, cAYView, cACView, cBYView, cBCView)) {
                     command.commit()
                     command.waitUntilCompleted()
+                }
+                pendingInpaintGPUWait += max(0, mediaHostTime() - waitStarted)
+                if command.gpuEndTime > command.gpuStartTime {
+                    pendingInpaintGPUExecution += command.gpuEndTime - command.gpuStartTime
                 }
                 succeeded = command.status == .completed
             }
@@ -1612,11 +1622,13 @@ final class HybridInterpolator {
         guard let forwardSourcePool else { return motionRef }
         if let hit = cachedForwardLow.lookup(key) { return hit }
         let output = try forwardSourcePool.makeMutable()
+        let shrinkStarted = mediaHostTime()
         guard
             Self.shrinkNV12HalfOnCPU(
                 from: motionRef, sourceSize: motionSize, to: output, targetSize: forwardMotionSize,
                 fused: usesFusedCPUShrink)
         else { return nil }
+        pendingForwardShrinkCPU += max(0, mediaHostTime() - shrinkStarted)
         let low = CVReadOnlyPixelBuffer(output)
         cachedForwardLow.insert(key: key, value: low)
         return low
@@ -1642,19 +1654,30 @@ final class HybridInterpolator {
     }
 
     /// Drains per-pair low-resolution reference preparation breakdown (cache hits/misses, blocking GPU
-    /// `waitUntilCompleted()` time, actual GPU kernel execution time, and CPU 2:1 shrink duration).
-    func drainLowFramePreparation() -> HybridDownscaleTiming {
+    /// `waitUntilCompleted()` time, actual GPU kernel execution time, and CPU shrink / pre-switch durations).
+    func drainLowFramePreparation(preSwitchCPU: Double = 0) -> HybridDownscaleTiming {
         let timing = HybridDownscaleTiming(
             cacheHits: pendingLowCacheHits,
             cacheMisses: pendingLowCacheMisses,
             gpuWait: pendingLowGPUWait,
             gpuExecution: pendingLowGPUExecution,
-            cpuDuration: pendingLowCPUDuration)
+            cpuDuration: pendingLowCPUDuration,
+            fastLowGPUWait: pendingFastLowGPUWait,
+            fastLowGPUExecution: pendingFastLowGPUExecution,
+            preSwitchCPU: preSwitchCPU,
+            inpaintGPUWait: pendingInpaintGPUWait,
+            inpaintGPUExecution: pendingInpaintGPUExecution,
+            forwardShrinkCPU: pendingForwardShrinkCPU)
         pendingLowCacheHits = 0
         pendingLowCacheMisses = 0
         pendingLowGPUWait = 0
         pendingLowGPUExecution = 0
         pendingLowCPUDuration = 0
+        pendingFastLowGPUWait = 0
+        pendingFastLowGPUExecution = 0
+        pendingInpaintGPUWait = 0
+        pendingInpaintGPUExecution = 0
+        pendingForwardShrinkCPU = 0
         return timing
     }
 
@@ -1839,9 +1862,14 @@ final class HybridInterpolator {
                 MTLSize(width: half.width, height: half.height, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
             encoder.endEncoding()
+            let waitStarted = mediaHostTime()
             withExtendedLifetime((lowPlanes, luma, lowChroma)) {
                 command.commit()
                 command.waitUntilCompleted()
+            }
+            pendingFastLowGPUWait += max(0, mediaHostTime() - waitStarted)
+            if command.gpuEndTime > command.gpuStartTime {
+                pendingFastLowGPUExecution += command.gpuEndTime - command.gpuStartTime
             }
             flushTextureCacheIfDue()
             if let error = command.error { throw error }
