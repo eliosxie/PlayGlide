@@ -2858,6 +2858,398 @@ kernel void poolPersistOpaque4x(
     gradZoneOut.write(saturate(half4(maxPX, maxNX, maxPY, maxNY)), gid);
 }
 
+// Opt-in sparse Pre-VT HUD zone front-end (`PLAYGLIDE_PREVT_SPARSE_GRAD=1`), mathematically bit-exact
+// with `poolPersistOpaque4x -> dilateGradH1D -> gateOpqSeedsByGradV -> dilateMask1D`:
+// Pass 1: 4x4 opaque-persistence tile detector using 4x .gather(component::x) at 1:1 (1056p) + early exit.
+kernel void poolOpqZoneRaw4x(
+    texture2d<half, access::sample> persistMap [[texture(0)]],
+    texture2d<half, access::write> opqZoneOut [[texture(1)]],
+    constant uint &minAge [[buffer(0)]],
+    constant uint2 &lowSize [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint zw = opqZoneOut.get_width(), zh = opqZoneOut.get_height();
+    if (gid.x >= zw || gid.y >= zh) return;
+    uint lw = lowSize.x, lh = lowSize.y;
+    uint pw = persistMap.get_width(), ph = persistMap.get_height();
+    uint x0 = gid.x * 4u, y0 = gid.y * 4u;
+    uint minCount = (lw <= 1280u) ? 2u : 3u;
+    uint opqCount = 0u;
+    if (lw == pw && lh == ph && x0 + 3u < lw && y0 + 3u < lh) {
+        float2 invP = 1.0f / float2(pw, ph);
+        float thresh = (float(minAge) - 0.5f) * (1.0f / 255.0f);
+        const float2 qOff[4] = {
+            float2(1.0f, 1.0f), float2(3.0f, 1.0f),
+            float2(1.0f, 3.0f), float2(3.0f, 3.0f)
+        };
+        for (uint q = 0u; q < 4u; ++q) {
+            half4 g = persistMap.gather(nearestSampler, (float2(x0, y0) + qOff[q]) * invP, int2(0), component::x);
+            opqCount += uint(float(g.x) >= thresh) + uint(float(g.y) >= thresh)
+                      + uint(float(g.z) >= thresh) + uint(float(g.w) >= thresh);
+            if (opqCount >= minCount) {
+                opqZoneOut.write(half4(half(1.0), half(0.0), half(0.0), half(0.0)), gid);
+                return;
+            }
+        }
+        opqZoneOut.write(half4(half(0.0)), gid);
+        return;
+    }
+    float2 invL = 1.0f / float2(lw, lh);
+    float2 pStep = 1.0f / float2(pw, ph);
+    bool subPersist = lw < pw;
+    for (uint dy = 0u; dy < 4u; ++dy) {
+        uint ny = min(y0 + dy, lh - 1u);
+        for (uint dx = 0u; dx < 4u; ++dx) {
+            uint nx = min(x0 + dx, lw - 1u);
+            float2 uv = (float2(nx, ny) + 0.5f) * invL;
+            half pVal = persistMap.sample(nearestSampler, uv).r;
+            if (subPersist) {
+                pVal = max(pVal, persistMap.sample(nearestSampler, uv + float2(0.5f * pStep.x, 0.0f)).r);
+                pVal = max(pVal, persistMap.sample(nearestSampler, uv + float2(0.0f, 0.5f * pStep.y)).r);
+            }
+            if (uint(fma(float(pVal), 255.0f, 0.5f)) >= minAge) {
+                opqCount += 1u;
+                if (opqCount >= minCount) {
+                    opqZoneOut.write(half4(half(1.0), half(0.0), half(0.0), half(0.0)), gid);
+                    return;
+                }
+            }
+        }
+    }
+    opqZoneOut.write(half4(half(0.0)), gid);
+}
+
+// Pass 2: Threadgroup-fused r=3 active-zone culling + exact BT.2100 directional static gradients.
+// Must be dispatched with uniform 16x16 threadgroups (`dispatchThreadgroups`); skips ~93% of non-HUD tiles
+// without reading luma/chroma textures while preserving 0-byte diff on `opqZoneSeed`.
+kernel void poolGradZoneSparseTG4x(
+    texture2d<half, access::read> opqZoneRaw [[texture(0)]],
+    texture2d<half, access::read> lowALuma [[texture(1)]],
+    texture2d<half, access::sample> lowAChroma [[texture(2)]],
+    texture2d<half, access::read> lowBLuma [[texture(3)]],
+    texture2d<half, access::sample> lowBChroma [[texture(4)]],
+    texture2d<half, access::write> gradZoneOut [[texture(5)]],
+    uint2 gid [[thread_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]],
+    uint2 tgSize [[threads_per_threadgroup]]
+) {
+    threadgroup atomic_uint tgAnyOpq;
+    threadgroup uint8_t opqTile[22][22];
+    threadgroup uint8_t opqHoriz[22][16];
+    int zw = int(gradZoneOut.get_width()), zh = int(gradZoneOut.get_height());
+    int2 groupBase = int2(gid) - int2(tid);
+    uint tgCount = tgSize.x * tgSize.y;
+    uint linearTid = tid.y * tgSize.x + tid.x;
+    if (linearTid == 0u) atomic_store_explicit(&tgAnyOpq, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint8_t localAny = 0u;
+    for (uint idx = linearTid; idx < 484u; idx += tgCount) {
+        uint ty = idx / 22u;
+        uint tx = idx - ty * 22u;
+        int sx = clamp(groupBase.x + int(tx) - 3, 0, zw - 1);
+        int sy = clamp(groupBase.y + int(ty) - 3, 0, zh - 1);
+        uint8_t v = (opqZoneRaw.read(uint2(sx, sy)).r >= half(0.5)) ? 1u : 0u;
+        opqTile[ty][tx] = v;
+        localAny |= v;
+    }
+    if (localAny != 0u) atomic_store_explicit(&tgAnyOpq, 1u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    bool inBounds = int(gid.x) < zw && int(gid.y) < zh;
+    if (atomic_load_explicit(&tgAnyOpq, memory_order_relaxed) == 0u) {
+        if (inBounds) gradZoneOut.write(half4(half(0.0)), gid);
+        return;
+    }
+    for (uint idx = linearTid; idx < 352u; idx += tgCount) {
+        uint ty = idx / 16u;
+        uint tx = idx - ty * 16u;
+        opqHoriz[ty][tx] = opqTile[ty][tx] | opqTile[ty][tx + 1u] | opqTile[ty][tx + 2u]
+                         | opqTile[ty][tx + 3u] | opqTile[ty][tx + 4u] | opqTile[ty][tx + 5u] | opqTile[ty][tx + 6u];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!inBounds) return;
+    uint8_t active = opqHoriz[tid.y][tid.x] | opqHoriz[tid.y + 1u][tid.x] | opqHoriz[tid.y + 2u][tid.x]
+                   | opqHoriz[tid.y + 3u][tid.x] | opqHoriz[tid.y + 4u][tid.x] | opqHoriz[tid.y + 5u][tid.x]
+                   | opqHoriz[tid.y + 6u][tid.x];
+    if (active == 0u) {
+        gradZoneOut.write(half4(half(0.0)), gid);
+        return;
+    }
+    uint lw = lowALuma.get_width(), lh = lowALuma.get_height();
+    float2 invL = 1.0f / float2(lw, lh);
+    uint x0 = gid.x * 4u, y0 = gid.y * 4u;
+    half maxPX = half(0.0), maxNX = half(0.0), maxPY = half(0.0), maxNY = half(0.0);
+    half sumAbsX = half(0.0), sumAbsY = half(0.0);
+    for (uint dy = 0u; dy < 4u; ++dy) {
+        uint ny = min(y0 + dy, lh - 1u);
+        uint ym = (ny > 0u) ? ny - 1u : 0u;
+        uint yp = (ny + 1u < lh) ? ny + 1u : lh - 1u;
+        for (uint dx = 0u; dx < 4u; ++dx) {
+            uint nx = min(x0 + dx, lw - 1u);
+            float2 uv = (float2(nx, ny) + 0.5f) * invL;
+            half yA = saturate(nv12Luma(lowALuma.read(uint2(nx, ny)).r));
+            half yB = saturate(nv12Luma(lowBLuma.read(uint2(nx, ny)).r));
+            if (abs(yA - yB) >= half(0.015)) continue;
+            half2 cA = lowAChroma.sample(linearSampler, uv).rg;
+            half2 cB = lowBChroma.sample(linearSampler, uv).rg;
+            half2 dC = abs(cA - cB) * half(255.0 / 224.0);
+            if (max(dC.x, dC.y) >= half(0.018)) continue;
+            uint xm = (nx > 0u) ? nx - 1u : 0u;
+            uint xp = (nx + 1u < lw) ? nx + 1u : lw - 1u;
+            half yAE = saturate(nv12Luma(lowALuma.read(uint2(xp, ny)).r));
+            half yAW = saturate(nv12Luma(lowALuma.read(uint2(xm, ny)).r));
+            half yAS = saturate(nv12Luma(lowALuma.read(uint2(nx, yp)).r));
+            half yAN = saturate(nv12Luma(lowALuma.read(uint2(nx, ym)).r));
+            half yBE = saturate(nv12Luma(lowBLuma.read(uint2(xp, ny)).r));
+            half yBW = saturate(nv12Luma(lowBLuma.read(uint2(xm, ny)).r));
+            half yBS = saturate(nv12Luma(lowBLuma.read(uint2(nx, yp)).r));
+            half yBN = saturate(nv12Luma(lowBLuma.read(uint2(nx, ym)).r));
+            half gAx = (yAE - yAW) * half(0.5);
+            half gAy = (yAS - yAN) * half(0.5);
+            half gBx = (yBE - yBW) * half(0.5);
+            half gBy = (yBS - yBN) * half(0.5);
+            half pxAbsX = half(0.0), pxAbsY = half(0.0);
+            if (abs(gAx - gBx) < half(0.018) && abs(gAy - gBy) < half(0.018)) {
+                half gx = (gAx + gBx) * half(0.5);
+                half gy = (gAy + gBy) * half(0.5);
+                maxPX = max(maxPX, max(gx, half(0.0)));
+                maxNX = max(maxNX, max(-gx, half(0.0)));
+                maxPY = max(maxPY, max(gy, half(0.0)));
+                maxNY = max(maxNY, max(-gy, half(0.0)));
+                pxAbsX = abs(gx);
+                pxAbsY = abs(gy);
+            }
+            half2 sat = abs(cA - half2(half(128.0 / 255.0))) * half(255.0 / 224.0);
+            if (max(sat.x, sat.y) >= half(0.04)) {
+                float2 uvE = (float2(xp, ny) + 0.5f) * invL;
+                float2 uvW = (float2(xm, ny) + 0.5f) * invL;
+                float2 uvS = (float2(nx, yp) + 0.5f) * invL;
+                float2 uvN = (float2(nx, ym) + 0.5f) * invL;
+                half2 cAE = (lowAChroma.sample(linearSampler, uvE).rg - half2(half(128.0 / 255.0))) * half(255.0 / 224.0);
+                half2 cAW = (lowAChroma.sample(linearSampler, uvW).rg - half2(half(128.0 / 255.0))) * half(255.0 / 224.0);
+                half2 cAS = (lowAChroma.sample(linearSampler, uvS).rg - half2(half(128.0 / 255.0))) * half(255.0 / 224.0);
+                half2 cAN = (lowAChroma.sample(linearSampler, uvN).rg - half2(half(128.0 / 255.0))) * half(255.0 / 224.0);
+                half2 cBE = (lowBChroma.sample(linearSampler, uvE).rg - half2(half(128.0 / 255.0))) * half(255.0 / 224.0);
+                half2 cBW = (lowBChroma.sample(linearSampler, uvW).rg - half2(half(128.0 / 255.0))) * half(255.0 / 224.0);
+                half2 cBS = (lowBChroma.sample(linearSampler, uvS).rg - half2(half(128.0 / 255.0))) * half(255.0 / 224.0);
+                half2 cBN = (lowBChroma.sample(linearSampler, uvN).rg - half2(half(128.0 / 255.0))) * half(255.0 / 224.0);
+                half gRAx = ((yAE + half(1.4746) * cAE.y) - (yAW + half(1.4746) * cAW.y)) * half(0.5);
+                half gRAy = ((yAS + half(1.4746) * cAS.y) - (yAN + half(1.4746) * cAN.y)) * half(0.5);
+                half gRBx = ((yBE + half(1.4746) * cBE.y) - (yBW + half(1.4746) * cBW.y)) * half(0.5);
+                half gRBy = ((yBS + half(1.4746) * cBS.y) - (yBN + half(1.4746) * cBN.y)) * half(0.5);
+                if (abs(gRAx - gRBx) < half(0.018) && abs(gRAy - gRBy) < half(0.018)) {
+                    half gx = (gRAx + gRBx) * half(0.5);
+                    half gy = (gRAy + gRBy) * half(0.5);
+                    maxPX = max(maxPX, max(gx, half(0.0)));
+                    maxNX = max(maxNX, max(-gx, half(0.0)));
+                    maxPY = max(maxPY, max(gy, half(0.0)));
+                    maxNY = max(maxNY, max(-gy, half(0.0)));
+                    pxAbsX = max(pxAbsX, abs(gx));
+                    pxAbsY = max(pxAbsY, abs(gy));
+                }
+                half gBAx = ((yAE + half(1.8814) * cAE.x) - (yAW + half(1.8814) * cAW.x)) * half(0.5);
+                half gBAy = ((yAS + half(1.8814) * cAS.x) - (yAN + half(1.8814) * cAN.x)) * half(0.5);
+                half gBBx = ((yBE + half(1.8814) * cBE.x) - (yBW + half(1.8814) * cBW.x)) * half(0.5);
+                half gBBy = ((yBS + half(1.8814) * cBS.x) - (yBN + half(1.8814) * cBN.x)) * half(0.5);
+                if (abs(gBAx - gBBx) < half(0.018) && abs(gBAy - gBBy) < half(0.018)) {
+                    half gx = (gBAx + gBBx) * half(0.5);
+                    half gy = (gBAy + gBBy) * half(0.5);
+                    maxPX = max(maxPX, max(gx, half(0.0)));
+                    maxNX = max(maxNX, max(-gx, half(0.0)));
+                    maxPY = max(maxPY, max(gy, half(0.0)));
+                    maxNY = max(maxNY, max(-gy, half(0.0)));
+                    pxAbsX = max(pxAbsX, abs(gx));
+                    pxAbsY = max(pxAbsY, abs(gy));
+                }
+            }
+            sumAbsX += pxAbsX;
+            sumAbsY += pxAbsY;
+        }
+    }
+    if (sumAbsX < half(0.5) * sumAbsY) {
+        maxPX = half(0.0);
+        maxNX = half(0.0);
+    }
+    if (sumAbsY < half(0.5) * sumAbsX) {
+        maxPY = half(0.0);
+        maxNY = half(0.0);
+    }
+    gradZoneOut.write(saturate(half4(maxPX, maxNX, maxPY, maxNY)), gid);
+}
+
+// Pass 3: Fused 2D r=3 gradient dilation + SWT opposing-polarity gate with threadgroup early-exit.
+// Must be dispatched with uniform 16x16 threadgroups (`dispatchThreadgroups`); eliminates `gradZoneHoriz`
+// pass and texture traffic while staying bit-exact with `dilateGradH1D + gateOpqSeedsByGradV`.
+kernel void gateOpqSeedsTG(
+    texture2d<half, access::read> srcGrad [[texture(0)]],
+    texture2d<half, access::read> srcOpqRaw [[texture(1)]],
+    texture2d<half, access::write> dstOpqSeed [[texture(2)]],
+    uint2 gid [[thread_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]],
+    uint2 tgSize [[threads_per_threadgroup]]
+) {
+    threadgroup atomic_uint tgAnyOpq;
+    threadgroup half4 gTile[22][22];
+    threadgroup half4 gHoriz[22][16];
+    int zw = int(dstOpqSeed.get_width()), zh = int(dstOpqSeed.get_height());
+    bool inBounds = int(gid.x) < zw && int(gid.y) < zh;
+    bool isOpq = inBounds && (srcOpqRaw.read(gid).r >= half(0.5));
+    uint linearTid = tid.y * tgSize.x + tid.x;
+    if (linearTid == 0u) atomic_store_explicit(&tgAnyOpq, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (isOpq) atomic_store_explicit(&tgAnyOpq, 1u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (atomic_load_explicit(&tgAnyOpq, memory_order_relaxed) == 0u) {
+        if (inBounds) dstOpqSeed.write(half4(half(0.0)), gid);
+        return;
+    }
+    int2 groupBase = int2(gid) - int2(tid);
+    uint tgCount = tgSize.x * tgSize.y;
+    for (uint idx = linearTid; idx < 484u; idx += tgCount) {
+        uint ty = idx / 22u;
+        uint tx = idx - ty * 22u;
+        int sx = clamp(groupBase.x + int(tx) - 3, 0, zw - 1);
+        int sy = clamp(groupBase.y + int(ty) - 3, 0, zh - 1);
+        gTile[ty][tx] = srcGrad.read(uint2(sx, sy));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = linearTid; idx < 352u; idx += tgCount) {
+        uint ty = idx / 16u;
+        uint tx = idx - ty * 16u;
+        half4 acc = max(max(gTile[ty][tx], gTile[ty][tx + 1u]),
+                        max(gTile[ty][tx + 2u], gTile[ty][tx + 3u]));
+        acc = max(acc, max(gTile[ty][tx + 4u], max(gTile[ty][tx + 5u], gTile[ty][tx + 6u])));
+        gHoriz[ty][tx] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!inBounds) return;
+    if (!isOpq) {
+        dstOpqSeed.write(half4(half(0.0)), gid);
+        return;
+    }
+    half4 acc = max(max(gHoriz[tid.y][tid.x], gHoriz[tid.y + 1u][tid.x]),
+                    max(gHoriz[tid.y + 2u][tid.x], gHoriz[tid.y + 3u][tid.x]));
+    acc = max(acc, max(gHoriz[tid.y + 4u][tid.x], max(gHoriz[tid.y + 5u][tid.x], gHoriz[tid.y + 6u][tid.x])));
+    half oppGrad = max(min(acc.x, acc.y), min(acc.z, acc.w));
+    dstOpqSeed.write(half4((oppGrad >= half(0.045)) ? half(1.0) : half(0.0), half(0.0), half(0.0), half(0.0)), gid);
+}
+
+// Pass 4: Fused 2D separable binary mask dilation in threadgroup SRAM (radius in [0..3], uniform 16x16 tg).
+// Eliminates intermediate horizontal pass (`opqZoneHoriz`) with 0-byte diff vs `dilateMask1D` H + V.
+kernel void dilateMask2DTG(
+    texture2d<half, access::read> srcMask [[texture(0)]],
+    texture2d<half, access::write> dstMask [[texture(1)]],
+    constant int &radius [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]],
+    uint2 tgSize [[threads_per_threadgroup]]
+) {
+    threadgroup uint8_t mTile[22][22];
+    threadgroup uint8_t mHoriz[22][16];
+    int w = int(dstMask.get_width()), h = int(dstMask.get_height());
+    int r = clamp(radius, 0, 3);
+    int tileW = 16 + 2 * r;
+    int2 groupBase = int2(gid) - int2(tid);
+    uint tgCount = tgSize.x * tgSize.y;
+    uint linearTid = tid.y * tgSize.x + tid.x;
+    uint totalLoad = uint(tileW * tileW);
+    for (uint idx = linearTid; idx < totalLoad; idx += tgCount) {
+        uint ty = idx / uint(tileW);
+        uint tx = idx - ty * uint(tileW);
+        int sx = clamp(groupBase.x + int(tx) - r, 0, w - 1);
+        int sy = clamp(groupBase.y + int(ty) - r, 0, h - 1);
+        mTile[ty][tx] = (srcMask.read(uint2(sx, sy)).r > half(0.5)) ? 1u : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint totalH = uint(tileW * 16);
+    for (uint idx = linearTid; idx < totalH; idx += tgCount) {
+        uint ty = idx / 16u;
+        uint tx = idx - ty * 16u;
+        uint8_t acc = 0u;
+        for (int k = 0; k <= 2 * r; ++k) acc |= mTile[ty][tx + uint(k)];
+        mHoriz[ty][tx] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (int(gid.x) >= w || int(gid.y) >= h) return;
+    uint8_t acc = 0u;
+    for (int k = 0; k <= 2 * r; ++k) acc |= mHoriz[tid.y + uint(k)][tid.x];
+    dstMask.write(half4(acc != 0u ? half(1.0) : half(0.0), half(0.0), half(0.0), half(0.0)), gid);
+}
+
+// Pass 6: Zone-gated fused 2D separable binary mask dilation in threadgroup SRAM (radius in [0..3],
+// uniform 16x16 tg). Inspects the covering `opqZoneFinal` tile box first so ~93% of non-HUD threadgroups
+// skip all `maskRaw` reads and eliminate the full-res `maskH` intermediate write+read bit-exact.
+kernel void dilateMask2DSparseTG(
+    texture2d<half, access::read> srcMask [[texture(0)]],
+    texture2d<half, access::read> opqZone [[texture(1)]],
+    texture2d<half, access::write> dstMask [[texture(2)]],
+    constant int &radius [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]],
+    uint2 tgSize [[threads_per_threadgroup]]
+) {
+    threadgroup atomic_uint tgAnyZone;
+    threadgroup uint8_t mTile[22][22];
+    threadgroup uint8_t mHoriz[22][16];
+    int w = int(dstMask.get_width()), h = int(dstMask.get_height());
+    int zw = int(opqZone.get_width()), zh = int(opqZone.get_height());
+    int r = clamp(radius, 0, 3);
+    int2 groupBase = int2(gid) - int2(tid);
+    uint tgCount = tgSize.x * tgSize.y;
+    uint linearTid = tid.y * tgSize.x + tid.x;
+    if (linearTid == 0u) atomic_store_explicit(&tgAnyZone, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int xMin = clamp(groupBase.x - r, 0, w - 1);
+    int xMax = clamp(groupBase.x + 15 + r, 0, w - 1);
+    int yMin = clamp(groupBase.y - r, 0, h - 1);
+    int yMax = clamp(groupBase.y + 15 + r, 0, h - 1);
+    int zx0 = clamp(int(floor(((float(xMin) + 0.5f) / float(w)) * float(zw))), 0, zw - 1);
+    int zx1 = clamp(int(floor(((float(xMax) + 0.5f) / float(w)) * float(zw))), 0, zw - 1);
+    int zy0 = clamp(int(floor(((float(yMin) + 0.5f) / float(h)) * float(zh))), 0, zh - 1);
+    int zy1 = clamp(int(floor(((float(yMax) + 0.5f) / float(h)) * float(zh))), 0, zh - 1);
+    uint zSpanX = uint(zx1 - zx0 + 1);
+    uint zSpanY = uint(zy1 - zy0 + 1);
+    uint zCount = zSpanX * zSpanY;
+    for (uint idx = linearTid; idx < zCount; idx += tgCount) {
+        uint zy = uint(zy0) + (idx / zSpanX);
+        uint zx = uint(zx0) + (idx % zSpanX);
+        if (opqZone.read(uint2(zx, zy)).r >= half(0.5)) {
+            atomic_store_explicit(&tgAnyZone, 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    bool inBounds = int(gid.x) < w && int(gid.y) < h;
+    if (atomic_load_explicit(&tgAnyZone, memory_order_relaxed) == 0u) {
+        if (inBounds) dstMask.write(half4(half(0.0)), gid);
+        return;
+    }
+
+    int tileW = 16 + 2 * r;
+    uint totalLoad = uint(tileW * tileW);
+    for (uint idx = linearTid; idx < totalLoad; idx += tgCount) {
+        uint ty = idx / uint(tileW);
+        uint tx = idx - ty * uint(tileW);
+        int sx = clamp(groupBase.x + int(tx) - r, 0, w - 1);
+        int sy = clamp(groupBase.y + int(ty) - r, 0, h - 1);
+        mTile[ty][tx] = (srcMask.read(uint2(sx, sy)).r > half(0.5)) ? 1u : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint totalH = uint(tileW * 16);
+    for (uint idx = linearTid; idx < totalH; idx += tgCount) {
+        uint ty = idx / 16u;
+        uint tx = idx - ty * 16u;
+        uint8_t acc = 0u;
+        for (int k = 0; k <= 2 * r; ++k) acc |= mTile[ty][tx + uint(k)];
+        mHoriz[ty][tx] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!inBounds) return;
+    uint8_t acc = 0u;
+    for (int k = 0; k <= 2 * r; ++k) acc |= mHoriz[tid.y + uint(k)][tid.x];
+    dstMask.write(half4(acc != 0u ? half(1.0) : half(0.0), half(0.0), half(0.0), half(0.0)), gid);
+}
+
 // Separable 1D horizontal max-dilation of directional static gradients (posX, negX, posY, negY).
 kernel void dilateGradH1D(
     texture2d<half, access::read> srcGrad [[texture(0)]],

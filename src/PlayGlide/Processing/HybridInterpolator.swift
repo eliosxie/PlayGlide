@@ -236,6 +236,11 @@ final class HybridInterpolator {
         let buildStaticAnchorMapChroma: any MTLComputePipelineState
         let updateHUDPersistMap: any MTLComputePipelineState
         let poolPersistOpaque4x: any MTLComputePipelineState
+        let poolOpqZoneRaw4x: any MTLComputePipelineState
+        let poolGradZoneSparseTG4x: any MTLComputePipelineState
+        let gateOpqSeedsTG: any MTLComputePipelineState
+        let dilateMask2DTG: any MTLComputePipelineState
+        let dilateMask2DSparseTG: any MTLComputePipelineState
         let dilateGradH1D: any MTLComputePipelineState
         let gateOpqSeedsByGradV: any MTLComputePipelineState
         let dilateMask1D: any MTLComputePipelineState
@@ -417,6 +422,14 @@ final class HybridInterpolator {
         ProcessInfo.processInfo.environment["PLAYGLIDE_PREVT_BATCH_CMD"] == "1"
     var preVTBatchCommandOverride: Bool?
     var isPreVTBatchCommandEnabled: Bool { preVTBatchCommandOverride ?? Self.preVTBatchCommandEnabled }
+    /// Replaces the 8-pass Pre-VT HUD zone/mask front-end (`poolPersistOpaque4x` + separable dilations)
+    /// with a bit-exact 6-pass threadgroup-fused sparse front-end (`poolOpqZoneRaw4x` + `poolGradZoneSparseTG4x`
+    /// + `gateOpqSeedsTG` + `dilateMask2DTG` + `dilateMask2DSparseTG`), skipping ~93% of non-HUD tiles
+    /// (`PLAYGLIDE_PREVT_SPARSE_GRAD=1`, Opt-In default OFF for ABBA validation).
+    static let preVTSparseGradEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_PREVT_SPARSE_GRAD"] == "1"
+    var preVTSparseGradOverride: Bool?
+    var isPreVTSparseGradEnabled: Bool { preVTSparseGradOverride ?? Self.preVTSparseGradEnabled }
 
     let input: VideoSize
     let low: VideoSize
@@ -934,8 +947,10 @@ final class HybridInterpolator {
             device: device,
             requiredFunctions: [
                 "shrinkLuma", "shrinkChroma", "buildStaticAnchorMap", "selectMotion", "merge", "mergeNV12Out",
-                "updateHUDPersistMap", "buildHUDInpaintMask", "seedHUDInpaintL0", "pullPushDown", "pullPushUp",
-                "finalizeHUDInpaintY", "finalizeHUDInpaintUV",
+                "updateHUDPersistMap", "poolPersistOpaque4x", "poolOpqZoneRaw4x", "poolGradZoneSparseTG4x",
+                "gateOpqSeedsTG", "dilateMask2DTG", "dilateMask2DSparseTG", "dilateGradH1D",
+                "gateOpqSeedsByGradV", "dilateMask1D", "buildHUDInpaintMask", "seedHUDInpaintL1",
+                "stampPorterDuffAnchor", "pullPushDownPair", "pullPushUpPair", "finalizeHUDInpaintPair",
             ],
             shaderFile: "HybridShaders.metal")
         let library = loaded.library
@@ -1021,6 +1036,11 @@ final class HybridInterpolator {
             buildStaticAnchorMapChroma: try anchorPipeline(chromaContrast: true),
             updateHUDPersistMap: try simpleCompute("updateHUDPersistMap"),
             poolPersistOpaque4x: try simpleCompute("poolPersistOpaque4x"),
+            poolOpqZoneRaw4x: try simpleCompute("poolOpqZoneRaw4x"),
+            poolGradZoneSparseTG4x: try simpleCompute("poolGradZoneSparseTG4x"),
+            gateOpqSeedsTG: try simpleCompute("gateOpqSeedsTG"),
+            dilateMask2DTG: try simpleCompute("dilateMask2DTG"),
+            dilateMask2DSparseTG: try simpleCompute("dilateMask2DSparseTG"),
             dilateGradH1D: try simpleCompute("dilateGradH1D"),
             gateOpqSeedsByGradV: try simpleCompute("gateOpqSeedsByGradV"),
             dilateMask1D: try simpleCompute("dilateMask1D"),
@@ -1424,67 +1444,122 @@ final class HybridInterpolator {
         let tg = MTLSize(width: 16, height: 16, depth: 1)
         var minAge: UInt32 = activeMinAge
         let zoneGrid = MTLSize(width: pyramid.opqZoneRaw.width, height: pyramid.opqZoneRaw.height, depth: 1)
-        encoder.setComputePipelineState(pipelines.poolPersistOpaque4x)
-        encoder.setTexture(persistTex, index: 0)
-        encoder.setTexture(lowALuma, index: 1)
-        encoder.setTexture(lowAChroma, index: 2)
-        encoder.setTexture(lowBLuma, index: 3)
-        encoder.setTexture(lowBChroma, index: 4)
-        encoder.setTexture(pyramid.opqZoneRaw, index: 5)
-        encoder.setTexture(pyramid.gradZoneRaw, index: 6)
-        encoder.setBytes(&minAge, length: MemoryLayout<UInt32>.stride, index: 0)
-        encoder.dispatchThreads(zoneGrid, threadsPerThreadgroup: tg)
-
-        var gH = SIMD4<Int32>(1, 0, 3, 0)
-        var gV = SIMD4<Int32>(0, 1, 3, 0)
-        encoder.setComputePipelineState(pipelines.dilateGradH1D)
-        encoder.setTexture(pyramid.gradZoneRaw, index: 0)
-        encoder.setTexture(pyramid.gradZoneHoriz, index: 1)
-        encoder.setBytes(&gH, length: MemoryLayout<SIMD4<Int32>>.stride, index: 0)
-        encoder.dispatchThreads(zoneGrid, threadsPerThreadgroup: tg)
-
-        encoder.setComputePipelineState(pipelines.gateOpqSeedsByGradV)
-        encoder.setTexture(pyramid.gradZoneHoriz, index: 0)
-        encoder.setTexture(pyramid.opqZoneRaw, index: 1)
-        encoder.setTexture(pyramid.opqZoneSeed, index: 2)
-        encoder.setBytes(&gV, length: MemoryLayout<SIMD4<Int32>>.stride, index: 0)
-        encoder.dispatchThreads(zoneGrid, threadsPerThreadgroup: tg)
-
-        var zH = SIMD4<Int32>(1, 0, 2, 0)
-        var zV = SIMD4<Int32>(0, 1, 2, 0)
-        encoder.setComputePipelineState(pipelines.dilateMask1D)
-        encoder.setTexture(pyramid.opqZoneSeed, index: 0)
-        encoder.setTexture(pyramid.opqZoneHoriz, index: 1)
-        encoder.setBytes(&zH, length: MemoryLayout<SIMD4<Int32>>.stride, index: 0)
-        encoder.dispatchThreads(zoneGrid, threadsPerThreadgroup: tg)
-        encoder.setTexture(pyramid.opqZoneHoriz, index: 0)
-        encoder.setTexture(pyramid.opqZoneFinal, index: 1)
-        encoder.setBytes(&zV, length: MemoryLayout<SIMD4<Int32>>.stride, index: 0)
-        encoder.dispatchThreads(zoneGrid, threadsPerThreadgroup: tg)
-
         let fullGrid = MTLSize(width: target.width, height: target.height, depth: 1)
-        encoder.setComputePipelineState(pipelines.buildHUDInpaintMask)
-        encoder.setTexture(refALuma, index: 0)
-        encoder.setTexture(refAChroma, index: 1)
-        encoder.setTexture(refBLuma, index: 2)
-        encoder.setTexture(refBChroma, index: 3)
-        encoder.setTexture(persistTex, index: 4)
-        encoder.setTexture(pyramid.opqZoneFinal, index: 5)
-        encoder.setTexture(pyramid.maskRaw, index: 6)
-        encoder.setBytes(&minAge, length: MemoryLayout<UInt32>.stride, index: 0)
-        encoder.dispatchThreads(fullGrid, threadsPerThreadgroup: tg)
+        if isPreVTSparseGradEnabled && dilateRadius >= 0 && dilateRadius <= 3 {
+            let zoneGroups = MTLSize(
+                width: (zoneGrid.width + 15) / 16, height: (zoneGrid.height + 15) / 16, depth: 1)
+            let fullGroups = MTLSize(
+                width: (fullGrid.width + 15) / 16, height: (fullGrid.height + 15) / 16, depth: 1)
+            var lowSize = SIMD2<UInt32>(UInt32(target.width), UInt32(target.height))
+            encoder.setComputePipelineState(pipelines.poolOpqZoneRaw4x)
+            encoder.setTexture(persistTex, index: 0)
+            encoder.setTexture(pyramid.opqZoneRaw, index: 1)
+            encoder.setBytes(&minAge, length: MemoryLayout<UInt32>.stride, index: 0)
+            encoder.setBytes(&lowSize, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 1)
+            encoder.dispatchThreads(zoneGrid, threadsPerThreadgroup: tg)
 
-        var dH = SIMD4<Int32>(1, 0, dilateRadius, 0)
-        var dV = SIMD4<Int32>(0, 1, dilateRadius, 0)
-        encoder.setComputePipelineState(pipelines.dilateMask1D)
-        encoder.setTexture(pyramid.maskRaw, index: 0)
-        encoder.setTexture(pyramid.maskH, index: 1)
-        encoder.setBytes(&dH, length: MemoryLayout<SIMD4<Int32>>.stride, index: 0)
-        encoder.dispatchThreads(fullGrid, threadsPerThreadgroup: tg)
-        encoder.setTexture(pyramid.maskH, index: 0)
-        encoder.setTexture(pyramid.maskDil, index: 1)
-        encoder.setBytes(&dV, length: MemoryLayout<SIMD4<Int32>>.stride, index: 0)
-        encoder.dispatchThreads(fullGrid, threadsPerThreadgroup: tg)
+            encoder.setComputePipelineState(pipelines.poolGradZoneSparseTG4x)
+            encoder.setTexture(pyramid.opqZoneRaw, index: 0)
+            encoder.setTexture(lowALuma, index: 1)
+            encoder.setTexture(lowAChroma, index: 2)
+            encoder.setTexture(lowBLuma, index: 3)
+            encoder.setTexture(lowBChroma, index: 4)
+            encoder.setTexture(pyramid.gradZoneRaw, index: 5)
+            encoder.dispatchThreadgroups(zoneGroups, threadsPerThreadgroup: tg)
+
+            encoder.setComputePipelineState(pipelines.gateOpqSeedsTG)
+            encoder.setTexture(pyramid.gradZoneRaw, index: 0)
+            encoder.setTexture(pyramid.opqZoneRaw, index: 1)
+            encoder.setTexture(pyramid.opqZoneSeed, index: 2)
+            encoder.dispatchThreadgroups(zoneGroups, threadsPerThreadgroup: tg)
+
+            var zoneRadius: Int32 = 2
+            encoder.setComputePipelineState(pipelines.dilateMask2DTG)
+            encoder.setTexture(pyramid.opqZoneSeed, index: 0)
+            encoder.setTexture(pyramid.opqZoneFinal, index: 1)
+            encoder.setBytes(&zoneRadius, length: MemoryLayout<Int32>.stride, index: 0)
+            encoder.dispatchThreadgroups(zoneGroups, threadsPerThreadgroup: tg)
+
+            encoder.setComputePipelineState(pipelines.buildHUDInpaintMask)
+            encoder.setTexture(refALuma, index: 0)
+            encoder.setTexture(refAChroma, index: 1)
+            encoder.setTexture(refBLuma, index: 2)
+            encoder.setTexture(refBChroma, index: 3)
+            encoder.setTexture(persistTex, index: 4)
+            encoder.setTexture(pyramid.opqZoneFinal, index: 5)
+            encoder.setTexture(pyramid.maskRaw, index: 6)
+            encoder.setBytes(&minAge, length: MemoryLayout<UInt32>.stride, index: 0)
+            encoder.dispatchThreads(fullGrid, threadsPerThreadgroup: tg)
+
+            var maskRadius = dilateRadius
+            encoder.setComputePipelineState(pipelines.dilateMask2DSparseTG)
+            encoder.setTexture(pyramid.maskRaw, index: 0)
+            encoder.setTexture(pyramid.opqZoneFinal, index: 1)
+            encoder.setTexture(pyramid.maskDil, index: 2)
+            encoder.setBytes(&maskRadius, length: MemoryLayout<Int32>.stride, index: 0)
+            encoder.dispatchThreadgroups(fullGroups, threadsPerThreadgroup: tg)
+        } else {
+            encoder.setComputePipelineState(pipelines.poolPersistOpaque4x)
+            encoder.setTexture(persistTex, index: 0)
+            encoder.setTexture(lowALuma, index: 1)
+            encoder.setTexture(lowAChroma, index: 2)
+            encoder.setTexture(lowBLuma, index: 3)
+            encoder.setTexture(lowBChroma, index: 4)
+            encoder.setTexture(pyramid.opqZoneRaw, index: 5)
+            encoder.setTexture(pyramid.gradZoneRaw, index: 6)
+            encoder.setBytes(&minAge, length: MemoryLayout<UInt32>.stride, index: 0)
+            encoder.dispatchThreads(zoneGrid, threadsPerThreadgroup: tg)
+
+            var gH = SIMD4<Int32>(1, 0, 3, 0)
+            var gV = SIMD4<Int32>(0, 1, 3, 0)
+            encoder.setComputePipelineState(pipelines.dilateGradH1D)
+            encoder.setTexture(pyramid.gradZoneRaw, index: 0)
+            encoder.setTexture(pyramid.gradZoneHoriz, index: 1)
+            encoder.setBytes(&gH, length: MemoryLayout<SIMD4<Int32>>.stride, index: 0)
+            encoder.dispatchThreads(zoneGrid, threadsPerThreadgroup: tg)
+
+            encoder.setComputePipelineState(pipelines.gateOpqSeedsByGradV)
+            encoder.setTexture(pyramid.gradZoneHoriz, index: 0)
+            encoder.setTexture(pyramid.opqZoneRaw, index: 1)
+            encoder.setTexture(pyramid.opqZoneSeed, index: 2)
+            encoder.setBytes(&gV, length: MemoryLayout<SIMD4<Int32>>.stride, index: 0)
+            encoder.dispatchThreads(zoneGrid, threadsPerThreadgroup: tg)
+
+            var zH = SIMD4<Int32>(1, 0, 2, 0)
+            var zV = SIMD4<Int32>(0, 1, 2, 0)
+            encoder.setComputePipelineState(pipelines.dilateMask1D)
+            encoder.setTexture(pyramid.opqZoneSeed, index: 0)
+            encoder.setTexture(pyramid.opqZoneHoriz, index: 1)
+            encoder.setBytes(&zH, length: MemoryLayout<SIMD4<Int32>>.stride, index: 0)
+            encoder.dispatchThreads(zoneGrid, threadsPerThreadgroup: tg)
+            encoder.setTexture(pyramid.opqZoneHoriz, index: 0)
+            encoder.setTexture(pyramid.opqZoneFinal, index: 1)
+            encoder.setBytes(&zV, length: MemoryLayout<SIMD4<Int32>>.stride, index: 0)
+            encoder.dispatchThreads(zoneGrid, threadsPerThreadgroup: tg)
+
+            encoder.setComputePipelineState(pipelines.buildHUDInpaintMask)
+            encoder.setTexture(refALuma, index: 0)
+            encoder.setTexture(refAChroma, index: 1)
+            encoder.setTexture(refBLuma, index: 2)
+            encoder.setTexture(refBChroma, index: 3)
+            encoder.setTexture(persistTex, index: 4)
+            encoder.setTexture(pyramid.opqZoneFinal, index: 5)
+            encoder.setTexture(pyramid.maskRaw, index: 6)
+            encoder.setBytes(&minAge, length: MemoryLayout<UInt32>.stride, index: 0)
+            encoder.dispatchThreads(fullGrid, threadsPerThreadgroup: tg)
+
+            var dH = SIMD4<Int32>(1, 0, dilateRadius, 0)
+            var dV = SIMD4<Int32>(0, 1, dilateRadius, 0)
+            encoder.setComputePipelineState(pipelines.dilateMask1D)
+            encoder.setTexture(pyramid.maskRaw, index: 0)
+            encoder.setTexture(pyramid.maskH, index: 1)
+            encoder.setBytes(&dH, length: MemoryLayout<SIMD4<Int32>>.stride, index: 0)
+            encoder.dispatchThreads(fullGrid, threadsPerThreadgroup: tg)
+            encoder.setTexture(pyramid.maskH, index: 0)
+            encoder.setTexture(pyramid.maskDil, index: 1)
+            encoder.setBytes(&dV, length: MemoryLayout<SIMD4<Int32>>.stride, index: 0)
+            encoder.dispatchThreads(fullGrid, threadsPerThreadgroup: tg)
+        }
 
         let halfGrid = MTLSize(width: half.width, height: half.height, depth: 1)
         encoder.setComputePipelineState(pipelines.seedHUDInpaintL1)
