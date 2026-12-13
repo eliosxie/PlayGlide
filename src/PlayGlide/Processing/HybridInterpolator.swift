@@ -267,6 +267,9 @@ final class HybridInterpolator {
 
     private static let pipelineCache = Mutex<[UInt64: HybridPipelines]>([:])
 
+    // Experimental. Replay still shows false positives on saturated moving vehicles.
+    static let chromaticRescueEnabled = ProcessInfo.processInfo.environment["PLAYGLIDE_CHROMATIC_RESCUE"] == "1"
+
     static let lazyResourcesEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_LAZY_RESOURCES"] != "0"
     /// Contrast-gated background motion borrowing around static high-contrast HUD text
@@ -935,6 +938,8 @@ final class HybridInterpolator {
         constants.setConstantValue(&specFlags, type: .uint, index: 6)
         constants.setConstantValue(&restoreStatic, type: .bool, index: 7)
         constants.setConstantValue(&useAnchorMap, type: .bool, index: 8)
+        var chromaticRescue = HybridInterpolator.chromaticRescueEnabled
+        constants.setConstantValue(&chromaticRescue, type: .bool, index: 10)
         let function = try library.makeFunction(name: "selectMotion", constantValues: constants)
         let descriptor = MTLComputePipelineDescriptor()
         descriptor.computeFunction = function
@@ -977,6 +982,8 @@ final class HybridInterpolator {
             constants.setConstantValue(&specFlags, type: .uint, index: 6)
             constants.setConstantValue(&restoreStatic, type: .bool, index: 7)
             constants.setConstantValue(&useAnchorMap, type: .bool, index: 8)
+            var chromaticRescue = HybridInterpolator.chromaticRescueEnabled
+            constants.setConstantValue(&chromaticRescue, type: .bool, index: 10)
             return try device.makeComputePipelineState(
                 function: try library.makeFunction(name: name, constantValues: constants))
         }
@@ -1150,6 +1157,7 @@ final class HybridInterpolator {
         lowA: (luma: any MTLTexture, chroma: any MTLTexture),
         lowB: (luma: any MTLTexture, chroma: any MTLTexture),
         lowMidLuma: any MTLTexture,
+        lowMidChroma: any MTLTexture,
         motionTexture: any MTLTexture,
         forwardMotionTexture: (any MTLTexture)?,
         fullALuma: any MTLTexture,
@@ -1270,6 +1278,7 @@ final class HybridInterpolator {
         encoder.setTexture(fullALuma, index: 8)
         encoder.setTexture(fullBLuma, index: 9)
         if let anchorTexture { encoder.setTexture(anchorTexture, index: 10) }
+        if sampledMid && Self.chromaticRescueEnabled { encoder.setTexture(lowMidChroma, index: 11) }
         encoder.setBytes(&weights, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
         encoder.setBytes(&motionParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
         encoder.dispatchThreads(
@@ -2632,7 +2641,8 @@ final class HybridInterpolator {
         let selectRetained = encodeSelectMotionPass(
             encoder: select,
             lowA: (lowA.luma, lowA.chroma), lowB: (lowB.luma, lowB.chroma),
-            lowMidLuma: lowMid.luma, motionTexture: motionTexture, forwardMotionTexture: forwardMotionTexture,
+            lowMidLuma: lowMid.luma, lowMidChroma: lowMid.chroma, motionTexture: motionTexture,
+            forwardMotionTexture: forwardMotionTexture,
             fullALuma: fullATexture, fullBLuma: fullBTexture, detailOut: token.texture,
             activeSelectLow: activeSelectLow, sampledMid: sampledMid,
             staticContourGuard: staticContourGuard, hd1080SharpnessRescue: hd1080SharpnessRescue,
@@ -2935,7 +2945,7 @@ final class HybridInterpolator {
                     selectRetained = encodeSelectMotionPass(
                         encoder: select,
                         lowA: (selectLowA.luma, selectLowA.chroma), lowB: (selectLowB.luma, selectLowB.chroma),
-                        lowMidLuma: lowMid.luma, motionTexture: motionTexture,
+                        lowMidLuma: lowMid.luma, lowMidChroma: lowMid.chroma, motionTexture: motionTexture,
                         forwardMotionTexture: forwardMotionTexture,
                         fullALuma: first.chroma != nil ? first.image : selectLowA.luma,
                         fullBLuma: second.chroma != nil ? second.image : selectLowB.luma,

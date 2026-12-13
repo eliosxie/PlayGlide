@@ -23,6 +23,9 @@ struct HybridPreviewUniforms {
 constant bool previewHasMotion [[function_constant(0)]];
 constant bool previewHasForwardMotion [[function_constant(1)]];
 constant bool previewSampleMid [[function_constant(2)]];
+constant bool previewChromaticRescue [[function_constant(29)]];
+constant bool previewChromaticRescueActive = previewSampleMid &&
+    (is_function_constant_defined(previewChromaticRescue) ? previewChromaticRescue : false);
 // EXP-5 specialization constants (default ON; `PLAYGLIDE_SPECIALIZED_PREVIEW_PSO=0` opts out): when
 // `previewUseSpec == false`, `previewFragment` and `previewHybridFragment` compile the exact
 // runtime-uniform paths; when `true`, dead uniform branches are pruned at PSO compile time.
@@ -935,7 +938,7 @@ static inline half previewNativeStaticLocalContrast(
     if (staticCount < minStaticCount) return half(0.0);
     return max((maxY - minY) * half(255.0 / 219.0), maxRGBSpan);
 }
-static inline bool previewBilateralPatchEval(
+static inline bool previewBilateralPatchEvalChroma(
     texture2d<half, access::sample> lowA,
     texture2d<half, access::sample> lowAChroma,
     texture2d<half, access::sample> lowB,
@@ -947,6 +950,7 @@ static inline bool previewBilateralPatchEval(
     bool motionOOBGuard,
     thread half &outErr,
     thread half &outBiY,
+    thread half2 &outBiC,
     thread half &outContrast,
     thread half &outLaplacian
 ) {
@@ -981,9 +985,30 @@ static inline bool previewBilateralPatchEval(
     half chromaErr = max(dC.x, dC.y);
     outErr = max(lumaErr, fma(half(0.72), lumaErr, half(0.35) * chromaErr));
     outBiY = centerBiY;
+    outBiC = half(0.5) * (cA + cB);
     outContrast = maxY - minY;
     outLaplacian = abs(fma(half(4.0), centerBiY, -sumNbrY));
     return true;
+}
+static inline bool previewBilateralPatchEval(
+    texture2d<half, access::sample> lowA,
+    texture2d<half, access::sample> lowAChroma,
+    texture2d<half, access::sample> lowB,
+    texture2d<half, access::sample> lowBChroma,
+    float2 uv,
+    float2 dUV,
+    float t,
+    float2 lowStep,
+    bool motionOOBGuard,
+    thread half &outErr,
+    thread half &outBiY,
+    thread half &outContrast,
+    thread half &outLaplacian
+) {
+    half2 unusedBiC;
+    return previewBilateralPatchEvalChroma(
+        lowA, lowAChroma, lowB, lowBChroma, uv, dUV, t, lowStep, motionOOBGuard,
+        outErr, outBiY, unusedBiC, outContrast, outLaplacian);
 }
 // Single-iteration Tikhonov-damped Symmetric Bilateral Lucas-Kanade step (Bouguet 2001 §2.2-2.3,
 // Baker & Matthews IJCV 2004, Bruhn-Weickert-Schnorr IJCV 2005, Park et al. ECCV 2020 BMBC).
@@ -1069,6 +1094,7 @@ kernel void previewSelectMotion(
     texture2d<half, access::sample> forwardMotion [[texture(7), function_constant(previewHasForwardMotion)]],
     texture2d<half, access::sample> fullA [[texture(8)]],
     texture2d<half, access::sample> fullB [[texture(9)]],
+    texture2d<half, access::sample> lowMidChroma [[texture(10), function_constant(previewChromaticRescueActive)]],
     constant float4 &weights [[buffer(0)]],
     constant float4 &motionScale [[buffer(1)]],
     uint2 gid [[thread_position_in_grid]]
@@ -1747,20 +1773,40 @@ kernel void previewSelectMotion(
         float minFastCenterMag = 7.5f * scaleFactor;
         float centerMag = centerFinite ? length(centerV) : 0.0f;
         half midY = saturate(previewNv12Luma(m0));
+        bool useChroma = previewChromaticRescueActive;
+        half2 midC = useChroma ? lowMidChroma.sample(previewSampler, uv).rg : half2(0.0h);
         bool allowStaticSelfOverlap = false;
-        if (lowStatic && centerFinite && centerMag >= 1.5f * scaleFactor && centerMag <= maxRescueMag) {
+        if (lowStatic && (useChroma || (centerFinite && centerMag >= 1.5f * scaleFactor && centerMag <= maxRescueMag))) {
             half la0 = saturate(previewNv12Luma(lowA.sample(previewSampler, uv).r));
-            allowStaticSelfOverlap = abs(la0 - midY) >= half(0.06);
+            half2 ca0 = lowAChroma.sample(previewSampler, uv).rg;
+            half cCollapse = max(abs(ca0.x - midC.x), abs(ca0.y - midC.y)) * half(255.0 / 224.0);
+            half aSat = max(abs(ca0.x - half(128.0 / 255.0)), abs(ca0.y - half(128.0 / 255.0))) * half(255.0 / 224.0);
+            bool lumaCollapsed = (centerFinite && centerMag >= 1.5f * scaleFactor && centerMag <= maxRescueMag)
+                && (abs(la0 - midY) >= half(0.06));
+            bool chromaCollapsed = (aSat >= half(0.032))
+                && ((cCollapse >= half(0.026)) || (abs(la0 - midY) >= half(0.07)));
+            allowStaticSelfOverlap = lumaCollapsed || (useChroma && chromaCollapsed);
         }
         if (!lowStatic || allowStaticSelfOverlap) {
         bool centerFwdFinite = previewHasForwardMotion && previewIsFiniteMotion(centerFwdRaw, centerFwdV, safeFinite);
         float cfwdMag = centerFwdFinite ? length(centerFwdV) : 0.0f;
-        bool fastCenter = (centerMag > fastCenterThresh) || (cfwdMag > fastCenterThresh);
-        float2 localCands[6];
+        // Decouple finer 1056p backward centerV from coarse 540p forward ME so a fast passing background
+        // straddling a 32x32 forward block does not suppress rescue on a genuinely slow foreground icon.
+        bool fastBwdCenter = centerMag > fastCenterThresh;
+        bool fastCenter = fastBwdCenter || (cfwdMag > fastCenterThresh);
+        bool rejectSlow = useChroma ? fastBwdCenter : fastCenter;
+        bool relaxStatic = useChroma && allowStaticSelfOverlap;
+        float2 localCands[7];
         int localCount = 0;
         bool hasSlowCenter = centerMag < 0.5f;
-        for (int p = 0; p < 6; ++p) {
-            half2 rV = (p == 0) ? centerRaw : motion.sample(previewNearestSampler, mvUV + probeOffsets[p] * gridStep).rg;
+        const float2 cardOffsets[7] = {
+            float2(0.0f, 0.0f),
+            float2(-1.0f, 0.0f), float2(1.0f, 0.0f),
+            float2(0.0f, -1.0f), float2(0.0f, 1.0f),
+            float2(sx, sy), float2(-sx, sy)
+        };
+        for (int p = 0; p < (useChroma ? 7 : 6); ++p) {
+            half2 rV = (p == 0) ? centerRaw : motion.sample(previewNearestSampler, mvUV + (useChroma ? cardOffsets[p] : probeOffsets[p]) * gridStep).rg;
             float2 fv = (p == 0) ? centerV : float2(rV);
             if (!previewIsFiniteMotion(rV, fv, safeFinite)) continue;
             float m = length(fv);
@@ -1786,29 +1832,40 @@ kernel void previewSelectMotion(
             half midLap = abs(fma(half(4.0), midY, -(midY1 + midY2 + midY3 + midY4)));
             half cAY = saturate(previewNv12Luma(lowA.sample(previewSampler, uv).r));
             half cBY = saturate(previewNv12Luma(lowB.sample(previewSampler, uv).r));
-            bool onStaticHUDStroke = abs(cAY - cBY) < half(0.015)
+            bool onStaticHUDStroke = !relaxStatic && abs(cAY - cBY) < half(0.015)
                 && previewHasStaticContrastAnchor(
                     lowA, lowAChroma, lowB, lowBChroma, uv, lowStep, chromaStaticAnchor);
             half statErr = half(1.0), statBiY = half(0.0), statCon = half(0.0), statLap = half(0.0);
+            half2 statBiC = midC;
             if (!onStaticHUDStroke) {
-                previewBilateralPatchEval(
+                previewBilateralPatchEvalChroma(
                     lowA, lowAChroma, lowB, lowBChroma, uv, float2(0.0f), t, lowStep, false,
-                    statErr, statBiY, statCon, statLap);
+                    statErr, statBiY, statBiC, statCon, statLap);
             }
-            bool strictlyStatic = onStaticHUDStroke || ((statErr < half(0.012)) && hasSlowCenter);
+            bool strictlyStatic = onStaticHUDStroke || ((statErr < half(0.012)) && hasSlowCenter && !relaxStatic);
             if (!strictlyStatic) {
                 half statMidErr = abs(statBiY - midY);
+                if (useChroma) statMidErr = max(statMidErr,
+                    max(abs(statBiC.x - midC.x), abs(statBiC.y - midC.y)) * half(255.0 / 224.0));
                 half bestBiScore = half(1e4);
                 half bestBiErr = half(1.0);
                 half bestBiCon = half(0.0);
                 half bestBiLap = half(0.0);
                 half bestBiMidErr = half(0.0);
+                half bestBiMidChromaErr = half(0.0);
+                half bestBiSat = half(0.0);
                 float2 bestBiV = float2(0.0f);
                 bool hasBiCand = false;
                 for (int p = 0; p < localCount; ++p) {
                     float2 fv = localCands[p];
                     float m = length(fv);
-                    if (fastCenter && m < minFastCenterMag) continue;
+                    if (rejectSlow && m < minFastCenterMag) continue;
+                    // When only coarse 540p cfwdMag triggered fastCenter while 1056p centerV itself is slow,
+                    // allow slow candidates ONLY if they match centerV (genuine slow moving foreground/icon).
+                    if (fastCenter && !rejectSlow && m < minFastCenterMag
+                        && (!centerFinite || length(fv - centerV) > 2.0f * scaleFactor)) {
+                        continue;
+                    }
                     float2 dUV = fv * motionScale.xy;
                     float2 uvB = uv - (1.0f - t) * dUV;
                     if (motionOOBGuard && !previewUVInBounds(uvB)) continue;
@@ -1837,13 +1894,20 @@ kernel void previewSelectMotion(
                         }
                     }
                     half pErr = half(1.0), biY = half(0.0), pCon = half(0.0), pLap = half(0.0);
-                    if (!previewBilateralPatchEval(
+                    half2 biC = midC;
+                    if (!previewBilateralPatchEvalChroma(
                         lowA, lowAChroma, lowB, lowBChroma, uv, dUV, t, lowStep, motionOOBGuard,
-                        pErr, biY, pCon, pLap)) {
+                        pErr, biY, biC, pCon, pLap)) {
                         continue;
                     }
-                    if (fastCenter && pCon < half(0.18)) continue;
-                    if (m > 18.0f * scaleFactor && pCon < half(0.14)) {
+                    half biMidYErr = abs(biY - midY);
+                    half biMidCErr = max(abs(biC.x - midC.x), abs(biC.y - midC.y)) * half(255.0 / 224.0);
+                    half biSat = max(abs(biC.x - half(128.0 / 255.0)), abs(biC.y - half(128.0 / 255.0)))
+                        * half(255.0 / 224.0);
+                    bool strongChromaCollapse = useChroma && (biSat >= half(0.032)) && (pErr < half(0.012))
+                        && ((biMidCErr >= half(0.024)) || (biMidYErr >= half(0.070)));
+                    if (fastCenter && pCon < half(0.18) && !strongChromaCollapse) continue;
+                    if (m > 18.0f * scaleFactor && pCon < half(0.14) && !strongChromaCollapse) {
                         float2 uvA = uv + t * dUV;
                         if (motionOOBGuard && !previewUVInBounds(uvA)) continue;
                         half2 rawA = motion.sample(previewNearestSampler, uvA * mvUVScale).rg;
@@ -1853,16 +1917,20 @@ kernel void previewSelectMotion(
                             continue;
                         }
                     }
-                    half biMidErr = abs(biY - midY);
-                    bool beatsStaticMid = biMidErr + half(0.06) < statMidErr;
-                    if (!beatsStaticMid && statErr < half(0.015) && statErr < pErr + half(0.005)) continue;
-                    half sc = pErr + half(0.12) * biMidErr;
+                    bool preferStatic = useChroma ? statMidErr < half(0.055)
+                        : !(biMidYErr + half(0.06) < statMidErr);
+                    if (preferStatic && statErr < half(0.015) && statErr < pErr + half(0.005)) {
+                        continue;
+                    }
+                    half sc = pErr + half(0.12) * biMidYErr;
                     if (sc < bestBiScore) {
                         bestBiScore = sc;
                         bestBiErr = pErr;
                         bestBiCon = pCon;
                         bestBiLap = pLap;
-                        bestBiMidErr = biMidErr;
+                        bestBiMidErr = biMidYErr;
+                        bestBiMidChromaErr = biMidCErr;
+                        bestBiSat = biSat;
                         bestBiV = fv;
                         hasBiCand = true;
                     }
@@ -1879,25 +1947,36 @@ kernel void previewSelectMotion(
                             float2 tv = baseV + diamondDirs[d] * stepPx;
                             float tm = length(tv);
                             if (tm < 0.25f * scaleFactor || tm > maxRescueMag) continue;
-                            if (fastCenter && tm < minFastCenterMag) continue;
+                            if (rejectSlow && tm < minFastCenterMag) continue;
                             float2 dUV = tv * motionScale.xy;
                             half pErr = half(1.0), biY = half(0.0), pCon = half(0.0), pLap = half(0.0);
-                            if (!previewBilateralPatchEval(
+                            half2 biC = midC;
+                            if (!previewBilateralPatchEvalChroma(
                                 lowA, lowAChroma, lowB, lowBChroma, uv, dUV, t, lowStep, motionOOBGuard,
-                                pErr, biY, pCon, pLap)) {
+                                pErr, biY, biC, pCon, pLap)) {
                                 continue;
                             }
-                            if (fastCenter && pCon < half(0.18)) continue;
-                            half biMidErr = abs(biY - midY);
-                            bool beatsStaticMid = biMidErr + half(0.06) < statMidErr;
-                            if (!beatsStaticMid && statErr < half(0.015) && statErr < pErr + half(0.005)) continue;
-                            half sc = pErr + half(0.08) * biMidErr;
+                            half biMidYErr = abs(biY - midY);
+                            half biMidCErr = max(abs(biC.x - midC.x), abs(biC.y - midC.y)) * half(255.0 / 224.0);
+                            half biSat = max(abs(biC.x - half(128.0 / 255.0)), abs(biC.y - half(128.0 / 255.0)))
+                                * half(255.0 / 224.0);
+                            bool strongC = useChroma && (biSat >= half(0.032)) && (pErr < half(0.012))
+                                && ((biMidCErr >= half(0.024)) || (biMidYErr >= half(0.070)));
+                            if (fastCenter && pCon < half(0.18) && !strongC) continue;
+                            bool preferStatic = useChroma ? statMidErr < half(0.055)
+                                : !(biMidYErr + half(0.06) < statMidErr);
+                            if (preferStatic && statErr < half(0.015) && statErr < pErr + half(0.005)) {
+                                continue;
+                            }
+                            half sc = pErr + half(0.08) * biMidYErr;
                             if (sc < bestBiScore) {
                                 bestBiScore = sc;
                                 bestBiErr = pErr;
                                 bestBiCon = pCon;
                                 bestBiLap = pLap;
-                                bestBiMidErr = biMidErr;
+                                bestBiMidErr = biMidYErr;
+                                bestBiMidChromaErr = biMidCErr;
+                                bestBiSat = biSat;
                                 bestBiV = tv;
                             }
                         }
@@ -1905,18 +1984,24 @@ kernel void previewSelectMotion(
                     }
                 }
                 if (hasBiCand && length(bestBiV) >= 0.25f * scaleFactor && bestBiErr < half(0.036)) {
-                    // Smooth multi-scale sharpness-collapse weight (Burt & Adelson 1983):
-                    // only replaces 720p VT where high-frequency Laplacian/contrast (or vanished flat
-                    // rigid badge interior) genuinely collapsed, keeping smooth organic contours intact.
+                    // Smooth multi-scale sharpness-collapse weight (Burt & Adelson 1983) plus chromatic
+                    // collapse weight: replaces 720p VT where Laplacian/contrast OR saturated colored
+                    // moving icon fill genuinely collapsed, keeping achromatic organic contours intact.
                     half wLap = smoothstep(half(0.015), half(0.045), bestBiLap - midLap)
                         * smoothstep(half(0.025), half(0.060), bestBiLap);
                     half wCon = smoothstep(half(0.035), half(0.090), bestBiCon - midCon)
                         * smoothstep(half(0.11), half(0.22), bestBiCon);
-                    half wInt = fastCenter ? half(0.0)
+                    half wInt = rejectSlow ? half(0.0)
                         : smoothstep(half(0.06), half(0.12), bestBiMidErr)
                             * previewReverseSmoothstep(half(0.025), half(0.010), midCon)
                             * previewReverseSmoothstep(half(0.012), half(0.005), bestBiErr);
-                    half wCollapse = max(max(wLap, wCon), wInt);
+                    half chromaTrig = max(
+                        smoothstep(half(0.022), half(0.044), bestBiMidChromaErr),
+                        smoothstep(half(0.065), half(0.125), bestBiMidErr));
+                    half wChroma = chromaTrig
+                        * smoothstep(half(0.030), half(0.044), bestBiSat)
+                        * previewReverseSmoothstep(half(0.014), half(0.005), bestBiErr);
+                    half wCollapse = max(max(wLap, wCon), useChroma ? max(wInt, wChroma) : wInt);
                     half rescueW = previewReverseSmoothstep(half(0.036), half(0.014), bestBiErr) * wCollapse;
                     if (rescueW > half(0.05)) {
                         bilateralRescued = true;

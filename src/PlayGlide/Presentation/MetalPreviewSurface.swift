@@ -1257,6 +1257,9 @@ final class PreviewImageRenderer {
                     if let forwardMotionTexture { select.setTexture(forwardMotionTexture, index: 7) }
                     select.setTexture(srcA.primary, index: 8)
                     select.setTexture(srcB.primary, index: 9)
+                    if recipe.selectSize != recipe.lowSize && HybridInterpolator.chromaticRescueEnabled {
+                        select.setTexture(lowMid.chroma, index: 10)
+                    }
                     select.setBytes(&weights, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
                     select.setBytes(&motionParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
                     select.dispatchThreads(
@@ -1438,6 +1441,8 @@ final class PreviewImageRenderer {
         constants.setConstantValue(&hasMotion, type: .bool, index: 0)
         constants.setConstantValue(&hasFwd, type: .bool, index: 1)
         constants.setConstantValue(&sampleMidFlag, type: .bool, index: 2)
+        var chromaticRescue = HybridInterpolator.chromaticRescueEnabled
+        constants.setConstantValue(&chromaticRescue, type: .bool, index: 29)
         let function = try renderLibrary.makeFunction(name: "previewSelectMotion", constantValues: constants)
         let pipeline = try device.makeComputePipelineState(function: function)
         selectMotionPipelines[key] = pipeline
