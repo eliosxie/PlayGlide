@@ -267,8 +267,10 @@ final class HybridInterpolator {
 
     private static let pipelineCache = Mutex<[UInt64: HybridPipelines]>([:])
 
-    // Experimental. Replay still shows false positives on saturated moving vehicles.
-    static let chromaticRescueEnabled = ProcessInfo.processInfo.environment["PLAYGLIDE_CHROMATIC_RESCUE"] == "1"
+    /// Chromatic bilateral rescue for adaptive 720p midpoints with large-surface, brightening-only, and
+    /// static-HUD guards (`PLAYGLIDE_CHROMATIC_RESCUE=0` opts out for A/B rollback).
+    static let chromaticRescueEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_CHROMATIC_RESCUE"] != "0"
 
     static let lazyResourcesEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_LAZY_RESOURCES"] != "0"

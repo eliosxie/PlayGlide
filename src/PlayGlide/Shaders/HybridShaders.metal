@@ -575,6 +575,19 @@ static inline half nativeStaticLocalContrastNV12(
     half3 rgbSpan = maxRGB - minRGB;
     return max(lumaSpan, max(rgbSpan.x, max(rgbSpan.y, rgbSpan.z)));
 }
+static inline half rescueChromaDistance(half2 a, half2 b) {
+    half2 d = abs(a - b);
+    return max(d.x, d.y) * half(255.0 / 224.0);
+}
+// A nearby continuation of a candidate color may be a large surface behind
+// a small foreground detail. Measure in normalized video-range chroma.
+static inline half surfaceChromaGap(half2 color, thread const half2 *neighbors) {
+    half gap = half(1.0);
+    for (int i = 0; i < 4; ++i) {
+        gap = min(gap, rescueChromaDistance(color, neighbors[i]));
+    }
+    return gap;
+}
 // Evaluates direct 5-point cross patch agreement between lowA(uv + t*dUV) and lowB(uv - (1-t)*dUV)
 // in normalized YCbCr space (BMBC ECCV 2020) without relying on degraded lowMid, also returning
 // midpoint bilateral chroma at zero extra texture fetches.
@@ -1521,7 +1534,53 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
         float centerMag = centerFinite ? length(centerV) : 0.0f;
         half midY = saturate(nv12Luma(m0));
         bool useChroma = hybridChromaticRescueActive;
-        half2 midC = useChroma ? lowMidChroma.sample(linearSampler, uv).rg : half2(0.0h);
+        half2 midC = half2(0.0h);
+        if (useChroma) {
+            // Keep the baseline search on darkening or contradictory matches.
+            // If the center vector belongs to a fast background, test overlap in place.
+            float2 delta = centerFinite && centerMag <= maxRescueMag ? centerV * motionScale.xy : float2(0.0f);
+            float2 a = uv + t * delta, b = uv - (1.0f - t) * delta;
+            half ya = saturate(nv12Luma(lowA.sample(linearSampler, a).r));
+            half yb = saturate(nv12Luma(lowB.sample(linearSampler, b).r));
+            half loss = min(ya, yb) - midY;
+            useChroma = loss > half(0.0);
+            if (useChroma) {
+                midC = lowMidChroma.sample(linearSampler, uv).rg;
+                half2 ca = lowAChroma.sample(linearSampler, a).rg;
+                half2 cb = lowBChroma.sample(linearSampler, b).rg;
+                half2 neutral = half2(128.0h / 255.0h);
+                useChroma = min(rescueChromaDistance(ca, neutral), rescueChromaDistance(cb, neutral)) >= half(0.030)
+                    && min(rescueChromaDistance(ca, midC), rescueChromaDistance(cb, midC)) >= half(0.030)
+                    && rescueChromaDistance(ca, cb) < half(0.014);
+                const float2 offsets[4] = {float2(1, 0), float2(-1, 0), float2(0, 1), float2(0, -1)};
+                // The midpoint can lose a whole surface. Reject fill that
+                // continues into the surrounding area in either source.
+                if (useChroma) {
+                    for (int i = 0; i < 4; ++i) {
+                        float2 offset = offsets[i] * (20.0f * lowStep);
+                        half2 edgeA = lowAChroma.sample(linearSampler, a + offset).rg;
+                        half2 edgeB = lowBChroma.sample(linearSampler, b + offset).rg;
+                        if (min(rescueChromaDistance(ca, edgeA), rescueChromaDistance(cb, edgeB)) < half(0.030)) {
+                            useChroma = false;
+                            break;
+                        }
+                    }
+                } else if (centerFinite && centerMag <= maxRescueMag && loss >= half(0.18)) {
+                    // Recover a bright stroke only with matching nearby fill in both frames.
+                    for (int i = 0; i < 4; ++i) {
+                        float2 offset = offsets[i] * 3.0f * lowStep;
+                        half2 fillA = lowAChroma.sample(linearSampler, a + offset).rg;
+                        half2 fillB = lowBChroma.sample(linearSampler, b + offset).rg;
+                        if (rescueChromaDistance(fillA, neutral) >= half(0.030)
+                            && rescueChromaDistance(fillA, midC) >= half(0.030)
+                            && rescueChromaDistance(fillA, fillB) < half(0.014)) {
+                            useChroma = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         bool allowStaticSelfOverlap = false;
         if (lowStatic && (useChroma || (centerFinite && centerMag >= 1.5f * scaleFactor && centerMag <= maxRescueMag))) {
             half la0 = saturate(nv12Luma(lowA.sample(linearSampler, uv).r));
@@ -1597,11 +1656,26 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
                     lowA, lowAChroma, lowB, lowBChroma, uv, float2(0.0f), t, lowStep, false,
                     statErr, statBiY, statBiC, statCon, statLap);
             }
-            bool strictlyStatic = onStaticHUDStroke || ((statErr < half(0.012)) && hasSlowCenter && !relaxStatic);
+            // A stationary HUD edge can share the background motion vector.
+            // Only a flat, colored fill justifies overriding a matching static patch.
+            bool keepStatic = relaxStatic
+                ? (statCon >= half(0.014) || rescueChromaDistance(statBiC, half2(128.0h / 255.0h)) < half(0.030))
+                : hasSlowCenter;
+            bool strictlyStatic = onStaticHUDStroke || (statErr < half(0.012) && keepStatic);
             if (!strictlyStatic) {
                 half statMidErr = abs(statBiY - midY);
                 if (useChroma) statMidErr = max(statMidErr,
                     max(abs(statBiC.x - midC.x), abs(statBiC.y - midC.y)) * half(255.0 / 224.0));
+                // Share the four taps across coarse search, refinement and blending.
+                half2 neighbors[4];
+                if (useChroma) {
+                    float2 r = 20.0f * lowStep;
+                    neighbors[0] = lowMidChroma.sample(linearSampler, uv + float2(r.x, 0.0f)).rg;
+                    neighbors[1] = lowMidChroma.sample(linearSampler, uv - float2(r.x, 0.0f)).rg;
+                    neighbors[2] = lowMidChroma.sample(linearSampler, uv + float2(0.0f, r.y)).rg;
+                    neighbors[3] = lowMidChroma.sample(linearSampler, uv - float2(0.0f, r.y)).rg;
+                }
+                half2 bestBiC = midC;
                 half bestBiScore = half(1e4);
                 half bestBiErr = half(1.0);
                 half bestBiCon = half(0.0);
@@ -1655,12 +1729,14 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
                         pErr, biY, biC, pCon, pLap)) {
                         continue;
                     }
+                    if (useChroma && biY <= midY) continue;
                     half biMidYErr = abs(biY - midY);
                     half biMidCErr = max(abs(biC.x - midC.x), abs(biC.y - midC.y)) * half(255.0 / 224.0);
                     half biSat = max(abs(biC.x - half(128.0 / 255.0)), abs(biC.y - half(128.0 / 255.0)))
                         * half(255.0 / 224.0);
                     bool strongChromaCollapse = useChroma && (biSat >= half(0.032)) && (pErr < half(0.012))
-                        && ((biMidCErr >= half(0.024)) || (biMidYErr >= half(0.070)));
+                        && ((biMidCErr >= half(0.024)) || (biMidYErr >= half(0.070)))
+                        && surfaceChromaGap(biC, neighbors) >= half(0.030);
                     if (fastCenter && pCon < half(0.18) && !strongChromaCollapse) continue;
                     if (m > 18.0f * scaleFactor && pCon < half(0.14) && !strongChromaCollapse) {
                         float2 uvA = uv + t * dUV;
@@ -1686,6 +1762,7 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
                         bestBiMidErr = biMidYErr;
                         bestBiMidChromaErr = biMidCErr;
                         bestBiSat = biSat;
+                        bestBiC = biC;
                         bestBiV = fv;
                         hasBiCand = true;
                     }
@@ -1711,12 +1788,14 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
                                 pErr, biY, biC, pCon, pLap)) {
                                 continue;
                             }
+                            if (useChroma && biY <= midY) continue;
                             half biMidYErr = abs(biY - midY);
                             half biMidCErr = max(abs(biC.x - midC.x), abs(biC.y - midC.y)) * half(255.0 / 224.0);
                             half biSat = max(abs(biC.x - half(128.0 / 255.0)), abs(biC.y - half(128.0 / 255.0)))
                                 * half(255.0 / 224.0);
                             bool strongC = useChroma && (biSat >= half(0.032)) && (pErr < half(0.012))
-                                && ((biMidCErr >= half(0.024)) || (biMidYErr >= half(0.070)));
+                                && ((biMidCErr >= half(0.024)) || (biMidYErr >= half(0.070)))
+                                && surfaceChromaGap(biC, neighbors) >= half(0.030);
                             if (fastCenter && pCon < half(0.18) && !strongC) continue;
                             bool preferStatic = useChroma ? statMidErr < half(0.055)
                                 : !(biMidYErr + half(0.06) < statMidErr);
@@ -1732,6 +1811,7 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
                                 bestBiMidErr = biMidYErr;
                                 bestBiMidChromaErr = biMidCErr;
                                 bestBiSat = biSat;
+                                bestBiC = biC;
                                 bestBiV = tv;
                             }
                         }
@@ -1756,6 +1836,9 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
                     half wChroma = chromaTrig
                         * smoothstep(half(0.030), half(0.044), bestBiSat)
                         * reverseSmoothstep(half(0.014), half(0.005), bestBiErr);
+                    if (useChroma) {
+                        wChroma *= smoothstep(half(0.018), half(0.036), surfaceChromaGap(bestBiC, neighbors));
+                    }
                     half wCollapse = max(max(wLap, wCon), useChroma ? max(wInt, wChroma) : wInt);
                     half rescueW = reverseSmoothstep(half(0.036), half(0.014), bestBiErr) * wCollapse;
                     if (rescueW > half(0.05)) {
