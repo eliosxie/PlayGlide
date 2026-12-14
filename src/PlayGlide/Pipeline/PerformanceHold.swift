@@ -63,7 +63,7 @@ final class PerformanceHold: Sendable {
     let usesFastPathSpin: Bool
 
     init(
-        usesFastPathSpin: Bool = FrameMailbox.fastPathEnabled,
+        usesFastPathSpin: Bool = true,
         initialThermalState: ProcessInfo.ThermalState? = nil
     ) {
         self.usesFastPathSpin = usesFastPathSpin

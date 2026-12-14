@@ -16,9 +16,7 @@ struct SessionInspector: View {
         if model.draft.source == .window {
             return [.off, .double]
         }
-        return InterpolationStrategy.availableModes(
-            developmentTools: BuildFeatures.developerUI,
-            allow120Hz: CaptureCatalog.allow120HzCaptureEnabled)
+        return InterpolationStrategy.availableModes(developmentTools: BuildFeatures.developerUI)
     }
 
     var body: some View {

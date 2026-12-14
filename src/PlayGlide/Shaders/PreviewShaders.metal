@@ -23,12 +23,6 @@ struct HybridPreviewUniforms {
 constant bool previewHasMotion [[function_constant(0)]];
 constant bool previewHasForwardMotion [[function_constant(1)]];
 constant bool previewSampleMid [[function_constant(2)]];
-constant bool previewChromaticRescue [[function_constant(29)]];
-constant bool previewChromaticRescueActive = previewSampleMid &&
-    (is_function_constant_defined(previewChromaticRescue) ? previewChromaticRescue : false);
-// EXP-5 specialization constants (default ON; `PLAYGLIDE_SPECIALIZED_PREVIEW_PSO=0` opts out): when
-// `previewUseSpec == false`, `previewFragment` and `previewHybridFragment` compile the exact
-// runtime-uniform paths; when `true`, dead uniform branches are pruned at PSO compile time.
 constant bool previewUseSpec [[function_constant(3)]];
 constant bool previewSpecCompare [[function_constant(4)]];
 constant bool previewSpecWindowAA [[function_constant(5)]];
@@ -36,25 +30,16 @@ constant bool previewSpecHasRCAS [[function_constant(6)]];
 constant uint previewSpecHDRMode [[function_constant(7)]];
 constant uint previewSpecColorMode [[function_constant(8)]];
 constant bool previewSpecPrimaryIsNV12 [[function_constant(9)]];
-constant bool previewSpecBilateralChroma [[function_constant(10)]];
 constant bool previewSpecHDR10Deband [[function_constant(11)]];
-constant bool previewSpecPreDetailHDRDeband [[function_constant(12)]];
-constant bool previewSpecFull2LSBDither [[function_constant(13)]];
 constant bool previewSpecDitherEnabled [[function_constant(14)]];
-constant bool previewSpecShaderGatherOpt [[function_constant(15)]];
-constant bool previewSpecEdgeRefine [[function_constant(16)]];
-constant bool previewSpecHudDehalo [[function_constant(17)]];
 constant bool previewSpecSpatialMovingDetail [[function_constant(18)]];
-constant bool previewSpecIconEnvelope [[function_constant(19)]];
-constant bool previewSpecAdaptiveCAS [[function_constant(20)]];
 constant bool previewSpecIdentityLow [[function_constant(21)]];
-constant bool previewSpecMotionOOBGuard [[function_constant(22)]];
-constant bool previewSpecStaticContourGuard [[function_constant(23)]];
-constant bool previewSpecHaloSuppress [[function_constant(24)]];
-constant bool previewSpecBilateralFlowRescue [[function_constant(25)]];
 constant bool previewSpecVTBorderGuard [[function_constant(26)]];
 constant bool previewSpecSameMotionLowSize [[function_constant(27)]];
 constant bool previewHasAnchorMap [[function_constant(28)]];
+constant bool previewChromaticRescue [[function_constant(29)]];
+constant bool previewChromaticRescueActive = previewSampleMid &&
+    (is_function_constant_defined(previewChromaticRescue) ? previewChromaticRescue : false);
 struct PreviewVertex {
     float4 position [[position]];
 };
@@ -194,18 +179,10 @@ static inline half3 decodeYCbCr(half y, half2 cbcr, uint hdrMode) {
     }
     if (hdrMode >= 1u) {
         half yPos = max(half(0.0), y);
-        half yAnchored;
-        half2 cBoost;
-        if (hdrMode == 2u) {
-            // C1-smooth near-black toe: Y=16 maps to strict 0.0 OLED black while keeping Y=17..33 shadow steps.
-            half t = saturate(yPos * half(1.0 / 0.08));
-            yAnchored = yPos * mix(half(0.25), half(1.0), t);
-            cBoost = cbcr * mix(half(0.75), half(1.12), t);
-        } else {
-            // Legacy hard black-floor clamp (PLAYGLIDE_HDR10_SOFT_TOE=0).
-            yAnchored = max(half(0.0), (yPos - half(0.042)) * half(1.0 / 0.958));
-            cBoost = cbcr * half(1.12);
-        }
+        // C1-smooth near-black toe: Y=16 maps to strict 0.0 OLED black while keeping Y=17..33 shadow steps.
+        half t = saturate(yPos * half(1.0 / 0.08));
+        half yAnchored = yPos * mix(half(0.25), half(1.0), t);
+        half2 cBoost = cbcr * mix(half(0.75), half(1.12), t);
         half3 rgb = saturate(half3(
             fma(half(1.4746), cBoost.y, yAnchored),
             fma(half(-0.57135), cBoost.y, fma(half(-0.16455), cBoost.x, yAnchored)),
@@ -217,61 +194,6 @@ static inline half3 decodeYCbCr(half y, half2 cbcr, uint hdrMode) {
         fma(half(1.5748), cbcr.y, y),
         fma(half(-0.468124), cbcr.y, fma(half(-0.187324), cbcr.x, y)),
         fma(half(1.8556), cbcr.x, y)));
-}
-static inline half2 sampleBilateralChroma(
-    texture2d<half, access::sample> lumaTex,
-    texture2d<half, access::sample> chromaTex,
-    float2 uv, float2 chromaOffset, half centerRawY,
-    bool gatherOpt = true
-) {
-    float2 cSize = float2(chromaTex.get_width(), chromaTex.get_height());
-    float2 invCSize = 1.0f / cSize;
-    float2 cPos = (uv + chromaOffset) * cSize - 0.5f;
-    float2 cBase = floor(cPos);
-    float2 f = saturate(cPos - cBase);
-    float2 c00 = (cBase + 0.5f) * invCSize;
-    float2 c10 = c00 + float2(invCSize.x, 0.0f);
-    float2 c01 = c00 + float2(0.0f, invCSize.y);
-    float2 c11 = c00 + invCSize;
-
-    half sw00 = half((1.0f - f.x) * (1.0f - f.y));
-    half sw10 = half(f.x * (1.0f - f.y));
-    half sw01 = half((1.0f - f.x) * f.y);
-    half sw11 = half(f.x * f.y);
-
-    half y00 = lumaTex.sample(previewSampler, c00 - chromaOffset).r;
-    half y10 = lumaTex.sample(previewSampler, c10 - chromaOffset).r;
-    half y01 = lumaTex.sample(previewSampler, c01 - chromaOffset).r;
-    half y11 = lumaTex.sample(previewSampler, c11 - chromaOffset).r;
-
-    half d00 = centerRawY - y00;
-    half d10 = centerRawY - y10;
-    half d01 = centerRawY - y01;
-    half d11 = centerRawY - y11;
-    // Smooth-luma early-out: when all four 4:2:0 luma corners match centerRawY within ~4/255,
-    // bilateral weights collapse to bilinear, saving three nearest chroma fetches per pixel.
-    if (max(max(abs(d00), abs(d10)), max(abs(d01), abs(d11))) < half(0.016)) {
-        return chromaTex.sample(previewSampler, uv + chromaOffset).rg;
-    }
-    half w00 = sw00 / fma(d00 * d00, half(1200.0), half(1.0));
-    half w10 = sw10 / fma(d10 * d10, half(1200.0), half(1.0));
-    half w01 = sw01 / fma(d01 * d01, half(1200.0), half(1.0));
-    half w11 = sw11 / fma(d11 * d11, half(1200.0), half(1.0));
-    half wSum = w00 + w10 + w01 + w11;
-
-    if (gatherOpt) {
-        float2 gatherUV = (cBase + 1.0f) * invCSize;
-        half4 gU = chromaTex.gather(previewSampler, gatherUV, int2(0), component::x);
-        half4 gV = chromaTex.gather(previewSampler, gatherUV, int2(0), component::y);
-        // Metal gather returns: x=(0,1), y=(1,1), z=(1,0), w=(0,0).
-        half4 w = half4(w01, w11, w10, w00);
-        return half2(dot(gU, w), dot(gV, w)) / max(wSum, half(1e-4));
-    }
-    half2 uv00 = chromaTex.sample(previewNearestSampler, c00).rg;
-    half2 uv10 = chromaTex.sample(previewNearestSampler, c10).rg;
-    half2 uv01 = chromaTex.sample(previewNearestSampler, c01).rg;
-    half2 uv11 = chromaTex.sample(previewNearestSampler, c11).rg;
-    return (uv00 * w00 + uv10 * w10 + uv01 * w01 + uv11 * w11) / max(wSum, half(1e-4));
 }
 // Gradient-preserving 2-tap symmetric integer-offset luma debanding for 8-bit UVC HDR10 PQ inputs.
 // Uses two L1-coherent nearest texel taps (zero bilinear edge bleed, zero trig, branchless ALU) so
@@ -310,9 +232,7 @@ static inline half3 sampleSourcePreFinalize(
     texture2d<half, access::sample> chromaTex,
     SourceUniforms src,
     float2 px,
-    bool bilateralChroma = false,
     bool hdr10Deband = false,
-    bool gatherOpt = true,
     bool useSpec = false,
     bool specWindowAA = false,
     bool specIsNV12 = false,
@@ -354,9 +274,7 @@ static inline half3 sampleSourcePreFinalize(
     } else if (isNV12) {
         half rawY = primaryTex.sample(previewSampler, uv).r;
         // flags.zw moves from chroma texel centers to the surface's 4:2:0 sample positions.
-        half2 chroma = bilateralChroma
-            ? sampleBilateralChroma(primaryTex, chromaTex, uv, src.flags.zw, rawY, gatherOpt)
-            : chromaTex.sample(previewSampler, uv + src.flags.zw).rg;
+        half2 chroma = chromaTex.sample(previewSampler, uv + src.flags.zw).rg;
         if (hdr10Deband && hdrMode >= 1u) {
             rawY = debandHDR10Luma(primaryTex, uv, px, src.clampRect, rawY);
         }
@@ -368,10 +286,10 @@ static inline half3 sampleSourcePreFinalize(
     }
     return rgb;
 }
-static inline half triangularDither(float2 px, bool full2LSB = false) {
+static inline half triangularDither(float2 px) {
     float n0 = fract(52.9829189f * fract(dot(px, float2(0.06711056f, 0.00583715f))));
     float n1 = fract(52.9829189f * fract(dot(px + float2(17.0f, 31.0f), float2(0.06711056f, 0.00583715f))));
-    return half(full2LSB ? (n0 - n1) : ((n0 - n1) * 0.5f));
+    return half((n0 - n1) * 0.5f);
 }
 // 5-tap overshoot-clamped RCAS with high-contrast static-text guard (zero ringing, zero white halos).
 static inline half previewRCASLuma(half3 rgb, bool bt2020) {
@@ -414,49 +332,44 @@ fragment half4 previewFragment(
 ) {
     float2 px = in.position.xy;
     uint postFlags = uint(uniforms.post.y + 0.5f);
-    bool bilateralChroma = previewUseSpec ? previewSpecBilateralChroma : ((postFlags & 1u) != 0u);
     bool hdr10Deband = previewUseSpec ? previewSpecHDR10Deband : ((postFlags & 2u) != 0u);
-    bool full2LSBDither = previewUseSpec ? previewSpecFull2LSBDither : ((postFlags & 8u) != 0u);
-    bool shaderGatherOpt = previewUseSpec ? previewSpecShaderGatherOpt : ((postFlags & 16u) != 0u);
     bool useOriginal = (!previewUseSpec || previewSpecCompare) && uniforms.split.x > 0.5f && px.x < uniforms.split.y;
     SourceUniforms activeSrc = useOriginal ? uniforms.original : uniforms.primary;
     bool sampleSpec = previewUseSpec && !previewSpecCompare;
     half3 rgb = useOriginal
-        ? sampleSourcePreFinalize(originalTex, originalChroma, activeSrc, px, bilateralChroma, hdr10Deband, shaderGatherOpt)
+        ? sampleSourcePreFinalize(originalTex, originalChroma, activeSrc, px, hdr10Deband)
         : sampleSourcePreFinalize(
-            primaryTex, primaryChroma, activeSrc, px, bilateralChroma, hdr10Deband, shaderGatherOpt,
+            primaryTex, primaryChroma, activeSrc, px, hdr10Deband,
             sampleSpec, previewSpecWindowAA, previewSpecPrimaryIsNV12, previewSpecHDRMode);
     if ((!previewUseSpec || previewSpecHasRCAS) && uniforms.post.x > 0.001f
         && px.x >= activeSrc.fitRect.x && px.x < activeSrc.fitMax.x
         && px.y >= activeSrc.fitRect.y && px.y < activeSrc.fitMax.y) {
-        bool rcasBilateral = shaderGatherOpt ? false : bilateralChroma;
-        bool rcasDeband = shaderGatherOpt ? false : hdr10Deband;
         half3 n = useOriginal
-            ? sampleSourcePreFinalize(originalTex, originalChroma, activeSrc, px + float2(0.0f, -1.0f), rcasBilateral, rcasDeband, shaderGatherOpt)
+            ? sampleSourcePreFinalize(originalTex, originalChroma, activeSrc, px + float2(0.0f, -1.0f), false)
             : sampleSourcePreFinalize(
-                primaryTex, primaryChroma, activeSrc, px + float2(0.0f, -1.0f), rcasBilateral, rcasDeband, shaderGatherOpt,
+                primaryTex, primaryChroma, activeSrc, px + float2(0.0f, -1.0f), false,
                 sampleSpec, previewSpecWindowAA, previewSpecPrimaryIsNV12, previewSpecHDRMode);
         half3 s = useOriginal
-            ? sampleSourcePreFinalize(originalTex, originalChroma, activeSrc, px + float2(0.0f, 1.0f), rcasBilateral, rcasDeband, shaderGatherOpt)
+            ? sampleSourcePreFinalize(originalTex, originalChroma, activeSrc, px + float2(0.0f, 1.0f), false)
             : sampleSourcePreFinalize(
-                primaryTex, primaryChroma, activeSrc, px + float2(0.0f, 1.0f), rcasBilateral, rcasDeband, shaderGatherOpt,
+                primaryTex, primaryChroma, activeSrc, px + float2(0.0f, 1.0f), false,
                 sampleSpec, previewSpecWindowAA, previewSpecPrimaryIsNV12, previewSpecHDRMode);
         half3 e = useOriginal
-            ? sampleSourcePreFinalize(originalTex, originalChroma, activeSrc, px + float2(1.0f, 0.0f), rcasBilateral, rcasDeband, shaderGatherOpt)
+            ? sampleSourcePreFinalize(originalTex, originalChroma, activeSrc, px + float2(1.0f, 0.0f), false)
             : sampleSourcePreFinalize(
-                primaryTex, primaryChroma, activeSrc, px + float2(1.0f, 0.0f), rcasBilateral, rcasDeband, shaderGatherOpt,
+                primaryTex, primaryChroma, activeSrc, px + float2(1.0f, 0.0f), false,
                 sampleSpec, previewSpecWindowAA, previewSpecPrimaryIsNV12, previewSpecHDRMode);
         half3 w = useOriginal
-            ? sampleSourcePreFinalize(originalTex, originalChroma, activeSrc, px + float2(-1.0f, 0.0f), rcasBilateral, rcasDeband, shaderGatherOpt)
+            ? sampleSourcePreFinalize(originalTex, originalChroma, activeSrc, px + float2(-1.0f, 0.0f), false)
             : sampleSourcePreFinalize(
-                primaryTex, primaryChroma, activeSrc, px + float2(-1.0f, 0.0f), rcasBilateral, rcasDeband, shaderGatherOpt,
+                primaryTex, primaryChroma, activeSrc, px + float2(-1.0f, 0.0f), false,
                 sampleSpec, previewSpecWindowAA, previewSpecPrimaryIsNV12, previewSpecHDRMode);
         bool bt2020 = activeSrc.flags.x > 1.5f || activeSrc.flags.x < -0.5f;
         rgb = previewApplyRCAS(rgb, n, s, e, w, half(uniforms.post.x), bt2020);
     }
     rgb = finalizePreviewColor(rgb, sampleSpec ? float(previewSpecColorMode) : activeSrc.flags.y);
     if ((!previewUseSpec || previewSpecDitherEnabled) && uniforms.split.z > 0.0f) {
-        rgb = saturate(rgb + half3(triangularDither(px, full2LSBDither) * half(uniforms.split.z)));
+        rgb = saturate(rgb + half3(triangularDither(px) * half(uniforms.split.z)));
     }
     return half4(rgb, half(1.0));
 }
@@ -466,8 +379,7 @@ static inline bool previewIsFiniteHalf2(half2 value) {
         && (as_type<ushort>(value.y) & 0x7C00u) != 0x7C00u;
 }
 static inline bool previewIsFiniteMotion(half2 raw, float2 value, bool safeFinite) {
-    if (safeFinite) return previewIsFiniteHalf2(raw);
-    return isfinite(value.x) && isfinite(value.y);
+    return previewIsFiniteHalf2(raw);
 }
 static inline half previewNv12Luma(half luma) {
     return fma(luma, half(255.0 / 219.0), half(-16.0 / 219.0));
@@ -475,7 +387,7 @@ static inline half previewNv12Luma(half luma) {
 static inline void sampleStaticPlane(
     texture2d<half, access::sample> lumaTex,
     texture2d<half, access::sample> chromaTex,
-    float2 uv, float2 chromaOffset, SourceUniforms src, bool windowAA, bool bilateralChroma,
+    float2 uv, float2 chromaOffset, SourceUniforms src, bool windowAA,
     thread half &outY, thread half2 &outUV
 ) {
     if (windowAA) {
@@ -494,9 +406,7 @@ static inline void sampleStaticPlane(
                + chromaTex.sample(previewSampler, uv3 + chromaOffset).rg) * half(0.25);
     } else {
         outY = lumaTex.sample(previewSampler, uv).r;
-        outUV = bilateralChroma
-            ? sampleBilateralChroma(lumaTex, chromaTex, uv, chromaOffset, outY)
-            : chromaTex.sample(previewSampler, uv + chromaOffset).rg;
+        outUV = chromaTex.sample(previewSampler, uv + chromaOffset).rg;
     }
 }
 static inline half previewReverseSmoothstep(half hi, half lo, half x) {
@@ -619,22 +529,10 @@ static inline float previewCatmullRomQuad(
     result += float(image.sample(previewSampler, float2(p3.x, p3.y)).r) * w3.x * w3.y;
     outQuad = half4(0.0);
     if (antiRing) {
-        float lo, hi;
-        if (gatherOpt) {
-            half4 g = image.gather(previewSampler, (center + 0.5f) * outInvSize, int2(0), component::x);
-            outQuad = g;
-            lo = float(min(min(g.x, g.y), min(g.z, g.w)));
-            hi = float(max(max(g.x, g.y), max(g.z, g.w)));
-        } else {
-            float2 c00 = center * outInvSize;
-            float2 c11 = (center + 1.0f) * outInvSize;
-            float s00 = float(image.sample(previewNearestSampler, float2(c00.x, c00.y)).r);
-            float s10 = float(image.sample(previewNearestSampler, float2(c11.x, c00.y)).r);
-            float s01 = float(image.sample(previewNearestSampler, float2(c00.x, c11.y)).r);
-            float s11 = float(image.sample(previewNearestSampler, float2(c11.x, c11.y)).r);
-            lo = min(min(s00, s10), min(s01, s11));
-            hi = max(max(s00, s10), max(s01, s11));
-        }
+        half4 g = image.gather(previewSampler, (center + 0.5f) * outInvSize, int2(0), component::x);
+        outQuad = g;
+        float lo = float(min(min(g.x, g.y), min(g.z, g.w)));
+        float hi = float(max(max(g.x, g.y), max(g.z, g.w)));
         result = clamp(result, lo, hi);
     }
     return result;
@@ -1119,16 +1017,16 @@ kernel void previewSelectMotion(
     float2 uv = (float2(gid) + 0.5f) / float2(w, h);
     uint motionFlags = uint(motionScale.w + 0.5f);
     uint hdrMode = motionFlags & 3u;
-    bool hudDehalo = (motionFlags & 8u) != 0u;
-    bool safeFinite = (motionFlags & 16u) != 0u;
-    bool strictFB = (motionFlags & 32u) != 0u;
-    bool mvGridAlign = (motionFlags & 64u) != 0u;
-    bool motionOOBGuard = (motionFlags & 256u) != 0u;
-    bool staticContourGuard = (motionFlags & 512u) != 0u;
-    bool bilateralFlowRescue = (motionFlags & 1024u) != 0u;
-    bool subpixelMVRefine = (motionFlags & 2048u) != 0u;
-    bool hd1080SharpnessRescue = (motionFlags & 4096u) != 0u;
-    bool chromaStaticAnchor = (motionFlags & 16384u) != 0u;
+    constexpr bool hudDehalo = true;
+    constexpr bool safeFinite = true;
+    constexpr bool strictFB = true;
+    constexpr bool mvGridAlign = true;
+    constexpr bool motionOOBGuard = true;
+    constexpr bool staticContourGuard = true;
+    constexpr bool bilateralFlowRescue = true;
+    constexpr bool subpixelMVRefine = true;
+    const bool hd1080SharpnessRescue = !previewSampleMid;
+    constexpr bool chromaStaticAnchor = true;
     bool lowStatic = false;
     if (weights.y > 0.5f) {
         half3 la = previewLowBlur(lowA, lowAChroma, uv, hdrMode);
@@ -2190,25 +2088,19 @@ fragment half4 previewHybridFragment(
         return half4(half3(0.0h), half(1.0));
     }
     uint postFlags = uint(u.post.y + 0.5f);
-    bool bilateralChroma = previewUseSpec ? previewSpecBilateralChroma : ((postFlags & 1u) != 0u);
     bool hdr10Deband = previewUseSpec ? previewSpecHDR10Deband : ((postFlags & 2u) != 0u);
-    bool preDetailHDRDeband = previewUseSpec ? previewSpecPreDetailHDRDeband : ((postFlags & 4u) != 0u);
-    bool full2LSBDither = previewUseSpec ? previewSpecFull2LSBDither : ((postFlags & 8u) != 0u);
     if ((!previewUseSpec || previewSpecCompare) && u.split.x > 0.5f && px.x < u.split.y) {
-        bool shaderGatherOpt = previewUseSpec ? previewSpecShaderGatherOpt : ((postFlags & 16u) != 0u);
-        half3 orig = sampleSourcePreFinalize(aTex, aChroma, src, px, bilateralChroma, hdr10Deband, shaderGatherOpt);
+        half3 orig = sampleSourcePreFinalize(aTex, aChroma, src, px, hdr10Deband);
         if ((!previewUseSpec || previewSpecHasRCAS) && u.post.x > 0.001f) {
-            bool rcasBilateral = shaderGatherOpt ? false : bilateralChroma;
-            bool rcasDeband = shaderGatherOpt ? false : hdr10Deband;
-            half3 n = sampleSourcePreFinalize(aTex, aChroma, src, px + float2(0.0f, -1.0f), rcasBilateral, rcasDeband, shaderGatherOpt);
-            half3 s = sampleSourcePreFinalize(aTex, aChroma, src, px + float2(0.0f, 1.0f), rcasBilateral, rcasDeband, shaderGatherOpt);
-            half3 e = sampleSourcePreFinalize(aTex, aChroma, src, px + float2(1.0f, 0.0f), rcasBilateral, rcasDeband, shaderGatherOpt);
-            half3 w = sampleSourcePreFinalize(aTex, aChroma, src, px + float2(-1.0f, 0.0f), rcasBilateral, rcasDeband, shaderGatherOpt);
+            half3 n = sampleSourcePreFinalize(aTex, aChroma, src, px + float2(0.0f, -1.0f), false);
+            half3 s = sampleSourcePreFinalize(aTex, aChroma, src, px + float2(0.0f, 1.0f), false);
+            half3 e = sampleSourcePreFinalize(aTex, aChroma, src, px + float2(1.0f, 0.0f), false);
+            half3 w = sampleSourcePreFinalize(aTex, aChroma, src, px + float2(-1.0f, 0.0f), false);
             orig = previewApplyRCAS(orig, n, s, e, w, half(u.post.x), src.flags.x > 1.5f || src.flags.x < -0.5f);
         }
         orig = finalizePreviewColor(orig, previewUseSpec ? float(previewSpecColorMode) : src.flags.y);
         if ((!previewUseSpec || previewSpecDitherEnabled) && u.split.z > 0.0f) {
-            orig = saturate(orig + half3(triangularDither(px, full2LSBDither) * half(u.split.z)));
+            orig = saturate(orig + half3(triangularDither(px) * half(u.split.z)));
         }
         return half4(orig, half(1.0));
     }
@@ -2217,19 +2109,19 @@ fragment half4 previewHybridFragment(
     uint hdrMode = previewUseSpec ? previewSpecHDRMode : (src.flags.x > 1.5f ? uint(src.flags.x - 0.5f) : 0u);
     float colorMode = previewUseSpec ? float(previewSpecColorMode) : src.flags.y;
     uint qualityFlags = uint(u.weights.w + 0.5f);
-    bool edgeRefine = previewUseSpec ? previewSpecEdgeRefine : ((qualityFlags & 1u) != 0u);
-    bool hudDehalo = previewUseSpec ? previewSpecHudDehalo : ((qualityFlags & 4u) != 0u);
+    constexpr bool edgeRefine = true;
+    constexpr bool hudDehalo = true;
     bool spatialMovingDetail = (previewUseSpec ? previewSpecSpatialMovingDetail : ((qualityFlags & 8u) != 0u)) && previewHasMotion;
-    bool iconEnvelope = previewUseSpec ? previewSpecIconEnvelope : ((qualityFlags & 16u) != 0u);
-    bool adaptiveCAS = previewUseSpec ? previewSpecAdaptiveCAS : ((qualityFlags & 32u) != 0u);
+    const bool iconEnvelope = !previewHasMotion;
+    constexpr bool adaptiveCAS = true;
     bool identityLow = previewUseSpec ? previewSpecIdentityLow : ((qualityFlags & 64u) != 0u);
-    bool motionOOBGuard = previewUseSpec ? previewSpecMotionOOBGuard : ((qualityFlags & 256u) != 0u);
-    bool shaderGatherOpt = previewUseSpec ? previewSpecShaderGatherOpt : ((qualityFlags & 512u) != 0u);
-    bool staticContourGuard = previewUseSpec ? previewSpecStaticContourGuard : ((qualityFlags & 1024u) != 0u);
-    bool haloSuppress = previewUseSpec ? previewSpecHaloSuppress : ((qualityFlags & 2048u) != 0u);
-    bool bilateralFlowRescue = previewUseSpec ? previewSpecBilateralFlowRescue : ((qualityFlags & 4096u) != 0u);
+    constexpr bool motionOOBGuard = true;
+    constexpr bool shaderGatherOpt = true;
+    constexpr bool staticContourGuard = true;
+    constexpr bool haloSuppress = true;
+    constexpr bool bilateralFlowRescue = true;
     bool vtBorderGuard = previewUseSpec ? previewSpecVTBorderGuard : ((qualityFlags & 8192u) != 0u);
-    bool chromaStaticAnchor = (qualityFlags & 32768u) != 0u;
+    constexpr bool chromaStaticAnchor = true;
     half4 md = half4(0.0);
     bool lowStatic = false;
     bool hasPorterDuff = false;
@@ -2259,15 +2151,15 @@ fragment half4 previewHybridFragment(
         ? smoothstep(half(0.05), half(0.45), min(md.z, md.w)) : half(0.0);
     bool windowAA = previewUseSpec ? previewSpecWindowAA : (u.split.w > 0.5f && src.fitMax.z > 0.0f);
     float2 srcTexStep = 1.0f / float2(aTex.get_width(), aTex.get_height());
-    bool preDebandActive = hdr10Deband && preDetailHDRDeband && hdrMode >= 1u && !windowAA;
+    bool preDebandActive = hdr10Deband && hdrMode >= 1u && !windowAA;
     float srcPixelsPerOutPixel = windowAA ? (float(aTex.get_width()) * src.fitMax.z * 4.0f) : 1.0f;
     half detailScale = windowAA ? half(1.0f - smoothstep(1.0f, 2.0f, srcPixelsPerOutPixel)) : half(1.0);
     half staticW = half(0.0);
     half yA = half(0.0), yB = half(0.0);
     half2 caUV = half2(0.0), cbUV = half2(0.0);
     if (lowStatic) {
-        sampleStaticPlane(aTex, aChroma, uv, u.offsets.xy, src, windowAA, false, yA, caUV);
-        sampleStaticPlane(bTex, bChroma, uv, u.offsets.zw, src, windowAA, false, yB, cbUV);
+        sampleStaticPlane(aTex, aChroma, uv, u.offsets.xy, src, windowAA, yA, caUV);
+        sampleStaticPlane(bTex, bChroma, uv, u.offsets.zw, src, windowAA, yB, cbUV);
         half dY = (yA - yB) * half(255.0 / 219.0);
         half2 dCbCr = (caUV - cbUV) * half(255.0 / 224.0);
         half dR, dG, dB;
@@ -2300,9 +2192,7 @@ fragment half4 previewHybridFragment(
                 debYB = debandHDR10Luma(bTex, uv, px, src.clampRect, yB);
             }
             half rawStaticY = mix(debYA, debYB, tHalf);
-            half2 rawStaticUV = (bilateralChroma && !windowAA)
-                ? sampleBilateralChroma(aTex, aChroma, uv, u.offsets.xy, rawStaticY, shaderGatherOpt)
-                : mix(caUV, cbUV, tHalf);
+            half2 rawStaticUV = mix(caUV, cbUV, tHalf);
             half yStatic = saturate(previewNv12Luma(rawStaticY));
             if ((!previewUseSpec || previewSpecHasRCAS) && rcasStrength > half(0.001)) {
                 half yN = saturate(previewNv12Luma(mix(
@@ -2326,7 +2216,7 @@ fragment half4 previewHybridFragment(
             half2 cbcrStatic = fma(rawStaticUV, half(255.0 / 224.0), half(-128.0 / 224.0));
             half3 rgb = finalizePreviewColor(decodeYCbCr(yStatic, cbcrStatic, hdrMode), colorMode);
             if ((!previewUseSpec || previewSpecDitherEnabled) && u.split.z > 0.0f) {
-                rgb = saturate(rgb + half3(triangularDither(px, full2LSBDither) * half(u.split.z)));
+                rgb = saturate(rgb + half3(triangularDither(px) * half(u.split.z)));
             }
             return half4(rgb, half(1.0));
         }
@@ -2361,10 +2251,7 @@ fragment half4 previewHybridFragment(
         }
         midY = saturate(previewNv12Luma(midRaw));
     }
-    half midRawY = clamp(fma(midY, half(219.0 / 255.0), half(16.0 / 255.0)), half(16.0 / 255.0), half(235.0 / 255.0));
-    half2 midUV = bilateralChroma
-        ? sampleBilateralChroma(lowMidTex, lowMidChroma, uv, lowChromaOffset, midRawY, shaderGatherOpt)
-        : lowMidChroma.sample(previewSampler, uv + lowChromaOffset).rg;
+    half2 midUV = lowMidChroma.sample(previewSampler, uv + lowChromaOffset).rg;
     half vtBorderCorruptW = vtBorderGuard
         ? previewVTVerticalBorderGuard(
             lowATex, lowAChroma, lowBTex, lowBChroma, lowMidTex, uv, lowChromaOffset, tHalf, midY, midUV)
@@ -2527,7 +2414,7 @@ fragment half4 previewHybridFragment(
             half baseY = midY;
             half2 baseUV = midUV;
             bool rejectUncontaminatedDisocc = false;
-            bool hudDehaloV2 = ((qualityFlags & 16384u) != 0u) && ((qualityFlags & 65536u) == 0u);
+            bool hudDehaloV2 = (qualityFlags & 65536u) == 0u;
             bool verifiedHUDDisocc = false;
             if (hudDehalo) {
                 if (wB > half(0.70) && wA < half(0.05)) {
@@ -2773,8 +2660,8 @@ fragment half4 previewHybridFragment(
                         : (half(1.0) - smoothstep(half(0.025), half(0.065), midDev));
                     half stYA = half(0.0), stYB = half(0.0);
                     half2 stCA = half2(0.0), stCB = half2(0.0);
-                    sampleStaticPlane(aTex, aChroma, uv, u.offsets.xy, src, windowAA, false, stYA, stCA);
-                    sampleStaticPlane(bTex, bChroma, uv, u.offsets.zw, src, windowAA, false, stYB, stCB);
+                    sampleStaticPlane(aTex, aChroma, uv, u.offsets.xy, src, windowAA, stYA, stCA);
+                    sampleStaticPlane(bTex, bChroma, uv, u.offsets.zw, src, windowAA, stYB, stCB);
                     half dSC = length((stCA - stCB) * half(255.0 / 224.0));
                     half strokeW = (half(1.0) - smoothstep(half(0.005), half(0.012), dSY))
                         * (half(1.0) - smoothstep(half(0.012), half(0.024), dSC))
@@ -2863,7 +2750,7 @@ fragment half4 previewHybridFragment(
     half haloSuppressW = half(0.0);
     // When Pre-VT inpainting already removed persistent HUD before VT, midY is HUD-free so
     // Karis/Salvi temporal-spatial box clamping must stand down to avoid clamping true moving walls.
-    bool hudDehaloV2Post = ((qualityFlags & 16384u) != 0u) && !preVTApplied;
+    bool hudDehaloV2Post = !preVTApplied;
     if (haloSuppress && previewHasMotion && !lowStatic && motionConf < half(0.35)) {
         half lowAY = saturate(previewNv12Luma(lowATex.sample(previewSampler, uv).r));
         half lowBY = saturate(previewNv12Luma(lowBTex.sample(previewSampler, uv).r));
@@ -3108,16 +2995,10 @@ fragment half4 previewHybridFragment(
             y, saturate(y + (rN - rC)), saturate(y + (rS - rC)),
             saturate(y + (rE - rC)), saturate(y + (rW - rC)), effectiveRCAS);
     }
-    if (hdr10Deband && !preDetailHDRDeband && hdrMode >= 1u && !windowAA
-        && vtBorderCorruptW < half(0.01) && pdStaticW < half(0.5)) {
-        half rawOutY = clamp(fma(y, half(219.0 / 255.0), half(16.0 / 255.0)), half(16.0 / 255.0), half(235.0 / 255.0));
-        rawOutY = debandHDR10Luma(lowMidTex, uv, px, src.clampRect, rawOutY);
-        y = saturate(previewNv12Luma(rawOutY));
-    }
     half2 cbcr = fma(outChroma, half(255.0 / 224.0), half(-128.0 / 224.0));
     half3 rgb = finalizePreviewColor(decodeYCbCr(y, cbcr, hdrMode), colorMode);
     if ((!previewUseSpec || previewSpecDitherEnabled) && u.split.z > 0.0f) {
-        rgb = saturate(rgb + half3(triangularDither(px, full2LSBDither) * half(u.split.z)));
+        rgb = saturate(rgb + half3(triangularDither(px) * half(u.split.z)));
     }
     return half4(rgb, half(1.0));
 }
@@ -3157,36 +3038,33 @@ fragment half4 previewHybridBGRAFragment(
     if (px.x < src.fitRect.x || px.x >= src.fitMax.x || px.y < src.fitRect.y || px.y >= src.fitMax.y) {
         return half4(half3(0.0h), half(1.0));
     }
-    uint postFlags = uint(u.post.y + 0.5f);
-    bool bilateralChroma = (postFlags & 1u) != 0u;
-    bool full2LSBDither = (postFlags & 8u) != 0u;
     bool bt2020 = src.flags.x < -0.5f;
     uint lowHDRMode = bt2020 ? 3u : 0u;
     float colorMode = src.flags.y;
     half rcasStrength = half(u.post.x);
     if (u.split.x > 0.5f && px.x < u.split.y) {
-        half3 orig = sampleSourcePreFinalize(aTex, aTex, src, px, false, false, true);
+        half3 orig = sampleSourcePreFinalize(aTex, aTex, src, px, false);
         if (rcasStrength > half(0.001)) {
-            half3 n = sampleSourcePreFinalize(aTex, aTex, src, px + float2(0.0f, -1.0f), false, false, true);
-            half3 s = sampleSourcePreFinalize(aTex, aTex, src, px + float2(0.0f, 1.0f), false, false, true);
-            half3 e = sampleSourcePreFinalize(aTex, aTex, src, px + float2(1.0f, 0.0f), false, false, true);
-            half3 w = sampleSourcePreFinalize(aTex, aTex, src, px + float2(-1.0f, 0.0f), false, false, true);
+            half3 n = sampleSourcePreFinalize(aTex, aTex, src, px + float2(0.0f, -1.0f), false);
+            half3 s = sampleSourcePreFinalize(aTex, aTex, src, px + float2(0.0f, 1.0f), false);
+            half3 e = sampleSourcePreFinalize(aTex, aTex, src, px + float2(1.0f, 0.0f), false);
+            half3 w = sampleSourcePreFinalize(aTex, aTex, src, px + float2(-1.0f, 0.0f), false);
             orig = previewApplyRCAS(orig, n, s, e, w, rcasStrength, bt2020);
         }
         orig = finalizePreviewColor(orig, colorMode);
-        if (u.split.z > 0.0f) orig = saturate(orig + half3(triangularDither(px, full2LSBDither) * half(u.split.z)));
+        if (u.split.z > 0.0f) orig = saturate(orig + half3(triangularDither(px) * half(u.split.z)));
         return half4(orig, half(1.0));
     }
     float2 normalized = (px - src.fitRect.xy) * src.fitRect.zw;
     float2 uv = clamp(fma(normalized, src.uvRect.zw, src.uvRect.xy), src.clampRect.xy, src.clampRect.zw);
     uint qualityFlags = uint(u.weights.w + 0.5f);
-    bool edgeRefine = (qualityFlags & 1u) != 0u;
-    bool iconEnvelope = (qualityFlags & 16u) != 0u;
-    bool adaptiveCAS = (qualityFlags & 32u) != 0u;
+    constexpr bool edgeRefine = true;
+    constexpr bool iconEnvelope = true;
+    constexpr bool adaptiveCAS = true;
     bool identityLow = (qualityFlags & 64u) != 0u;
-    bool motionOOBGuard = (qualityFlags & 256u) != 0u;
-    bool shaderGatherOpt = (qualityFlags & 512u) != 0u;
-    bool vtBorderGuard = (qualityFlags & 8192u) != 0u;
+    constexpr bool motionOOBGuard = true;
+    constexpr bool shaderGatherOpt = true;
+    constexpr bool vtBorderGuard = true;
     half tHalf = half(u.weights.x);
     float2 pxUVStep = src.fitRect.zw * src.uvRect.zw;
     bool windowAA = u.split.w > 0.5f && src.fitMax.z > 0.0f;
@@ -3232,7 +3110,7 @@ fragment half4 previewHybridBGRAFragment(
                 outStatic = previewApplyRCAS(outStatic, cN, cS, cE, cW, rcasStrength, bt2020);
             }
             half3 rgb = finalizePreviewColor(outStatic, colorMode);
-            if (u.split.z > 0.0f) rgb = saturate(rgb + half3(triangularDither(px, full2LSBDither) * half(u.split.z)));
+            if (u.split.z > 0.0f) rgb = saturate(rgb + half3(triangularDither(px) * half(u.split.z)));
             return half4(rgb, half(1.0));
         }
     }
@@ -3258,10 +3136,7 @@ fragment half4 previewHybridBGRAFragment(
             : half(previewCatmullRom(lowMidTex, uv, edgeRefine, shaderGatherOpt));
         midY = saturate(previewNv12Luma(midRaw));
     }
-    half midRawY = clamp(fma(midY, half(219.0 / 255.0), half(16.0 / 255.0)), half(16.0 / 255.0), half(235.0 / 255.0));
-    half2 midUV = bilateralChroma
-        ? sampleBilateralChroma(lowMidTex, lowMidChroma, uv, float2(0.0f), midRawY, shaderGatherOpt)
-        : lowMidChroma.sample(previewSampler, uv).rg;
+    half2 midUV = lowMidChroma.sample(previewSampler, uv).rg;
     half vtBorderCorruptW = vtBorderGuard
         ? previewVTVerticalBorderGuard(
             lowATex, lowAChroma, lowBTex, lowBChroma, lowMidTex, uv, float2(0.0f), tHalf, midY, midUV)
@@ -3308,6 +3183,6 @@ fragment half4 previewHybridBGRAFragment(
         color = mix(color, staticRGB, staticW);
     }
     half3 rgb = finalizePreviewColor(color, colorMode);
-    if (u.split.z > 0.0f) rgb = saturate(rgb + half3(triangularDither(px, full2LSBDither) * half(u.split.z)));
+    if (u.split.z > 0.0f) rgb = saturate(rgb + half3(triangularDither(px) * half(u.split.z)));
     return half4(rgb, half(1.0));
 }

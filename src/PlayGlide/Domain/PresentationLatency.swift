@@ -375,19 +375,8 @@ struct PresentationLatency: Sendable {
 /// Maps source PTS onto the callback clock without changing either endpoint's media timestamp.
 /// A single late callback does not move the presentation phase; two agree on a clock jump.
 struct CaptureClock: Sendable {
-    static let decoupleTransportFloor =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_CLOCK_TRANSPORT_FLOOR"] != "0"
-    /// Use asymmetric lower-envelope tracking (fast downward attack, slow upward release) to lock onto
-    /// the zero-queue arrival floor under one-sided UVC burst sawtooth (`PLAYGLIDE_CLOCK_LOWER_ENVELOPE=1`).
-    static let lowerEnvelopeEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_CLOCK_LOWER_ENVELOPE"] == "1"
-    /// Rebase `CaptureClock` seamlessly when `ContentCadence` expires an unclosed `phaseSlipOffset`
-    /// back to raw PTS on a normal content interval (`PLAYGLIDE_SLIP_EXPIRY_REBASE=0` opts out for A/B).
-    static let slipExpiryRebaseEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_SLIP_EXPIRY_REBASE"] != "0"
     private static let lockWarmupSamples = 60
     private static let transportJitterFloor = 0.011
-    private let tracksLowerEnvelope: Bool
     private let filtersOutlierJitter: Bool
     private let guardSawtoothConsistent: Bool
     private var offset: Double?
@@ -400,11 +389,9 @@ struct CaptureClock: Sendable {
     private(set) var jitter = 0.0
 
     init(
-        tracksLowerEnvelope: Bool = CaptureClock.lowerEnvelopeEnabled,
-        filtersOutlierJitter: Bool = DrawableSelectionBudget.budgetSpikeCapEnabled,
+        filtersOutlierJitter: Bool = true,
         guardSawtoothConsistent: Bool = ContentCadence.cadenceSlipGuardEnabled
     ) {
-        self.tracksLowerEnvelope = tracksLowerEnvelope
         self.filtersOutlierJitter = filtersOutlierJitter
         self.guardSawtoothConsistent = guardSawtoothConsistent
     }
@@ -447,8 +434,7 @@ struct CaptureClock: Sendable {
         if !filtersOutlierJitter {
             jitter += 0.05 * (abs(error) - jitter)
         }
-        let outlierThreshold =
-            Self.decoupleTransportFloor ? Self.transportJitterFloor : min(Self.transportJitterFloor, interval / 3)
+        let outlierThreshold = Self.transportJitterFloor
         if abs(error) > outlierThreshold {
             if error * outside > 0 {
                 outsideStreak += 1
@@ -494,20 +480,8 @@ struct CaptureClock: Sendable {
             // Converge quickly on startup/reset, then tighten loop bandwidth so periodic capture-card
             // USB delivery sawtooth (~±7.5 ms every ~233 ms) does not wobble deadlines across refresh slots.
             let locked = lockedSamples >= Self.lockWarmupSamples
-            let offsetGain: Double
-            let driftGain: Double
-            if tracksLowerEnvelope {
-                if error < 0 {
-                    offsetGain = locked ? 0.20 : 0.45
-                    driftGain = locked ? 0.0005 : 0.002
-                } else {
-                    offsetGain = locked ? 0.004 : 0.02
-                    driftGain = locked ? 0.0001 : 0.0008
-                }
-            } else {
-                offsetGain = locked ? 0.025 : 0.1
-                driftGain = locked ? 0.0003 : 0.0025
-            }
+            let offsetGain = locked ? 0.025 : 0.1
+            let driftGain = locked ? 0.0003 : 0.0025
             self.offset = offset + offsetGain * error + drift
             drift = min(interval * 0.002, max(-interval * 0.002, drift + driftGain * error))
             if !locked { lockedSamples += 1 }
@@ -517,35 +491,17 @@ struct CaptureClock: Sendable {
 }
 
 struct DrawableSelectionBudget {
-    /// Include completed Metal GPU execution duration in the late-selection submission budget
-    /// (`PLAYGLIDE_BUDGET_GPU_TIME=1` remains opt-in: real PS5 4K@59.94 HDR10 ABBA showed adding GPU time
-    /// onto `CAMetalDisplayLink.targetTimestamp` shrinks late-selection wait and regresses `interval p99`).
-    static let budgetGPUTimeEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_BUDGET_GPU_TIME"] == "1"
-
-    /// Cap transient encoding/GPU spikes in `DrawableSelectionBudget` at `maximumBudget` (6.5 ms) and filter
-    /// outlier spikes in `CaptureClock` / `DisplayClock` (`PLAYGLIDE_BUDGET_SPIKE_CAP=0` restores legacy behavior).
-    static let budgetSpikeCapEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_BUDGET_SPIKE_CAP"] != "0"
-
     /// Keep 1.8 ms minimum margin before `targetTimestamp` (Direct Metal encode+render takes ~0.3 ms;
-    /// `recordEncoding` / `recordGPUExecution` dynamically widen the margin for slower paths) while allowing
+    /// `recordEncoding` dynamically widens the margin for slower paths) while allowing
     /// up to 6.0 ms late-selection wait on 120 Hz Direct-to-Display scanout.
     private static let minimumBudget = 0.0018
     private static let maximumBudget = 0.0065
     private static let maximumDelay = 0.006
     private static let safetyMargin = 0.0005
-    private var cpuEncodingBudget = 0.0
-    private var gpuExecutionBudget = 0.0
     private var encodingBudget = minimumBudget
-    private let includesGPUTime: Bool
     private let capsSpikes: Bool
 
-    init(
-        includesGPUTime: Bool = DrawableSelectionBudget.budgetGPUTimeEnabled,
-        capsSpikes: Bool = DrawableSelectionBudget.budgetSpikeCapEnabled
-    ) {
-        self.includesGPUTime = includesGPUTime
+    init(capsSpikes: Bool = true) {
         self.capsSpikes = capsSpikes
     }
 
@@ -585,33 +541,12 @@ struct DrawableSelectionBudget {
 
     mutating func recordEncoding(seconds: Double) {
         guard seconds.isFinite, seconds >= 0 else { return }
-        if includesGPUTime {
-            let tracked = capsSpikes ? min(seconds, Self.maximumBudget) : seconds
-            cpuEncodingBudget = max(cpuEncodingBudget * 0.95, tracked)
-            updateEffectiveBudget()
-        } else {
-            let next = max(Self.minimumBudget, encodingBudget * 0.95, seconds + Self.safetyMargin)
-            encodingBudget = capsSpikes ? min(Self.maximumBudget, next) : next
-        }
-    }
-
-    mutating func recordGPUExecution(seconds: Double) {
-        guard includesGPUTime, seconds.isFinite, seconds >= 0 else { return }
-        let tracked = capsSpikes ? min(seconds, Self.maximumBudget) : seconds
-        gpuExecutionBudget = max(gpuExecutionBudget * 0.95, tracked)
-        updateEffectiveBudget()
-    }
-
-    private mutating func updateEffectiveBudget() {
-        let combined = cpuEncodingBudget + gpuExecutionBudget + Self.safetyMargin
-        encodingBudget = min(Self.maximumBudget, max(Self.minimumBudget, combined))
+        let next = max(Self.minimumBudget, encodingBudget * 0.95, seconds + Self.safetyMargin)
+        encodingBudget = capsSpikes ? min(Self.maximumBudget, next) : next
     }
 }
 
 struct LivePairTiming: Sendable {
-    static let exactBootstrapEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_BOOTSTRAP_EXACT"] != "0"
-
     let sequence: Int64
     let sourcePTS: Double
     let anchor: Double
@@ -632,12 +567,8 @@ struct LivePairTiming: Sendable {
         requiredDelay = max(requiredDelay, ready - anchor + sourcePTS - pts)
         if outputs == 0 {
             if bootstrap {
-                if Self.exactBootstrapEnabled {
-                    let extra = max(0, bufferedFrames - 1) * outputInterval
-                    delay = max(delay, requiredDelay + 0.001 + extra)
-                } else {
-                    delay = max(delay, requiredDelay + outputInterval * bufferedFrames)
-                }
+                let extra = max(0, bufferedFrames - 1) * outputInterval
+                delay = max(delay, requiredDelay + 0.001 + extra)
             } else if resumesAfterHold {
                 // The first native operation after idle can finish later than the old p95.
                 let extra = max(0, bufferedFrames - 1) * outputInterval
@@ -674,16 +605,6 @@ struct LiveFrameTiming: Sendable {
 
 /// Serial FrameProcessor-owned policy. Only native completion/read-only publication counts as readiness.
 struct LivePresentationController: Sendable {
-    /// Preserve `CaptureClock` and recent readiness samples on continuous-PTS `cadenceChanged` resets
-    /// instead of re-entering cold bootstrap (`PLAYGLIDE_PRESERVE_CONTINUOUS_CLOCK=0` opts out for A/B).
-    static let preserveContinuousClockEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_PRESERVE_CONTINUOUS_CLOCK"] != "0"
-
-    /// Smoothly decay 1× passthrough scheduling delay toward the cold floor during sustained 60 fps menus
-    /// while preserving learned 2× readiness for instant return (`PLAYGLIDE_PASSTHROUGH_DELAY_DECAY=1`).
-    static let passthroughDelayDecayEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_PASSTHROUGH_DELAY_DECAY"] == "1"
-
     static let minimumSevereExecution = 0.1
     private static let readinessWindow = 1.0
     private static let decoupledArrivalWindow = 2.0
@@ -694,7 +615,6 @@ struct LivePresentationController: Sendable {
     private static let decoupledBackoffRecoveryWindow = 6.0
     private static let maximumReadinessHold = 2.0
     private static let minimumReadinessSamples = 8
-    private static let passthroughDecayConfirmationFrames = 8
 
     private struct Sample: Sendable {
         let time: Double
@@ -706,18 +626,6 @@ struct LivePresentationController: Sendable {
         let budget: Double
         let severe: Bool
     }
-    /// Back off shrink cooldown to 2.5–4.0 s when recurring ANE DVFS waves repeatedly trigger re-expansion
-    /// within 4 s of shrinking, so `selectedDelay` stops shrinking repeatedly off the same cliff
-    /// (`PLAYGLIDE_ADAPTIVE_SHRINK_COOLDOWN=0` restores fixed 0.25 s cooldown for A/B rollback).
-    static let adaptiveShrinkCooldownEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_ADAPTIVE_SHRINK_COOLDOWN"] != "0"
-
-    /// Prevent transient 720p Adaptive Flow Scale pairs (~3.5 ms VT) from shrinking `selectedDelay` below
-    /// the learned 1080p readiness floor (~11.7 ms VT), eliminating multi-pair deadline misses when camera pans
-    /// decelerate back to 1080p (`PLAYGLIDE_ADAPTIVE_DELAY_FLOOR=0` opts out for A/B rollback).
-    static let adaptiveDelayFloorEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_ADAPTIVE_DELAY_FLOOR"] != "0"
-
     /// Avoid double-counting transport arrival jitter (`2 * clock.jitter`) on top of empirical `p95(requiredDelay)`
     /// by bounding `target` with a decoupled compositional upper bound:
     /// `min(baselineTarget, max(p95 + 2 ms, p98_2s(arrival - anchor) + p98_4s(compute + phase) + 2 ms))`,
@@ -746,8 +654,6 @@ struct LivePresentationController: Sendable {
     private var resumeSampleWindow: (oldest: Double, expires: Double)?
     private var needsResumeSeed = false
     private var passthroughActive = false
-    private var passthroughDelay: Double?
-    private var passthroughFramesSinceStart = 0
     private var selectedDelay = 0.0
     private var fullScaleSamples: [Double] = []
     private var fullScaleRequiredFloor = 0.0
@@ -775,14 +681,14 @@ struct LivePresentationController: Sendable {
     private(set) var transitions = 0
     private(set) var clock = CaptureClock()
     var sampleCount: Int { samples.count }
-    var hasLearnedDelay: Bool { selectedDelay > 0 || passthroughDelay != nil }
+    var hasLearnedDelay: Bool { selectedDelay > 0 }
     var usesDecoupledPlayoutBound: Bool { decoupledPlayoutBound }
     var currentDecoupledBackoffFraction: Double { decoupledBackoffFraction }
 
     init(
-        adaptiveShrinkCooldown: Bool = LivePresentationController.adaptiveShrinkCooldownEnabled,
-        preservesLongPassthroughHold: Bool = ContentCadence.highRefresh120HzHysteresisEnabled,
-        adaptiveDelayFloor: Bool = LivePresentationController.adaptiveDelayFloorEnabled,
+        adaptiveShrinkCooldown: Bool = true,
+        preservesLongPassthroughHold: Bool = true,
+        adaptiveDelayFloor: Bool = true,
         decoupledPlayoutBound: Bool = LivePresentationController.decoupledPlayoutBoundEnabled,
         smoothDelayGrowth: Bool = LivePresentationController.smoothDelayGrowthEnabled
     ) {
@@ -803,10 +709,8 @@ struct LivePresentationController: Sendable {
         overrunEndedAt = nil
         // Keep the overload hold and its probe schedule across reference resets.
         if preservesLongPassthroughHold, let now, passthroughActive {
-            // Freeze passthrough delay decay across menu static holds even when 60 fps passthrough lasted
-            // longer than 2 s without appending 2× readiness samples, preserving both `passthroughDelay`
-            // and learned 2× readiness for instant return to interpolation.
-            passthroughFramesSinceStart = 0
+            // Preserve learned 2× readiness across menu static holds even when 60 fps passthrough lasted
+            // longer than 2 s without appending 2× readiness samples, for instant return to interpolation.
             if let last = samples.last?.time, now >= last, now - last > ContentCadence.maximumInterpolationGap {
                 let relearningTime = Double(Self.minimumReadinessSamples + 2) * previousInterval
                 resumeSampleWindow = (last - Self.readinessWindow, now + min(Self.readinessWindow, relearningTime))
@@ -818,10 +722,6 @@ struct LivePresentationController: Sendable {
             clearReadiness()
             previousInterval = 0
             return
-        }
-        if passthroughActive {
-            // Freeze passthrough delay decay across short static holds until active frames confirm again.
-            passthroughFramesSinceStart = 0
         }
         if now - last > ContentCadence.maximumInterpolationGap {
             // Keep the last active window while fresh pairs replace it after a short static hold.
@@ -844,8 +744,6 @@ struct LivePresentationController: Sendable {
         resumeSampleWindow = nil
         needsResumeSeed = false
         passthroughActive = false
-        passthroughDelay = nil
-        passthroughFramesSinceStart = 0
         selectedDelay = 0
         fullScaleSamples.removeAll(keepingCapacity: true)
         fullScaleRequiredFloor = 0
@@ -869,47 +767,21 @@ struct LivePresentationController: Sendable {
 
     /// Schedules a native 1× frame inside a 2× session (e.g., 60 fps menu inside 30→60) on the shared
     /// `anchor + delay` timeline without decaying learned 2× readiness samples or interval history.
-    /// When `decayPassthroughDelay` is enabled, sustained passthrough gradually lowers the active passthrough
-    /// delay toward `max(coldDelay, minimumDelayFloor)` while keeping `selectedDelay` intact for returning to 2×
-    /// and freezing decay across menu static-hold endpoints.
     mutating func passthroughFrame(
         sequence: Int64, pts: Double, anchor: Double, outputInterval: Double,
         bufferedFrames: Double, now: Double, activatePassthrough: Bool = true,
-        compactColdDelay: Bool = ContentCadence.interactiveSixtyGuardEnabled,
-        decayPassthroughDelay: Bool = LivePresentationController.passthroughDelayDecayEnabled,
+        compactColdDelay: Bool = true,
         minimumDelayFloor: Double = 0
     ) -> LiveFrameTiming {
         let interval = max(0.001, outputInterval)
         let extra = max(0, bufferedFrames - 1) * interval
         let coldDelay = compactColdDelay ? (interval + extra) : (interval * 2 + extra)
         let floor = minimumDelayFloor.isFinite && minimumDelayFloor > 0 ? minimumDelayFloor : 0
-        let decayFloor = max(coldDelay, floor)
-        let delay: Double
         if activatePassthrough {
-            if !passthroughActive {
-                passthroughActive = true
-                passthroughFramesSinceStart = 0
-                passthroughDelay = max(decayFloor, selectedDelay > 0 ? selectedDelay : coldDelay)
-            }
-            passthroughFramesSinceStart += 1
-            var activeDelay = max(decayFloor, passthroughDelay ?? (selectedDelay > 0 ? selectedDelay : coldDelay))
-            if decayPassthroughDelay,
-                passthroughFramesSinceStart > Self.passthroughDecayConfirmationFrames,
-                activeDelay > decayFloor
-            {
-                let step = min(0.0005, interval / 32)
-                activeDelay = max(decayFloor, activeDelay - step)
-                passthroughDelay = activeDelay
-            }
-            delay = activeDelay
-        } else if passthroughActive {
-            // Keep the active passthrough delay steady across static-hold pause/scroll transitions
-            // instead of jumping back to the 2× delay and triggering audio resyncs.
-            passthroughFramesSinceStart = 0
-            delay = max(decayFloor, passthroughDelay ?? (selectedDelay > 0 ? selectedDelay : coldDelay))
-        } else {
-            delay = max(floor, selectedDelay > 0 ? selectedDelay : coldDelay)
+            passthroughActive = true
         }
+        let baseDelay = passthroughActive ? max(coldDelay, floor) : floor
+        let delay = max(baseDelay, selectedDelay > 0 ? selectedDelay : coldDelay)
         let pair = LivePairTiming(
             sequence: sequence, sourcePTS: pts, anchor: anchor, interval: interval,
             multiplier: 1, probe: false, evaluate: false, bootstrap: false, delay: delay)
@@ -934,8 +806,6 @@ struct LivePresentationController: Sendable {
         previousInterval = interval
         if passthroughActive {
             passthroughActive = false
-            passthroughDelay = nil
-            passthroughFramesSinceStart = 0
             if let last = samples.last?.time, samples.count >= Self.minimumReadinessSamples,
                 now >= last, selectedDelay > 0
             {

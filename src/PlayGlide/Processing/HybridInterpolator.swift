@@ -232,28 +232,19 @@ final class HybridInterpolator {
         let library: any MTLLibrary
         let shrinkLuma: any MTLComputePipelineState
         let shrinkChroma: any MTLComputePipelineState
-        let buildStaticAnchorMapLuma: any MTLComputePipelineState
-        let buildStaticAnchorMapChroma: any MTLComputePipelineState
+        let buildStaticAnchorMap: any MTLComputePipelineState
         let updateHUDPersistMap: any MTLComputePipelineState
-        let poolPersistOpaque4x: any MTLComputePipelineState
         let poolOpqZoneRaw4x: any MTLComputePipelineState
         let poolGradZoneSparseTG4x: any MTLComputePipelineState
         let gateOpqSeedsTG: any MTLComputePipelineState
         let dilateMask2DTG: any MTLComputePipelineState
         let dilateMask2DSparseTG: any MTLComputePipelineState
-        let dilateGradH1D: any MTLComputePipelineState
-        let gateOpqSeedsByGradV: any MTLComputePipelineState
-        let dilateMask1D: any MTLComputePipelineState
         let buildHUDInpaintMask: any MTLComputePipelineState
         let seedHUDInpaintL1: any MTLComputePipelineState
         let pullPushDownPair: any MTLComputePipelineState
         let pullPushUpPair: any MTLComputePipelineState
         let finalizeHUDInpaintPair: any MTLComputePipelineState
         let stampPorterDuffAnchor: any MTLComputePipelineState
-        let selectMotion: any MTLComputePipelineState
-        let selectMotionBidir: any MTLComputePipelineState
-        let selectMotionSampleMid: any MTLComputePipelineState
-        let selectMotionBidirSampleMid: any MTLComputePipelineState
         let specializedSelectMotion: SelectMotionPipelineCache
         let mergeNV12: any MTLComputePipelineState
         let mergeBGRA: any MTLComputePipelineState
@@ -272,112 +263,7 @@ final class HybridInterpolator {
     static let chromaticRescueEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_CHROMATIC_RESCUE"] != "0"
 
-    static let lazyResourcesEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_LAZY_RESOURCES"] != "0"
-    /// Contrast-gated background motion borrowing around static high-contrast HUD text
-    /// (`PLAYGLIDE_HYBRID_HUD_DEHALO=0` opts out for A/B rollback).
-    static let hudDehaloEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_HUD_DEHALO"] != "0"
-    /// Fuse hybrid midpoint composition directly into the 10-bit `MTLFXSpatialScaler` input texture on one
-    /// `MTLCommandBuffer` (`PLAYGLIDE_SPATIAL_DEFERRED_COMPOSE=0` restores eager 420v round-trip for A/B rollback).
-    static let spatialDeferredComposeEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_SPATIAL_DEFERRED_COMPOSE"] != "0"
-    /// Fallback to the ready VT midpoint instead of holding the previous original frame if deferred hybrid
-    /// texture mapping fails (`PLAYGLIDE_DEFERRED_FALLBACK_MIDPOINT=0` restores previous-frame placeholder).
-    static let deferredFallbackMidpointEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_DEFERRED_FALLBACK_MIDPOINT"] != "0"
-    /// Use IEEE-754 exponent bit-mask checks for motion vectors so Metal's default fast-math mode cannot
-    /// optimize `isfinite()` away (`PLAYGLIDE_SHADER_SAFE_FINITE=0` restores legacy `isfinite` for A/B).
-    static let shaderSafeFiniteEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_SHADER_SAFE_FINITE"] != "0"
-    /// Precompute hybrid `selectMotion` asynchronously into a bounded 3-slot Metal texture pool synced via
-    /// `MTLSharedEvent` so the display link callback skips compute work (`PLAYGLIDE_PRECOMPUTE_MOTION_DETAIL=0`
-    /// opts out for A/B rollback).
-    static let precomputeMotionDetailEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_PRECOMPUTE_MOTION_DETAIL"] != "0"
-    /// Fuse CPU 2:1 NV12 luma and chroma downscale into a single parallel barrier and move 540p forward
-    /// downscaling into the concurrent motion-estimation task (`PLAYGLIDE_FUSED_CPU_SHRINK=1`).
-    static let fusedCPUShrinkEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_FUSED_CPU_SHRINK"] == "1"
-    /// Preserve paired moving-detail sharpness on MetalFX Spatial 4K paths without disturbing static HUD
-    /// (`PLAYGLIDE_SPATIAL_MOVING_DETAIL=0` opts out for A/B rollback).
-    static let spatialMovingDetailEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_SPATIAL_MOVING_DETAIL"] != "0"
-    /// Protect fast-moving small icons crossing smooth static backgrounds via local 3×3 envelope
-    /// breakout gating without degrading high-contrast static text (`PLAYGLIDE_HYBRID_ICON_ENVELOPE=0` opts out).
-    static let iconEnvelopeEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_ICON_ENVELOPE"] != "0"
-    /// Modulate midpoint CAS inversely with motion-detail confidence `(1 - 0.65 * conf)` so occlusion fallback
-    /// regions match native 4K sharpness without over-sharpening recovered moving detail (`PLAYGLIDE_ADAPTIVE_CAS=0`
-    /// opts out for A/B rollback).
-    static let adaptiveCASEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_ADAPTIVE_CAS"] != "0"
-    /// Unconditionally enforce forward-backward cycle consistency (including bilateral collapse on symmetric-error
-    /// periodic textures such as fences and grass; `PLAYGLIDE_STRICT_FB_CONSISTENCY=0` opts out for A/B rollback).
-    static let strictFBConsistencyEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_STRICT_FB_CONSISTENCY"] != "0"
-    /// Cap post-VT wait on concurrent media-engine motion estimation to the remaining midpoint scheduling budget
-    /// (`PLAYGLIDE_BOUNDED_ME_WAIT=0` opts out for A/B rollback; falls back to ready backward ME or pure VT).
-    static let boundedMotionWaitEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_BOUNDED_ME_WAIT"] != "0"
-    /// Align 4:2:0 chroma siting and skip redundant 1:1 luma/chroma difference taps when `low == input`
-    /// (`PLAYGLIDE_IDENTITY_HYBRID_SITING_FIX=0` opts out for A/B rollback).
-    static let identityHybridSitingFixEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_IDENTITY_HYBRID_SITING_FIX"] != "0"
-    /// Align VideoToolbox motion-vector UV lookups to padded macroblock dimensions (`ceil(H/blockPx) * blockPx`)
-    /// so non-16-aligned heights like 1080p (`120×68`) and 540p (`60×34`) map without vertical drift
-    /// (`PLAYGLIDE_MV_GRID_ALIGN=0` restores legacy unscaled UV lookup for A/B rollback).
-    static let mvGridAlignEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_MV_GRID_ALIGN"] != "0"
-    /// Zero out-of-bounds motion-warped UV samples and clamp CAS/RCAS taps to the active source rect
-    /// (`PLAYGLIDE_MOTION_OOB_GUARD=0` opts out for A/B rollback).
-    static let motionOOBGuardEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_MOTION_OOB_GUARD"] != "0"
-    /// Enable Metal `.gather()` anti-ringing/bilateral chroma fetches, safe `identityLow` dead-code elimination,
-    /// and 1:1 `previewCatmullRom` bypass (`PLAYGLIDE_SHADER_GATHER_OPT=0` opts out for A/B rollback).
-    static let shaderGatherOptEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_SHADER_GATHER_OPT"] != "0"
-    /// Use `MTLDispatchType.concurrent` compute encoders for disjoint luma/chroma or pair downscales
-    /// (`PLAYGLIDE_CONCURRENT_SHRINK_ENCODER=0` restores serial compute encoding for A/B rollback).
-    static let concurrentShrinkEncoderEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_CONCURRENT_SHRINK_ENCODER"] != "0"
-    /// Pass `.currentBufferWillBeNextReferenceBuffer` on every sequential frame pair per SDK semantics so VT
-    /// caches the current buffer's pyramid from pair 1 onward (`PLAYGLIDE_ME_NEXT_REF_HINT=0` restores legacy gating).
-    static let meNextRefHintEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_ME_NEXT_REF_HINT"] != "0"
-    /// Motion- and static-contrast-gated cleanup of false `lowStatic`/`staticW`/`strokeW` zero-crossing contours
-    /// on smooth moving surfaces, opaque HUD bar hole prevention, and occlusion-aware HUD edge deghosting
-    /// (`PLAYGLIDE_STATIC_CONTOUR_GUARD=0` opts out for A/B rollback).
-    static let staticContourGuardEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_STATIC_CONTOUR_GUARD"] != "0"
-    /// Suppress occlusion-halo CAS/RCAS amplification, grazing silhouette rim speckles in `strokeW`, and
-    /// unverified one-sided chroma/luma detail artifacts (`PLAYGLIDE_HALO_SUPPRESS=0` opts out for A/B rollback).
-    static let haloSuppressEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_HALO_SUPPRESS"] != "0"
-    /// Seamlessly shift 4K `hd1080` VT interpolation from 1080p to 720p Flow Scale during fast camera pans
-    /// (keeping 100% interpolated cadence, 1080p motion estimation, and 4K HUD/detail recovery;
-    /// `PLAYGLIDE_ADAPTIVE_FLOW_SCALE=0` opts out for A/B rollback).
-    static let adaptiveFlowScaleEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_ADAPTIVE_FLOW_SCALE"] != "0"
     static let adaptiveFlowScaleSize = VideoSize(width: 1280, height: 720)
-    /// Zero-lag `3×2` tiled 2D phase-correlation fast-pan pre-switch (Kuglin & Hines 1975; Foroosh et al.
-    /// IEEE TPAMI 2002; Bolme et al. CVPR 2010 PSR; Fischler & Bolles CACM 1981 consensus): detects coherent
-    /// fast pans on the current `(previous, current)` low-res luma pair in ~0.09 ms CPU via `vDSP` 2D FFT
-    /// so onset frames enter 720p Flow Scale immediately without 1-frame lag (`PLAYGLIDE_ADAPTIVE_FLOW_PRESWITCH=0`
-    /// opts out for A/B rollback).
-    static let adaptiveFlowScalePreSwitchEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_ADAPTIVE_FLOW_PRESWITCH"] != "0"
-    /// Rescues bounded small-to-medium moving structures (rotating minimap icons, 3rd-person character faces)
-    /// blurred by 720p VT using diamond-refined bilateral 1080p matching and native 4K synthesis
-    /// (`PLAYGLIDE_BILATERAL_FLOW_RESCUE=0` opts out for A/B rollback).
-    static let bilateralFlowRescueEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_BILATERAL_FLOW_RESCUE"] != "0"
-    /// Neutralizes Apple VTLowLatencyFrameInterpolation's vertical clamp-to-zero padding along top/bottom
-    /// border rows on non-16-aligned 420v heights (e.g. 1920x1080) where Cb/Cr->0 produces green edges
-    /// (`PLAYGLIDE_VT_BORDER_GUARD=0` opts out for A/B rollback). Serves as defense-in-depth for macOS 26,
-    /// native 1080p capture, and any fallback away from 32-aligned 1920x1056.
-    static let vtBorderGuardEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_VT_BORDER_GUARD"] != "0"
     /// On macOS 27+, align non-identity 1920x1080 VT interpolation buffers down to 32-aligned 1920x1056
     /// (`1920 % 32 == 0, 1056 % 32 == 0`) to eliminate Apple VT's 1080p vertical zero-padding green edge
     /// at the source (`badPx = 0`, ~1.5 ms faster on ANE, persisted in App Sandbox ANE cache at ~105 ms).
@@ -385,35 +271,6 @@ final class HybridInterpolator {
     static let vtAligned1080Enabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_VT_ALIGN_1056"] != "0"
     static let alignedHD1080Size = VideoSize(width: 1920, height: 1056)
-    /// Fuse 32BGRA hybrid composition (used by ScreenCaptureKit window capture) directly
-    /// into the Metal preview render pass, avoiding full-frame 32BGRA intermediate write/readback and
-    /// synchronous `waitUntilCompleted()` (`PLAYGLIDE_DEFERRED_BGRA=0` opts out for A/B rollback).
-    static let deferredBGRAComposeEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_DEFERRED_BGRA"] != "0"
-    /// Two-level (`1056p -> 4K`) Tikhonov-damped Symmetric Bilateral Lucas-Kanade sub-pixel MV refinement
-    /// with iso-luminant chroma guard (Bouguet 2001 §2.2-2.3 / Baker & Matthews IJCV 2004 / Park et al. ECCV 2020 BMBC;
-    /// `PLAYGLIDE_SUBPIXEL_MV_REFINE=0` opts out for A/B rollback).
-    static let subpixelMVRefineEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_SUBPIXEL_MV_REFINE"] != "0"
-    /// Scale-consistent (`1056p` vs `1056p`) VT sharpness-collapse & fast-icon bilateral rescue on `hd1080`
-    /// (Burt & Adelson IEEE TCOM 1983 / Park et al. ECCV 2020 BMBC; `PLAYGLIDE_HD1080_SHARPNESS_RESCUE=0` opts out).
-    static let hd1080SharpnessRescueEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_HD1080_SHARPNESS_RESCUE"] != "0"
-    /// Static-HUD outlined-digit disocclusion (Porter-Duff SIGGRAPH 1984 convex-combination guard) & Karis/Salvi
-    /// non-static temporal-spatial envelope dehalo (Karis SIGGRAPH 2014 / Salvi GDC 2016; `PLAYGLIDE_HUD_DEHALO_V2=0` opts out).
-    static let hudDehaloV2Enabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_HUD_DEHALO_V2"] != "0"
-    /// Extend static HUD contrast anchors and 4K local static contrast with ITU-R BT.2100-2 Table 6 NCL chroma
-    /// contrast (`1.4746 * max(|dCb|, |dCr|)`) on temporally chroma-stationary pixels so saturated low-luma HUD
-    /// icons (dark red/blue/purple/green stars and bars over dark outlines) stay locked during fast pans
-    /// (`PLAYGLIDE_CHROMA_STATIC_ANCHOR=0` restores legacy luma-only anchors for A/B rollback).
-    static let chromaStaticAnchorEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_CHROMA_STATIC_ANCHOR"] != "0"
-    /// Specialize `selectMotion` via `MTLFunctionConstantValues` + `buildStaticAnchorMap` prepass on exact 16×16
-    /// macroblock grids (`1920×1056`), cutting `selectMotion` GPU time ~41% bit-exact
-    /// (`PLAYGLIDE_SPECIALIZED_SELECT_MOTION=0` restores legacy unspecialized single-pass `selectMotion`).
-    static let specializedSelectMotionEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_SPECIALIZED_SELECT_MOTION"] != "0"
     /// Pre-VT temporal-persistent static HUD separation & Pull-Push pyramid inpainting (Burt & Adelson 1983 /
     /// Kraus & Strengert 2007) on `720p` fast-pan Adaptive Flow Scale pairs so Apple VT interpolates unobstructed
     /// world motion behind fixed HUD text/icons before native 4K HUD compositing
@@ -427,14 +284,6 @@ final class HybridInterpolator {
         ProcessInfo.processInfo.environment["PLAYGLIDE_PREVT_BATCH_CMD"] != "0"
     var preVTBatchCommandOverride: Bool?
     var isPreVTBatchCommandEnabled: Bool { preVTBatchCommandOverride ?? Self.preVTBatchCommandEnabled }
-    /// Replaces the 8-pass Pre-VT HUD zone/mask front-end (`poolPersistOpaque4x` + separable dilations)
-    /// with a bit-exact 6-pass threadgroup-fused sparse front-end (`poolOpqZoneRaw4x` + `poolGradZoneSparseTG4x`
-    /// + `gateOpqSeedsTG` + `dilateMask2DTG` + `dilateMask2DSparseTG`), skipping ~93% of non-HUD tiles
-    /// (`PLAYGLIDE_PREVT_SPARSE_GRAD=0` opts out for A/B rollback).
-    static let preVTSparseGradEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_PREVT_SPARSE_GRAD"] != "0"
-    var preVTSparseGradOverride: Bool?
-    var isPreVTSparseGradEnabled: Bool { preVTSparseGradOverride ?? Self.preVTSparseGradEnabled }
 
     let input: VideoSize
     let low: VideoSize
@@ -463,10 +312,6 @@ final class HybridInterpolator {
     private let pipelines: HybridPipelines
     private var shrinkLuma: any MTLComputePipelineState { pipelines.shrinkLuma }
     private var shrinkChroma: any MTLComputePipelineState { pipelines.shrinkChroma }
-    private var selectMotion: any MTLComputePipelineState { pipelines.selectMotion }
-    private var selectMotionBidir: any MTLComputePipelineState { pipelines.selectMotionBidir }
-    private var selectMotionSampleMid: any MTLComputePipelineState { pipelines.selectMotionSampleMid }
-    private var selectMotionBidirSampleMid: any MTLComputePipelineState { pipelines.selectMotionBidirSampleMid }
     private var mergeNV12: any MTLComputePipelineState { pipelines.mergeNV12 }
     private var mergeBGRA: any MTLComputePipelineState { pipelines.mergeBGRA }
     private var mergeDetailNV12: any MTLComputePipelineState { pipelines.mergeDetailNV12 }
@@ -479,12 +324,9 @@ final class HybridInterpolator {
         let size: VideoSize
         let opqZoneRaw: any MTLTexture
         let opqZoneSeed: any MTLTexture
-        let opqZoneHoriz: any MTLTexture
         let opqZoneFinal: any MTLTexture
         let gradZoneRaw: any MTLTexture
-        let gradZoneHoriz: any MTLTexture
         let maskRaw: any MTLTexture
-        let maskH: any MTLTexture
         let maskDil: any MTLTexture
         let pyrA: [any MTLTexture]
         let pyrB: [any MTLTexture]
@@ -531,7 +373,6 @@ final class HybridInterpolator {
     private var outputNV12Pool: PixelBufferPool?
     var hasAllocatedOutputPools: Bool { outputPool != nil || outputNV12Pool != nil }
     private(set) var lastPrecomputedHDRModeBits: Int = 0
-    private let outputsNV12 = ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_NV12_OUT"] != "0"
     private final class ForwardLowCache: Sendable {
         private let entries = Mutex<[(source: CVReadOnlyPixelBuffer, low: CVReadOnlyPixelBuffer)]>([])
         func lookup(_ key: CVReadOnlyPixelBuffer) -> CVReadOnlyPixelBuffer? {
@@ -571,39 +412,13 @@ final class HybridInterpolator {
     private let sessionsEnded = Atomic<Bool>(false)
     private var motionPairCounter: UInt64 = 0
     private var activeMotionHandle: MotionEstimationHandle?
-    /// Fuses hybrid midpoint composition directly into the Metal preview render pass, removing the 12.4 MB
-    /// 4K 420v intermediate write and CPU waitUntilCompleted() from the critical path. `PLAYGLIDE_DEFERRED_COMPOSE=0`
-    /// restores eager 420v composition for A/B runs.
-    static let deferredComposeEnabled = ProcessInfo.processInfo.environment["PLAYGLIDE_DEFERRED_COMPOSE"] != "0"
-
     /// Tests turn this off to measure the upscaled VT midpoint alone.
     var restoresStaticPixels = true
     /// Exact 2:1 NV12 inputs (4K -> 1080p) shrink on the CPU with SIMD halving adds instead of waking
-    /// the GPU for a separate Metal pass. `PLAYGLIDE_HYBRID_CPU_SHRINK=0` keeps Metal for A/B runs.
-    var usesCPUDownscale = ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_CPU_SHRINK"] != "0"
-    /// Single-barrier fused luma+chroma CPU shrink and async 540p forward downscale (`PLAYGLIDE_FUSED_CPU_SHRINK=1`).
-    var usesFusedCPUShrink = HybridInterpolator.fusedCPUShrinkEnabled
+    /// the GPU for a separate Metal pass.
+    var usesCPUDownscale = true
     /// Optional overrides for deterministic GPU tests without mutating process environment variables.
-    var iconEnvelopeOverride: Bool?
-    var hudDehaloOverride: Bool?
-    var adaptiveCASOverride: Bool?
-    var strictFBConsistencyOverride: Bool?
-    var identityHybridSitingFixOverride: Bool?
     var hdr10ReferencePQOverride: Bool?
-    var mvGridAlignOverride: Bool?
-    var motionOOBGuardOverride: Bool?
-    var shaderGatherOptOverride: Bool?
-    var meNextRefHintOverride: Bool?
-    var staticContourGuardOverride: Bool?
-    var haloSuppressOverride: Bool?
-    var bilateralFlowRescueOverride: Bool?
-    var vtBorderGuardOverride: Bool?
-    var deferredBGRAComposeOverride: Bool?
-    var subpixelMVRefineOverride: Bool?
-    var hd1080SharpnessRescueOverride: Bool?
-    var hudDehaloV2Override: Bool?
-    var chromaStaticAnchorOverride: Bool?
-    var specializedSelectMotionOverride: Bool?
     var preVTHUDInpaintOverride: Bool?
     var hudPersistMinAgeOverride: UInt32?
 
@@ -743,7 +558,7 @@ final class HybridInterpolator {
 
     init(
         size: VideoSize, low requested: VideoSize? = nil, multiplier: Int = 2, detailMode: DetailMode = .configured,
-        bidirectionalMotion: Bool = ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_BIDIR"] != "0",
+        bidirectionalMotion: Bool = true,
         enablesMotionEstimation: Bool? = nil
     ) throws {
         let clampedMultiplier = (multiplier == 3 || multiplier == 4) ? multiplier : 2
@@ -767,27 +582,17 @@ final class HybridInterpolator {
         self.low = low
         self.multiplier = clampedMultiplier
         self.detailMode = detailMode
-        let usesFullResolutionMotion =
-            ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_ME_SCALE"] == "full"
-        let upgradedLowMotion =
-            !usesFullResolutionMotion
-            && ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_L2_ME"] != "0"
-            && low.height < 1024 && size.width == 3840 && size.height == 2160
-        let motionSize =
-            usesFullResolutionMotion
-            ? size
-            : (upgradedLowMotion ? VideoSize(width: size.width / 2, height: size.height / 2) : low)
+        let upgradedLowMotion = low.height < 1024 && size.width == 3840 && size.height == 2160
+        let motionSize = upgradedLowMotion ? VideoSize(width: size.width / 2, height: size.height / 2) : low
         let selectSize = upgradedLowMotion ? motionSize : low
-        let usesFullForward = ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_BIDIR"] == "full"
         let halfForward =
-            !usesFullForward && motionSize.width >= 1280 && motionSize.height >= 720
+            motionSize.width >= 1280 && motionSize.height >= 720
             && motionSize.width.isMultiple(of: 32) && motionSize.height.isMultiple(of: 4)
         let forwardMotionSize =
             halfForward ? VideoSize(width: motionSize.width / 2, height: motionSize.height / 2) : motionSize
         self.motionSize = motionSize
         self.forwardMotionSize = forwardMotionSize
         self.selectSize = selectSize
-        let lazyResources = Self.lazyResourcesEnabled
         if motionEnabled {
             motionSession = try? VTMotionEstimationSession(
                 width: UInt32(motionSize.width), height: UInt32(motionSize.height),
@@ -798,15 +603,7 @@ final class HybridInterpolator {
                     width: UInt32(forwardMotionSize.width), height: UInt32(forwardMotionSize.height),
                     motionVectorSize: .blockSize16x16, useMultiPassSearch: true))
                 : nil
-            if lazyResources {
-                motionDetailTexture = nil
-            } else {
-                let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                    pixelFormat: .rgba16Float, width: selectSize.width, height: selectSize.height, mipmapped: false)
-                descriptor.storageMode = .private
-                descriptor.usage = [.shaderRead, .shaderWrite]
-                motionDetailTexture = device.makeTexture(descriptor: descriptor)
-            }
+            motionDetailTexture = nil
         } else {
             motionSession = nil
             forwardMotionSession = nil
@@ -814,7 +611,7 @@ final class HybridInterpolator {
         }
         self.device = device
         self.queue = queue
-        let resolvedPipelines = try Self.resolvePipelines(device: device, useCache: lazyResources)
+        let resolvedPipelines = try Self.resolvePipelines(device: device, useCache: true)
         pipelines = resolvedPipelines.pipelines
         reusedCompiledPipelines = resolvedPipelines.reused
         var cache: CVMetalTextureCache?
@@ -851,7 +648,7 @@ final class HybridInterpolator {
             : nil
         destinationPool = try PixelBufferPool(
             size: low, format: format, requirements: configuration.destinationPixelBufferAttributes)
-        if Self.adaptiveFlowScaleEnabled && size == InputPreset.uhd4K.size
+        if size == InputPreset.uhd4K.size
             && low.width == InputPreset.hd1080.size.width && low.height >= Self.alignedHD1080Size.height
             && clampedMultiplier == 2 && motionEnabled,
             let fastConfig = VTLowLatencyFrameInterpolationConfiguration(
@@ -886,13 +683,8 @@ final class HybridInterpolator {
             fastCleanSourcePool = nil
             fastDestinationPool = nil
         }
-        if lazyResources {
-            outputPool = nil
-            outputNV12Pool = nil
-        } else {
-            outputPool = try PixelBufferPool(size: size, format: kCVPixelFormatType_32BGRA)
-            outputNV12Pool = try PixelBufferPool(size: size, format: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
-        }
+        outputPool = nil
+        outputNV12Pool = nil
         try session.startSession(configuration: configuration)
     }
 
@@ -928,7 +720,6 @@ final class HybridInterpolator {
         var hasForwardMotion = key.hasForwardMotion
         var exactTwoX = false
         var sampleMid = key.sampleMid
-        var useSpec = true
         var specFlags = key.motionFlags
         var restoreStatic = key.restoresStatic
         var useAnchorMap = key.useAnchorMap
@@ -937,7 +728,6 @@ final class HybridInterpolator {
         constants.setConstantValue(&hasForwardMotion, type: .bool, index: 2)
         constants.setConstantValue(&exactTwoX, type: .bool, index: 3)
         constants.setConstantValue(&sampleMid, type: .bool, index: 4)
-        constants.setConstantValue(&useSpec, type: .bool, index: 5)
         constants.setConstantValue(&specFlags, type: .uint, index: 6)
         constants.setConstantValue(&restoreStatic, type: .bool, index: 7)
         constants.setConstantValue(&useAnchorMap, type: .bool, index: 8)
@@ -955,9 +745,9 @@ final class HybridInterpolator {
             device: device,
             requiredFunctions: [
                 "shrinkLuma", "shrinkChroma", "buildStaticAnchorMap", "selectMotion", "merge", "mergeNV12Out",
-                "updateHUDPersistMap", "poolPersistOpaque4x", "poolOpqZoneRaw4x", "poolGradZoneSparseTG4x",
-                "gateOpqSeedsTG", "dilateMask2DTG", "dilateMask2DSparseTG", "dilateGradH1D",
-                "gateOpqSeedsByGradV", "dilateMask1D", "buildHUDInpaintMask", "seedHUDInpaintL1",
+                "updateHUDPersistMap", "poolOpqZoneRaw4x", "poolGradZoneSparseTG4x",
+                "gateOpqSeedsTG", "dilateMask2DTG", "dilateMask2DSparseTG",
+                "buildHUDInpaintMask", "seedHUDInpaintL1",
                 "stampPorterDuffAnchor", "pullPushDownPair", "pullPushUpPair", "finalizeHUDInpaintPair",
             ],
             shaderFile: "HybridShaders.metal")
@@ -972,7 +762,6 @@ final class HybridInterpolator {
             var hasForwardMotion = hasForwardMotion
             var exactTwoX = exactTwoX
             var sampleMid = sampleMid
-            var useSpec = false
             var specFlags: UInt32 = 0
             var restoreStatic = true
             var useAnchorMap = false
@@ -981,7 +770,6 @@ final class HybridInterpolator {
             constants.setConstantValue(&hasForwardMotion, type: .bool, index: 2)
             constants.setConstantValue(&exactTwoX, type: .bool, index: 3)
             constants.setConstantValue(&sampleMid, type: .bool, index: 4)
-            constants.setConstantValue(&useSpec, type: .bool, index: 5)
             constants.setConstantValue(&specFlags, type: .uint, index: 6)
             constants.setConstantValue(&restoreStatic, type: .bool, index: 7)
             constants.setConstantValue(&useAnchorMap, type: .bool, index: 8)
@@ -990,40 +778,20 @@ final class HybridInterpolator {
             return try device.makeComputePipelineState(
                 function: try library.makeFunction(name: name, constantValues: constants))
         }
-        func anchorPipeline(chromaContrast: Bool) throws -> any MTLComputePipelineState {
-            let constants = MTLFunctionConstantValues()
-            var chroma = chromaContrast
-            constants.setConstantValue(&chroma, type: .bool, index: 9)
-            let function = try library.makeFunction(name: "buildStaticAnchorMap", constantValues: constants)
-            let descriptor = MTLComputePipelineDescriptor()
-            descriptor.computeFunction = function
-            descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = true
-            return try device.makeComputePipelineState(descriptor: descriptor, options: [], reflection: nil)
-        }
         var prewarmedSelect: [SelectMotionSpecKey: any MTLComputePipelineState] = [:]
-        if Self.specializedSelectMotionEnabled {
-            let baseFlags =
-                (Self.hudDehaloEnabled ? 8 : 0) | (Self.shaderSafeFiniteEnabled ? 16 : 0)
-                | (Self.strictFBConsistencyEnabled ? 32 : 0) | (Self.mvGridAlignEnabled ? 64 : 0)
-                | (Self.motionOOBGuardEnabled ? 256 : 0) | (Self.staticContourGuardEnabled ? 512 : 0)
-                | (Self.subpixelMVRefineEnabled ? 2048 : 0) | (Self.chromaStaticAnchorEnabled ? 16384 : 0)
-            let hdrModeBits = PreviewImageRenderer.hdr10ShaderModeBits(
-                referencePQ: PreviewImageRenderer.hdr10ReferencePQEnabled)
-            for hdrBits in [0, hdrModeBits] {
-                for sampledMid in [false, true] {
-                    let hd1080Rescue = !sampledMid && Self.hd1080SharpnessRescueEnabled
-                    let biRescue = (sampledMid && Self.bilateralFlowRescueEnabled) || hd1080Rescue
-                    for preVTBit in [0, 32768] {
-                        let flags = UInt32(
-                            baseFlags | hdrBits | preVTBit | (biRescue ? 1024 : 0) | (hd1080Rescue ? 4096 : 0))
-                        let key = SelectMotionSpecKey(
-                            hasForwardMotion: true, sampleMid: sampledMid, useAnchorMap: true,
-                            restoresStatic: true, motionFlags: flags)
-                        if let pso = try? makeSpecializedSelectMotionPipeline(
-                            device: device, library: library, key: key)
-                        {
-                            prewarmedSelect[key] = pso
-                        }
+        let hdrModeBits = PreviewImageRenderer.hdr10ShaderModeBits(
+            referencePQ: PreviewImageRenderer.hdr10ReferencePQEnabled)
+        for hdrBits in [0, hdrModeBits] {
+            for sampledMid in [false, true] {
+                for preVTBit in [0, 32768] {
+                    let flags = UInt32(hdrBits | preVTBit)
+                    let key = SelectMotionSpecKey(
+                        hasForwardMotion: true, sampleMid: sampledMid, useAnchorMap: true,
+                        restoresStatic: true, motionFlags: flags)
+                    if let pso = try? makeSpecializedSelectMotionPipeline(
+                        device: device, library: library, key: key)
+                    {
+                        prewarmedSelect[key] = pso
                     }
                 }
             }
@@ -1042,30 +810,19 @@ final class HybridInterpolator {
             library: library,
             shrinkLuma: try pipeline("shrinkLuma", nv12: true),
             shrinkChroma: try pipeline("shrinkChroma", nv12: true),
-            buildStaticAnchorMapLuma: try anchorPipeline(chromaContrast: false),
-            buildStaticAnchorMapChroma: try anchorPipeline(chromaContrast: true),
+            buildStaticAnchorMap: try simpleCompute("buildStaticAnchorMap"),
             updateHUDPersistMap: try simpleCompute("updateHUDPersistMap"),
-            poolPersistOpaque4x: try simpleCompute("poolPersistOpaque4x"),
             poolOpqZoneRaw4x: try simpleCompute("poolOpqZoneRaw4x"),
             poolGradZoneSparseTG4x: try simpleCompute("poolGradZoneSparseTG4x"),
             gateOpqSeedsTG: try simpleCompute("gateOpqSeedsTG"),
             dilateMask2DTG: try simpleCompute("dilateMask2DTG"),
             dilateMask2DSparseTG: try simpleCompute("dilateMask2DSparseTG"),
-            dilateGradH1D: try simpleCompute("dilateGradH1D"),
-            gateOpqSeedsByGradV: try simpleCompute("gateOpqSeedsByGradV"),
-            dilateMask1D: try simpleCompute("dilateMask1D"),
             buildHUDInpaintMask: try simpleCompute("buildHUDInpaintMask"),
             seedHUDInpaintL1: try simpleCompute("seedHUDInpaintL1"),
             pullPushDownPair: try simpleCompute("pullPushDownPair"),
             pullPushUpPair: try simpleCompute("pullPushUpPair"),
             finalizeHUDInpaintPair: try simpleCompute("finalizeHUDInpaintPair"),
             stampPorterDuffAnchor: try simpleCompute("stampPorterDuffAnchor"),
-            selectMotion: try pipeline("selectMotion", nv12: true, hasMotion: true, hasForwardMotion: false),
-            selectMotionBidir: try pipeline("selectMotion", nv12: true, hasMotion: true, hasForwardMotion: true),
-            selectMotionSampleMid: try pipeline(
-                "selectMotion", nv12: true, hasMotion: true, hasForwardMotion: false, sampleMid: true),
-            selectMotionBidirSampleMid: try pipeline(
-                "selectMotion", nv12: true, hasMotion: true, hasForwardMotion: true, sampleMid: true),
             specializedSelectMotion: SelectMotionPipelineCache(prewarmedSelect),
             mergeNV12: try pipeline("merge", nv12: true, hasMotion: false),
             mergeBGRA: try pipeline("merge", nv12: false, hasMotion: false),
@@ -1133,26 +890,17 @@ final class HybridInterpolator {
 
     private func resolveSelectMotionPipeline(
         hasForwardMotion: Bool, sampleMid: Bool, useAnchorMap: Bool, restoresStatic: Bool, motionFlags: Int
-    ) -> any MTLComputePipelineState {
-        let useSpecialized = specializedSelectMotionOverride ?? Self.specializedSelectMotionEnabled
-        if useSpecialized {
-            let key = SelectMotionSpecKey(
-                hasForwardMotion: hasForwardMotion, sampleMid: sampleMid, useAnchorMap: useAnchorMap,
-                restoresStatic: restoresStatic, motionFlags: UInt32(motionFlags))
-            if let cached = pipelines.specializedSelectMotion.lookup(key) {
-                return cached
-            }
-            if let compiled = try? Self.makeSpecializedSelectMotionPipeline(
-                device: device, library: pipelines.library, key: key)
-            {
-                pipelines.specializedSelectMotion.insert(key, value: compiled)
-                return compiled
-            }
+    ) throws -> any MTLComputePipelineState {
+        let key = SelectMotionSpecKey(
+            hasForwardMotion: hasForwardMotion, sampleMid: sampleMid, useAnchorMap: useAnchorMap,
+            restoresStatic: restoresStatic, motionFlags: UInt32(motionFlags))
+        if let cached = pipelines.specializedSelectMotion.lookup(key) {
+            return cached
         }
-        if sampleMid {
-            return hasForwardMotion ? selectMotionBidirSampleMid : selectMotionSampleMid
-        }
-        return hasForwardMotion ? selectMotionBidir : selectMotion
+        let compiled = try Self.makeSpecializedSelectMotionPipeline(
+            device: device, library: pipelines.library, key: key)
+        pipelines.specializedSelectMotion.insert(key, value: compiled)
+        return compiled
     }
 
     private func encodeSelectMotionPass(
@@ -1168,27 +916,19 @@ final class HybridInterpolator {
         detailOut: any MTLTexture,
         activeSelectLow: VideoSize,
         sampledMid: Bool,
-        staticContourGuard: Bool,
-        hd1080SharpnessRescue: Bool,
-        bilateralFlowRescue: Bool,
-        chromaStaticAnchor: Bool,
         motionFlags: Int,
         anchorTarget: (any MTLTexture)? = nil,
         preVTHUDInpaintApplied: Bool = false,
         selectPairIDs: (ObjectIdentifier, ObjectIdentifier)? = nil,
         weights: inout SIMD4<Float>,
         motionParams: inout SIMD4<Float>
-    ) -> [Any] {
+    ) throws -> [Any] {
         var retainedExtra: [Any] = []
-        let useSpecialized = specializedSelectMotionOverride ?? Self.specializedSelectMotionEnabled
         let exactAnchorGrid =
             activeSelectLow == selectSize
             && selectSize.width == motionTexture.width * 16
             && selectSize.height == motionTexture.height * 16
-        let wantsAnchorMap =
-            useSpecialized && exactAnchorGrid
-            && (staticContourGuard || hd1080SharpnessRescue || (sampledMid && bilateralFlowRescue))
-        let anchorTexture = wantsAnchorMap ? (anchorTarget ?? resolveMotionAnchorTexture()) : nil
+        let anchorTexture = exactAnchorGrid ? (anchorTarget ?? resolveMotionAnchorTexture()) : nil
         if let anchorTexture {
             let wantsPreVT = supportsAdaptiveFlowScale && (preVTHUDInpaintOverride ?? Self.preVTHUDInpaintEnabled)
             let persistPair = wantsPreVT ? resolveHUDPersistTextures() : nil
@@ -1214,8 +954,7 @@ final class HybridInterpolator {
                 activeCleanPair = nil
             }
             let rawAnchorDest = activeCleanPair?.3 ?? anchorTexture
-            encoder.setComputePipelineState(
-                chromaStaticAnchor ? pipelines.buildStaticAnchorMapChroma : pipelines.buildStaticAnchorMapLuma)
+            encoder.setComputePipelineState(pipelines.buildStaticAnchorMap)
             encoder.setTexture(lowA.luma, index: 0)
             encoder.setTexture(lowA.chroma, index: 1)
             encoder.setTexture(lowB.luma, index: 2)
@@ -1266,7 +1005,7 @@ final class HybridInterpolator {
                 retainedExtra.append(contentsOf: [clean.previous, clean.current, cleanA, cleanB] as [Any])
             }
         }
-        let selectPipeline = resolveSelectMotionPipeline(
+        let selectPipeline = try resolveSelectMotionPipeline(
             hasForwardMotion: forwardMotionTexture != nil, sampleMid: sampledMid,
             useAnchorMap: anchorTexture != nil, restoresStatic: restoresStaticPixels, motionFlags: motionFlags)
         encoder.setComputePipelineState(selectPipeline)
@@ -1396,12 +1135,9 @@ final class HybridInterpolator {
         let zh = max(2, (target.height + 3) / 4)
         guard let opqZoneRaw = makePriv(.r8Unorm, zw, zh),
             let opqZoneSeed = makePriv(.r8Unorm, zw, zh),
-            let opqZoneHoriz = makePriv(.r8Unorm, zw, zh),
             let opqZoneFinal = makePriv(.r8Unorm, zw, zh),
             let gradZoneRaw = makePriv(.rgba8Unorm, zw, zh),
-            let gradZoneHoriz = makePriv(.rgba8Unorm, zw, zh),
             let maskRaw = makePriv(.r8Unorm, target.width, target.height),
-            let maskH = makePriv(.r8Unorm, target.width, target.height),
             let maskDil = makePriv(.r8Unorm, target.width, target.height)
         else { return nil }
         var pA: [any MTLTexture] = []
@@ -1419,9 +1155,9 @@ final class HybridInterpolator {
             uB.append(b)
         }
         let created = HUDInpaintPyramid(
-            size: target, opqZoneRaw: opqZoneRaw, opqZoneSeed: opqZoneSeed, opqZoneHoriz: opqZoneHoriz,
-            opqZoneFinal: opqZoneFinal, gradZoneRaw: gradZoneRaw, gradZoneHoriz: gradZoneHoriz,
-            maskRaw: maskRaw, maskH: maskH, maskDil: maskDil,
+            size: target, opqZoneRaw: opqZoneRaw, opqZoneSeed: opqZoneSeed,
+            opqZoneFinal: opqZoneFinal, gradZoneRaw: gradZoneRaw,
+            maskRaw: maskRaw, maskDil: maskDil,
             pyrA: pA, pyrB: pB, pushA: uA, pushB: uB)
         hudInpaintPyramids[target] = created
         return created
@@ -1470,121 +1206,58 @@ final class HybridInterpolator {
         var minAge: UInt32 = activeMinAge
         let zoneGrid = MTLSize(width: pyramid.opqZoneRaw.width, height: pyramid.opqZoneRaw.height, depth: 1)
         let fullGrid = MTLSize(width: target.width, height: target.height, depth: 1)
-        if isPreVTSparseGradEnabled && dilateRadius >= 0 && dilateRadius <= 3 {
-            let zoneGroups = MTLSize(
-                width: (zoneGrid.width + 15) / 16, height: (zoneGrid.height + 15) / 16, depth: 1)
-            let fullGroups = MTLSize(
-                width: (fullGrid.width + 15) / 16, height: (fullGrid.height + 15) / 16, depth: 1)
-            var lowSize = SIMD2<UInt32>(UInt32(target.width), UInt32(target.height))
-            encoder.setComputePipelineState(pipelines.poolOpqZoneRaw4x)
-            encoder.setTexture(persistTex, index: 0)
-            encoder.setTexture(pyramid.opqZoneRaw, index: 1)
-            encoder.setBytes(&minAge, length: MemoryLayout<UInt32>.stride, index: 0)
-            encoder.setBytes(&lowSize, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 1)
-            encoder.dispatchThreads(zoneGrid, threadsPerThreadgroup: tg)
+        let zoneGroups = MTLSize(
+            width: (zoneGrid.width + 15) / 16, height: (zoneGrid.height + 15) / 16, depth: 1)
+        let fullGroups = MTLSize(
+            width: (fullGrid.width + 15) / 16, height: (fullGrid.height + 15) / 16, depth: 1)
+        var lowSize = SIMD2<UInt32>(UInt32(target.width), UInt32(target.height))
+        encoder.setComputePipelineState(pipelines.poolOpqZoneRaw4x)
+        encoder.setTexture(persistTex, index: 0)
+        encoder.setTexture(pyramid.opqZoneRaw, index: 1)
+        encoder.setBytes(&minAge, length: MemoryLayout<UInt32>.stride, index: 0)
+        encoder.setBytes(&lowSize, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 1)
+        encoder.dispatchThreads(zoneGrid, threadsPerThreadgroup: tg)
 
-            encoder.setComputePipelineState(pipelines.poolGradZoneSparseTG4x)
-            encoder.setTexture(pyramid.opqZoneRaw, index: 0)
-            encoder.setTexture(lowALuma, index: 1)
-            encoder.setTexture(lowAChroma, index: 2)
-            encoder.setTexture(lowBLuma, index: 3)
-            encoder.setTexture(lowBChroma, index: 4)
-            encoder.setTexture(pyramid.gradZoneRaw, index: 5)
-            encoder.dispatchThreadgroups(zoneGroups, threadsPerThreadgroup: tg)
+        encoder.setComputePipelineState(pipelines.poolGradZoneSparseTG4x)
+        encoder.setTexture(pyramid.opqZoneRaw, index: 0)
+        encoder.setTexture(lowALuma, index: 1)
+        encoder.setTexture(lowAChroma, index: 2)
+        encoder.setTexture(lowBLuma, index: 3)
+        encoder.setTexture(lowBChroma, index: 4)
+        encoder.setTexture(pyramid.gradZoneRaw, index: 5)
+        encoder.dispatchThreadgroups(zoneGroups, threadsPerThreadgroup: tg)
 
-            encoder.setComputePipelineState(pipelines.gateOpqSeedsTG)
-            encoder.setTexture(pyramid.gradZoneRaw, index: 0)
-            encoder.setTexture(pyramid.opqZoneRaw, index: 1)
-            encoder.setTexture(pyramid.opqZoneSeed, index: 2)
-            encoder.dispatchThreadgroups(zoneGroups, threadsPerThreadgroup: tg)
+        encoder.setComputePipelineState(pipelines.gateOpqSeedsTG)
+        encoder.setTexture(pyramid.gradZoneRaw, index: 0)
+        encoder.setTexture(pyramid.opqZoneRaw, index: 1)
+        encoder.setTexture(pyramid.opqZoneSeed, index: 2)
+        encoder.dispatchThreadgroups(zoneGroups, threadsPerThreadgroup: tg)
 
-            var zoneRadius: Int32 = 2
-            encoder.setComputePipelineState(pipelines.dilateMask2DTG)
-            encoder.setTexture(pyramid.opqZoneSeed, index: 0)
-            encoder.setTexture(pyramid.opqZoneFinal, index: 1)
-            encoder.setBytes(&zoneRadius, length: MemoryLayout<Int32>.stride, index: 0)
-            encoder.dispatchThreadgroups(zoneGroups, threadsPerThreadgroup: tg)
+        var zoneRadius: Int32 = 2
+        encoder.setComputePipelineState(pipelines.dilateMask2DTG)
+        encoder.setTexture(pyramid.opqZoneSeed, index: 0)
+        encoder.setTexture(pyramid.opqZoneFinal, index: 1)
+        encoder.setBytes(&zoneRadius, length: MemoryLayout<Int32>.stride, index: 0)
+        encoder.dispatchThreadgroups(zoneGroups, threadsPerThreadgroup: tg)
 
-            encoder.setComputePipelineState(pipelines.buildHUDInpaintMask)
-            encoder.setTexture(refALuma, index: 0)
-            encoder.setTexture(refAChroma, index: 1)
-            encoder.setTexture(refBLuma, index: 2)
-            encoder.setTexture(refBChroma, index: 3)
-            encoder.setTexture(persistTex, index: 4)
-            encoder.setTexture(pyramid.opqZoneFinal, index: 5)
-            encoder.setTexture(pyramid.maskRaw, index: 6)
-            encoder.setBytes(&minAge, length: MemoryLayout<UInt32>.stride, index: 0)
-            encoder.dispatchThreads(fullGrid, threadsPerThreadgroup: tg)
+        encoder.setComputePipelineState(pipelines.buildHUDInpaintMask)
+        encoder.setTexture(refALuma, index: 0)
+        encoder.setTexture(refAChroma, index: 1)
+        encoder.setTexture(refBLuma, index: 2)
+        encoder.setTexture(refBChroma, index: 3)
+        encoder.setTexture(persistTex, index: 4)
+        encoder.setTexture(pyramid.opqZoneFinal, index: 5)
+        encoder.setTexture(pyramid.maskRaw, index: 6)
+        encoder.setBytes(&minAge, length: MemoryLayout<UInt32>.stride, index: 0)
+        encoder.dispatchThreads(fullGrid, threadsPerThreadgroup: tg)
 
-            var maskRadius = dilateRadius
-            encoder.setComputePipelineState(pipelines.dilateMask2DSparseTG)
-            encoder.setTexture(pyramid.maskRaw, index: 0)
-            encoder.setTexture(pyramid.opqZoneFinal, index: 1)
-            encoder.setTexture(pyramid.maskDil, index: 2)
-            encoder.setBytes(&maskRadius, length: MemoryLayout<Int32>.stride, index: 0)
-            encoder.dispatchThreadgroups(fullGroups, threadsPerThreadgroup: tg)
-        } else {
-            encoder.setComputePipelineState(pipelines.poolPersistOpaque4x)
-            encoder.setTexture(persistTex, index: 0)
-            encoder.setTexture(lowALuma, index: 1)
-            encoder.setTexture(lowAChroma, index: 2)
-            encoder.setTexture(lowBLuma, index: 3)
-            encoder.setTexture(lowBChroma, index: 4)
-            encoder.setTexture(pyramid.opqZoneRaw, index: 5)
-            encoder.setTexture(pyramid.gradZoneRaw, index: 6)
-            encoder.setBytes(&minAge, length: MemoryLayout<UInt32>.stride, index: 0)
-            encoder.dispatchThreads(zoneGrid, threadsPerThreadgroup: tg)
-
-            var gH = SIMD4<Int32>(1, 0, 3, 0)
-            var gV = SIMD4<Int32>(0, 1, 3, 0)
-            encoder.setComputePipelineState(pipelines.dilateGradH1D)
-            encoder.setTexture(pyramid.gradZoneRaw, index: 0)
-            encoder.setTexture(pyramid.gradZoneHoriz, index: 1)
-            encoder.setBytes(&gH, length: MemoryLayout<SIMD4<Int32>>.stride, index: 0)
-            encoder.dispatchThreads(zoneGrid, threadsPerThreadgroup: tg)
-
-            encoder.setComputePipelineState(pipelines.gateOpqSeedsByGradV)
-            encoder.setTexture(pyramid.gradZoneHoriz, index: 0)
-            encoder.setTexture(pyramid.opqZoneRaw, index: 1)
-            encoder.setTexture(pyramid.opqZoneSeed, index: 2)
-            encoder.setBytes(&gV, length: MemoryLayout<SIMD4<Int32>>.stride, index: 0)
-            encoder.dispatchThreads(zoneGrid, threadsPerThreadgroup: tg)
-
-            var zH = SIMD4<Int32>(1, 0, 2, 0)
-            var zV = SIMD4<Int32>(0, 1, 2, 0)
-            encoder.setComputePipelineState(pipelines.dilateMask1D)
-            encoder.setTexture(pyramid.opqZoneSeed, index: 0)
-            encoder.setTexture(pyramid.opqZoneHoriz, index: 1)
-            encoder.setBytes(&zH, length: MemoryLayout<SIMD4<Int32>>.stride, index: 0)
-            encoder.dispatchThreads(zoneGrid, threadsPerThreadgroup: tg)
-            encoder.setTexture(pyramid.opqZoneHoriz, index: 0)
-            encoder.setTexture(pyramid.opqZoneFinal, index: 1)
-            encoder.setBytes(&zV, length: MemoryLayout<SIMD4<Int32>>.stride, index: 0)
-            encoder.dispatchThreads(zoneGrid, threadsPerThreadgroup: tg)
-
-            encoder.setComputePipelineState(pipelines.buildHUDInpaintMask)
-            encoder.setTexture(refALuma, index: 0)
-            encoder.setTexture(refAChroma, index: 1)
-            encoder.setTexture(refBLuma, index: 2)
-            encoder.setTexture(refBChroma, index: 3)
-            encoder.setTexture(persistTex, index: 4)
-            encoder.setTexture(pyramid.opqZoneFinal, index: 5)
-            encoder.setTexture(pyramid.maskRaw, index: 6)
-            encoder.setBytes(&minAge, length: MemoryLayout<UInt32>.stride, index: 0)
-            encoder.dispatchThreads(fullGrid, threadsPerThreadgroup: tg)
-
-            var dH = SIMD4<Int32>(1, 0, dilateRadius, 0)
-            var dV = SIMD4<Int32>(0, 1, dilateRadius, 0)
-            encoder.setComputePipelineState(pipelines.dilateMask1D)
-            encoder.setTexture(pyramid.maskRaw, index: 0)
-            encoder.setTexture(pyramid.maskH, index: 1)
-            encoder.setBytes(&dH, length: MemoryLayout<SIMD4<Int32>>.stride, index: 0)
-            encoder.dispatchThreads(fullGrid, threadsPerThreadgroup: tg)
-            encoder.setTexture(pyramid.maskH, index: 0)
-            encoder.setTexture(pyramid.maskDil, index: 1)
-            encoder.setBytes(&dV, length: MemoryLayout<SIMD4<Int32>>.stride, index: 0)
-            encoder.dispatchThreads(fullGrid, threadsPerThreadgroup: tg)
-        }
+        var maskRadius = min(max(dilateRadius, 0), 3)
+        encoder.setComputePipelineState(pipelines.dilateMask2DSparseTG)
+        encoder.setTexture(pyramid.maskRaw, index: 0)
+        encoder.setTexture(pyramid.opqZoneFinal, index: 1)
+        encoder.setTexture(pyramid.maskDil, index: 2)
+        encoder.setBytes(&maskRadius, length: MemoryLayout<Int32>.stride, index: 0)
+        encoder.dispatchThreadgroups(fullGroups, threadsPerThreadgroup: tg)
 
         let halfGrid = MTLSize(width: half.width, height: half.height, depth: 1)
         encoder.setComputePipelineState(pipelines.seedHUDInpaintL1)
@@ -2114,8 +1787,7 @@ final class HybridInterpolator {
         let output = try motionSourcePool.makeMutable()
         guard
             Self.shrinkNV12HalfOnCPU(
-                from: frame.pixelBuffer, sourceSize: input, to: output, targetSize: motionSize,
-                fused: usesFusedCPUShrink)
+                from: frame.pixelBuffer, sourceSize: input, to: output, targetSize: motionSize)
         else {
             return nil
         }
@@ -2135,8 +1807,7 @@ final class HybridInterpolator {
         let shrinkStarted = mediaHostTime()
         guard
             Self.shrinkNV12HalfOnCPU(
-                from: motionRef, sourceSize: motionSize, to: output, targetSize: forwardMotionSize,
-                fused: usesFusedCPUShrink)
+                from: motionRef, sourceSize: motionSize, to: output, targetSize: forwardMotionSize)
         else { return nil }
         pendingForwardShrinkCPU += max(0, mediaHostTime() - shrinkStarted)
         let low = CVReadOnlyPixelBuffer(output)
@@ -2210,8 +1881,7 @@ final class HybridInterpolator {
         if usesCPUDownscale && input.width == low.width * 2 && input.height == low.height * 2 {
             let cpuStarted = mediaHostTime()
             if Self.shrinkNV12HalfOnCPU(
-                from: frame.pixelBuffer, sourceSize: input, to: output, targetSize: low,
-                fused: usesFusedCPUShrink)
+                from: frame.pixelBuffer, sourceSize: input, to: output, targetSize: low)
             {
                 pendingLowCPUDuration += max(0, mediaHostTime() - cpuStarted)
                 let low = CVReadOnlyPixelBuffer(output)
@@ -2228,8 +1898,7 @@ final class HybridInterpolator {
                 let half = VideoSize(width: low.width / 2, height: low.height / 2)
                 let lowChroma = try texture(destination, format: .rg8Unorm, size: half, plane: 1, usage: .shaderWrite)
                 guard let command = queue.makeCommandBuffer(),
-                    let encoder = command.makeComputeCommandEncoder(
-                        dispatchType: Self.concurrentShrinkEncoderEnabled ? .concurrent : .serial),
+                    let encoder = command.makeComputeCommandEncoder(dispatchType: .concurrent),
                     let lumaTexture = CVMetalTextureGetTexture(luma),
                     let chromaTexture = CVMetalTextureGetTexture(lowChroma)
                 else {
@@ -2276,8 +1945,7 @@ final class HybridInterpolator {
                 let half = VideoSize(width: low.width / 2, height: low.height / 2)
                 let lowChroma = try texture(destination, format: .rg8Unorm, size: half, plane: 1, usage: .shaderWrite)
                 guard let command = queue.makeCommandBuffer(),
-                    let encoder = command.makeComputeCommandEncoder(
-                        dispatchType: Self.concurrentShrinkEncoderEnabled ? .concurrent : .serial),
+                    let encoder = command.makeComputeCommandEncoder(dispatchType: .concurrent),
                     let lumaTexture = CVMetalTextureGetTexture(luma),
                     let chromaTexture = CVMetalTextureGetTexture(lowChroma)
                 else {
@@ -2350,8 +2018,7 @@ final class HybridInterpolator {
             let half = VideoSize(width: target.width / 2, height: target.height / 2)
             let lowChroma = try texture(destination, format: .rg8Unorm, size: half, plane: 1, usage: .shaderWrite)
             guard let command = queue.makeCommandBuffer(),
-                let encoder = command.makeComputeCommandEncoder(
-                    dispatchType: Self.concurrentShrinkEncoderEnabled ? .concurrent : .serial),
+                let encoder = command.makeComputeCommandEncoder(dispatchType: .concurrent),
                 let lumaTexture = CVMetalTextureGetTexture(luma),
                 let chromaTexture = CVMetalTextureGetTexture(lowChroma)
             else {
@@ -2456,48 +2123,17 @@ final class HybridInterpolator {
             refB = current.pixelBuffer
         }
         let forwardSession = forwardMotionSession
-        let asyncForwardShrink = usesFusedCPUShrink && forwardSession != nil && forwardSourcePool != nil
-        var fwdRefA: CVReadOnlyPixelBuffer?
-        var fwdRefB: CVReadOnlyPixelBuffer?
-        var pendingOutA: ExclusiveMutableBuffer?
-        var pendingOutB: ExclusiveMutableBuffer?
-        if asyncForwardShrink, let forwardSourcePool {
-            fwdRefA = cachedForwardLow.lookup(previous.pixelBuffer)
-            fwdRefB = cachedForwardLow.lookup(current.pixelBuffer)
-            if fwdRefA == nil, let mutable = try? forwardSourcePool.makeMutable() {
-                pendingOutA = ExclusiveMutableBuffer(mutable)
-            }
-            if fwdRefB == nil, let mutable = try? forwardSourcePool.makeMutable() {
-                pendingOutB = ExclusiveMutableBuffer(mutable)
-            }
-        } else if forwardSession != nil {
-            fwdRefA = try? forwardLowFrame(from: refA, key: previous.pixelBuffer)
-            fwdRefB = try? forwardLowFrame(from: refB, key: current.pixelBuffer)
-        }
+        let fwdRefA = forwardSession != nil ? (try? forwardLowFrame(from: refA, key: previous.pixelBuffer)) : nil
+        let fwdRefB = forwardSession != nil ? (try? forwardLowFrame(from: refB, key: current.pixelBuffer)) : nil
         let priorHandle = activeMotionHandle.flatMap { $0.isFinished ? nil : $0 }
-        let refAID = refA.withUnsafeBuffer { ObjectIdentifier($0) }
         let refBID = refB.withUnsafeBuffer { ObjectIdentifier($0) }
-        let useNextRefHint = meNextRefHintOverride ?? Self.meNextRefHintEnabled
-        let continuousReference = priorHandle == nil && lastMotionCurrentBufferID == refAID
         lastMotionCurrentBufferID = refBID
-        let passNextRefHint = useNextRefHint ? true : continuousReference
-        lastMotionUsedReferenceHint = passNextRefHint
-        let backwardFlags: VTMotionEstimationSession.FrameFlags =
-            passNextRefHint ? .currentBufferWillBeNextReferenceBuffer : []
+        lastMotionUsedReferenceHint = true
+        let backwardFlags: VTMotionEstimationSession.FrameFlags = .currentBufferWillBeNextReferenceBuffer
         let capturedEpochBox = motionEpochBox
         let capturedEpoch = motionEpochBox.current()
         motionPairCounter &+= 1
         let pairID = motionPairCounter
-        let capturedMotionSize = motionSize
-        let capturedForwardSize = forwardMotionSize
-        let capturedPrevKey = previous.pixelBuffer
-        let capturedCurrKey = current.pixelBuffer
-        let capturedFused = usesFusedCPUShrink
-        let capturedForwardCache = cachedForwardLow
-        let initialFwdA = fwdRefA
-        let initialFwdB = fwdRefB
-        let outA = pendingOutA
-        let outB = pendingOutB
         let handle = MotionEstimationHandle(sessionEpoch: capturedEpoch, pairID: pairID) { handle in
             if let priorHandle {
                 _ = await priorHandle.value
@@ -2512,39 +2148,12 @@ final class HybridInterpolator {
             let backwardFinishedAt = mediaHostTime()
             guard capturedEpochBox.current() == capturedEpoch else { return }
             handle.recordBackward(backward, startedAt: startedAt, finishedAt: backwardFinishedAt)
-            if let forwardSession {
-                var resolvedA = initialFwdA
-                var resolvedB = initialFwdB
-                if resolvedA == nil, let mutable = outA?.take(),
-                    Self.shrinkNV12HalfOnCPU(
-                        from: refA, sourceSize: capturedMotionSize, to: mutable, targetSize: capturedForwardSize,
-                        fused: capturedFused)
-                {
-                    let ready = CVReadOnlyPixelBuffer(mutable)
-                    resolvedA = ready
-                    if capturedEpochBox.current() == capturedEpoch {
-                        capturedForwardCache.insert(key: capturedPrevKey, value: ready)
-                    }
-                }
-                if resolvedB == nil, let mutable = outB?.take(),
-                    Self.shrinkNV12HalfOnCPU(
-                        from: refB, sourceSize: capturedMotionSize, to: mutable, targetSize: capturedForwardSize,
-                        fused: capturedFused)
-                {
-                    let ready = CVReadOnlyPixelBuffer(mutable)
-                    resolvedB = ready
-                    if capturedEpochBox.current() == capturedEpoch {
-                        capturedForwardCache.insert(key: capturedCurrKey, value: ready)
-                    }
-                }
+            if let forwardSession, let fwdRefA, let fwdRefB,
+                let forward = try? await forwardSession.motion(of: fwdRefA, comparedTo: fwdRefB, flags: [])
+                    .motionVector
+            {
                 guard capturedEpochBox.current() == capturedEpoch else { return }
-                if let resolvedA, let resolvedB,
-                    let forward = try? await forwardSession.motion(of: resolvedA, comparedTo: resolvedB, flags: [])
-                        .motionVector
-                {
-                    guard capturedEpochBox.current() == capturedEpoch else { return }
-                    handle.recordForward(forward, finishedAt: mediaHostTime())
-                }
+                handle.recordForward(forward, finishedAt: mediaHostTime())
             }
         }
         activeMotionHandle = handle
@@ -2583,16 +2192,12 @@ final class HybridInterpolator {
         else { return nil }
         var fullAView: CVMetalTexture?
         var fullBView: CVMetalTexture?
-        let subpixelMVRefine = subpixelMVRefineOverride ?? Self.subpixelMVRefineEnabled
         let sampledMid = selectSize != activeLow
-        let hd1080SharpnessRescue = !sampledMid && (hd1080SharpnessRescueOverride ?? Self.hd1080SharpnessRescueEnabled)
-        if subpixelMVRefine || hd1080SharpnessRescue {
-            previousFull?.withUnsafeBuffer { pixel in
-                fullAView = try? texture(pixel, format: .r8Unorm, size: input, plane: 0)
-            }
-            currentFull?.withUnsafeBuffer { pixel in
-                fullBView = try? texture(pixel, format: .r8Unorm, size: input, plane: 0)
-            }
+        previousFull?.withUnsafeBuffer { pixel in
+            fullAView = try? texture(pixel, format: .r8Unorm, size: input, plane: 0)
+        }
+        currentFull?.withUnsafeBuffer { pixel in
+            fullBView = try? texture(pixel, format: .r8Unorm, size: input, plane: 0)
         }
         let fullATexture = fullAView.flatMap { CVMetalTextureGetTexture($0) } ?? lowA.luma
         let fullBTexture = fullBView.flatMap { CVMetalTextureGetTexture($0) } ?? lowB.luma
@@ -2617,37 +2222,20 @@ final class HybridInterpolator {
         let hdrBits =
             isHDR10PQ
             ? PreviewImageRenderer.hdr10ShaderModeBits(referencePQ: resolvedReferencePQ) : 0
-        let hudDehalo = hudDehaloOverride ?? Self.hudDehaloEnabled
-        let strictFB = strictFBConsistencyOverride ?? Self.strictFBConsistencyEnabled
-        let mvGridAlign = mvGridAlignOverride ?? Self.mvGridAlignEnabled
-        let motionOOBGuard = motionOOBGuardOverride ?? Self.motionOOBGuardEnabled
-        let staticContourGuard = staticContourGuardOverride ?? Self.staticContourGuardEnabled
-        let bilateralFlowRescue =
-            (sampledMid && (bilateralFlowRescueOverride ?? Self.bilateralFlowRescueEnabled))
-            || hd1080SharpnessRescue
-        let chromaStaticAnchor = chromaStaticAnchorOverride ?? Self.chromaStaticAnchorEnabled
-        let useSpecialized = specializedSelectMotionOverride ?? Self.specializedSelectMotionEnabled
         let wantsAnchorMap =
-            useSpecialized && activeSelectLow == selectSize
+            activeSelectLow == selectSize
             && selectSize.width == motionTexture.width * 16
             && selectSize.height == motionTexture.height * 16
-            && (staticContourGuard || hd1080SharpnessRescue || (sampledMid && bilateralFlowRescue))
         guard
             let token = pool.acquire(
                 hasForward: forwardMotionTexture != nil, wantsAnchorMap: wantsAnchorMap,
-                anchorChromaContrast: chromaStaticAnchor)
+                anchorChromaContrast: true)
         else { return nil }
         guard let command = queue.makeCommandBuffer(), let select = command.makeComputeCommandEncoder() else {
             return nil
         }
         lastPrecomputedHDRModeBits = hdrBits
-        var motionFlags =
-            hdrBits | (hudDehalo ? 8 : 0) | (Self.shaderSafeFiniteEnabled ? 16 : 0) | (strictFB ? 32 : 0)
-            | (mvGridAlign ? 64 : 0) | (motionOOBGuard ? 256 : 0)
-            | (staticContourGuard ? 512 : 0) | (bilateralFlowRescue ? 1024 : 0)
-        motionFlags |=
-            (subpixelMVRefine ? 2048 : 0) | (hd1080SharpnessRescue ? 4096 : 0)
-            | (chromaStaticAnchor ? 16384 : 0) | (preVTHUDInpaintApplied ? 32768 : 0)
+        let motionFlags = hdrBits | (preVTHUDInpaintApplied ? 32768 : 0)
         var weights = SIMD4<Float>(
             phase, restoresStaticPixels ? 1 : 0, sharpenStrength ?? detailMode.sharpenStrength,
             Float(motionSize.width))
@@ -2655,19 +2243,22 @@ final class HybridInterpolator {
             1 / Float(motionSize.width), 1 / Float(motionSize.height),
             Float(motionSize.width) / Float(forwardMotionSize.width),
             Float(motionFlags))
-        let selectRetained = encodeSelectMotionPass(
-            encoder: select,
-            lowA: (lowA.luma, lowA.chroma), lowB: (lowB.luma, lowB.chroma),
-            lowMidLuma: lowMid.luma, lowMidChroma: lowMid.chroma, motionTexture: motionTexture,
-            forwardMotionTexture: forwardMotionTexture,
-            fullALuma: fullATexture, fullBLuma: fullBTexture, detailOut: token.texture,
-            activeSelectLow: activeSelectLow, sampledMid: sampledMid,
-            staticContourGuard: staticContourGuard, hd1080SharpnessRescue: hd1080SharpnessRescue,
-            bilateralFlowRescue: bilateralFlowRescue, chromaStaticAnchor: chromaStaticAnchor,
-            motionFlags: motionFlags, anchorTarget: token.anchorTexture,
-            preVTHUDInpaintApplied: preVTHUDInpaintApplied,
-            selectPairIDs: (ObjectIdentifier(selectPrevBuffer), ObjectIdentifier(selectCurrBuffer)),
-            weights: &weights, motionParams: &motionParams)
+        guard
+            let selectRetained = try? encodeSelectMotionPass(
+                encoder: select,
+                lowA: (lowA.luma, lowA.chroma), lowB: (lowB.luma, lowB.chroma),
+                lowMidLuma: lowMid.luma, lowMidChroma: lowMid.chroma, motionTexture: motionTexture,
+                forwardMotionTexture: forwardMotionTexture,
+                fullALuma: fullATexture, fullBLuma: fullBTexture, detailOut: token.texture,
+                activeSelectLow: activeSelectLow, sampledMid: sampledMid,
+                motionFlags: motionFlags, anchorTarget: token.anchorTexture,
+                preVTHUDInpaintApplied: preVTHUDInpaintApplied,
+                selectPairIDs: (ObjectIdentifier(selectPrevBuffer), ObjectIdentifier(selectCurrBuffer)),
+                weights: &weights, motionParams: &motionParams)
+        else {
+            select.endEncoding()
+            return nil
+        }
         select.endEncoding()
         command.encodeSignalEvent(token.event, value: token.signalValue)
         var retainedList: [Any] = [
@@ -2694,7 +2285,7 @@ final class HybridInterpolator {
         previous: VideoFrame, current: VideoFrame, previousLow: CVReadOnlyPixelBuffer,
         currentLow: CVReadOnlyPixelBuffer, midpoint: CVReadOnlyPixelBuffer, phase: Float,
         motionField: MotionFields? = nil, sharpenStrength: Float? = nil,
-        precomputeMotionDetail: Bool = HybridInterpolator.precomputeMotionDetailEnabled,
+        precomputeMotionDetail: Bool = true,
         lowSize: VideoSize? = nil,
         selectPreviousLow: CVReadOnlyPixelBuffer? = nil, selectCurrentLow: CVReadOnlyPixelBuffer? = nil,
         selectLowSize: VideoSize? = nil, preVTHUDInpaintApplied: Bool = false
@@ -2773,7 +2364,7 @@ final class HybridInterpolator {
         if prevCheck.valid && currCheck.valid && prevCheck.hdr10 == currCheck.hdr10 {
             recipeHDR10 = prevCheck.hdr10
             recipeIsBGRA = false
-        } else if deferredBGRAComposeOverride ?? Self.deferredBGRAComposeEnabled {
+        } else {
             let prevBGRA = isDirectBGRA(previous.pixelBuffer)
             let currBGRA = isDirectBGRA(current.pixelBuffer)
             guard prevBGRA.valid, currBGRA.valid, prevBGRA.hdr10 == currBGRA.hdr10,
@@ -2781,8 +2372,6 @@ final class HybridInterpolator {
             else { return nil }
             recipeHDR10 = prevBGRA.hdr10
             recipeIsBGRA = true
-        } else {
-            return nil
         }
         let activeLow = lowSize ?? low
         let resolvedSelectPrev =
@@ -2887,7 +2476,7 @@ final class HybridInterpolator {
             let motionTexture = motionView.flatMap { CVMetalTextureGetTexture($0) }
             let forwardMotionTexture = forwardMotionView.flatMap { CVMetalTextureGetTexture($0) }
             let emitNV12 =
-                outputsNV12 && first.chroma != nil && second.chroma != nil
+                first.chroma != nil && second.chroma != nil
                 && input.width.isMultiple(of: 2) && input.height.isMultiple(of: 2)
             let isHDR10 = previous.pixelBuffer.withUnsafeBuffer { PixelConverter.isHDR10PQ($0) }
             let isSourceSRGB =
@@ -2905,46 +2494,16 @@ final class HybridInterpolator {
                 guard let command = queue.makeCommandBuffer() else {
                     throw PipelineError(AppText("无法编码混合插帧", "Could not encode hybrid interpolation."))
                 }
-                let hudDehalo = hudDehaloOverride ?? Self.hudDehaloEnabled
-                let iconEnvelope = iconEnvelopeOverride ?? Self.iconEnvelopeEnabled
-                let adaptiveCAS = adaptiveCASOverride ?? Self.adaptiveCASEnabled
-                let strictFB = strictFBConsistencyOverride ?? Self.strictFBConsistencyEnabled
-                let mvGridAlign = mvGridAlignOverride ?? Self.mvGridAlignEnabled
-                let motionOOBGuard = motionOOBGuardOverride ?? Self.motionOOBGuardEnabled
-                let shaderGatherOpt = shaderGatherOptOverride ?? Self.shaderGatherOptEnabled
-                let staticContourGuard = staticContourGuardOverride ?? Self.staticContourGuardEnabled
-                let haloSuppress = haloSuppressOverride ?? Self.haloSuppressEnabled
                 let sampledMid = selectSize != activeLow
-                let subpixelMVRefine = subpixelMVRefineOverride ?? Self.subpixelMVRefineEnabled
-                let hd1080SharpnessRescue =
-                    !sampledMid && (hd1080SharpnessRescueOverride ?? Self.hd1080SharpnessRescueEnabled)
-                let bilateralFlowRescue =
-                    (sampledMid && (bilateralFlowRescueOverride ?? Self.bilateralFlowRescueEnabled))
-                    || hd1080SharpnessRescue
-                let vtBorderGuard = vtBorderGuardOverride ?? Self.vtBorderGuardEnabled
-                let identityLow =
-                    (identityHybridSitingFixOverride ?? Self.identityHybridSitingFixEnabled) && input == activeLow
+                let identityLow = input == activeLow
                 let resolvedReferencePQ =
                     hdr10ReferencePQOverride ?? PreviewImageRenderer.hdr10ReferencePQEnabled
                 let hdrBits =
                     isHDR10
                     ? PreviewImageRenderer.hdr10ShaderModeBits(referencePQ: resolvedReferencePQ) : 0
-                let chromaStaticAnchor = chromaStaticAnchorOverride ?? Self.chromaStaticAnchorEnabled
-                var motionFlags =
-                    hdrBits | (hudDehalo ? 8 : 0) | (Self.shaderSafeFiniteEnabled ? 16 : 0) | (strictFB ? 32 : 0)
-                    | (mvGridAlign ? 64 : 0) | (motionOOBGuard ? 256 : 0)
-                    | (staticContourGuard ? 512 : 0) | (bilateralFlowRescue ? 1024 : 0)
-                motionFlags |=
-                    (subpixelMVRefine ? 2048 : 0) | (hd1080SharpnessRescue ? 4096 : 0)
-                    | (chromaStaticAnchor ? 16384 : 0) | (preVTHUDInpaintApplied ? 32768 : 0)
-                var composeFlags =
-                    hdrBits | (hudDehalo ? 4 : 0) | (stabilizesSpatialDetail ? 8 : 0)
-                    | (iconEnvelope ? 16 : 0) | (adaptiveCAS ? 32 : 0) | (identityLow ? 64 : 0)
-                    | (motionOOBGuard ? 256 : 0) | (shaderGatherOpt ? 512 : 0)
-                composeFlags |=
-                    (staticContourGuard ? 1024 : 0) | (haloSuppress ? 2048 : 0)
-                    | (bilateralFlowRescue ? 4096 : 0) | (vtBorderGuard ? 8192 : 0)
-                    | (chromaStaticAnchor ? 32768 : 0)
+                let motionFlags = hdrBits | (preVTHUDInpaintApplied ? 32768 : 0)
+                let composeFlags =
+                    hdrBits | (stabilizesSpatialDetail ? 8 : 0) | (identityLow ? 64 : 0)
                 var weights = SIMD4<Float>(
                     phase, restoresStaticPixels ? 1 : 0,
                     sharpenStrength ?? detailMode.sharpenStrength,
@@ -2959,7 +2518,7 @@ final class HybridInterpolator {
                     guard let select = command.makeComputeCommandEncoder() else {
                         throw PipelineError(AppText("无法编码运动筛选", "Could not encode motion selection."))
                     }
-                    selectRetained = encodeSelectMotionPass(
+                    selectRetained = try encodeSelectMotionPass(
                         encoder: select,
                         lowA: (selectLowA.luma, selectLowA.chroma), lowB: (selectLowB.luma, selectLowB.chroma),
                         lowMidLuma: lowMid.luma, lowMidChroma: lowMid.chroma, motionTexture: motionTexture,
@@ -2968,8 +2527,6 @@ final class HybridInterpolator {
                         fullBLuma: second.chroma != nil ? second.image : selectLowB.luma,
                         detailOut: motionDetail,
                         activeSelectLow: selectLowSize ?? activeLow, sampledMid: sampledMid,
-                        staticContourGuard: staticContourGuard, hd1080SharpnessRescue: hd1080SharpnessRescue,
-                        bilateralFlowRescue: bilateralFlowRescue, chromaStaticAnchor: chromaStaticAnchor,
                         motionFlags: motionFlags, preVTHUDInpaintApplied: preVTHUDInpaintApplied,
                         selectPairIDs: (
                             ObjectIdentifier(resolvedSelectPrev ?? previousLow),
@@ -3137,7 +2694,6 @@ final class HybridInterpolator {
     }
 
     private func flushTextureCacheIfDue() {
-        guard PreviewImageRenderer.periodicTextureCacheFlushEnabled else { return }
         textureCacheFlushCounter &+= 1
         if textureCacheFlushCounter >= 60 {
             textureCacheFlushCounter = 0
@@ -3147,11 +2703,9 @@ final class HybridInterpolator {
 
     /// Halves a 420v Rec.709 surface on the CPU using SIMD halving adds (ARM64 urhadd/uhadd), matching
     /// `shrinkLuma`/`shrinkChroma` across all six supported chroma sitings without a GPU round trip.
-    /// When `fused` is true, large 4K -> 1080p surfaces execute luma and chroma inside one 4-strip parallel barrier.
     static func shrinkNV12HalfOnCPU(
         from source: CVReadOnlyPixelBuffer, sourceSize: VideoSize,
-        to destination: borrowing CVMutablePixelBuffer, targetSize: VideoSize,
-        fused: Bool = HybridInterpolator.fusedCPUShrinkEnabled
+        to destination: borrowing CVMutablePixelBuffer, targetSize: VideoSize
     ) -> Bool {
         source.withUnsafeBuffer { src in
             guard CVPixelBufferGetPixelFormatType(src) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
@@ -3186,44 +2740,13 @@ final class HybridInterpolator {
                     srcUVRow >= sourceSize.width, dstUVRow >= lowChromaBytes
                 else { return false }
 
-                if fused && targetSize.width * targetSize.height >= 1_000_000 {
-                    let srcYAddr = Int(bitPattern: srcY)
-                    let dstYAddr = Int(bitPattern: dstY)
-                    let srcUVAddr = Int(bitPattern: srcUV)
-                    let dstUVAddr = Int(bitPattern: dstUV)
-                    let strips = 4
-                    DispatchQueue.concurrentPerform(iterations: strips) { strip in
-                        let startY = strip * targetSize.height / strips
-                        let endY = (strip + 1) * targetSize.height / strips
-                        if endY > startY,
-                            let ySrc = UnsafeRawPointer(bitPattern: srcYAddr),
-                            let yDst = UnsafeMutableRawPointer(bitPattern: dstYAddr)
-                        {
-                            Self.shrinkLumaRows(
-                                from: ySrc, sourceRow: srcYRow, to: yDst, destinationRow: dstYRow,
-                                width: targetSize.width, startY: startY, endY: endY)
-                        }
-                        let startUV = strip * lowChromaHeight / strips
-                        let endUV = (strip + 1) * lowChromaHeight / strips
-                        if endUV > startUV,
-                            let uvSrc = UnsafeRawPointer(bitPattern: srcUVAddr),
-                            let uvDst = UnsafeMutableRawPointer(bitPattern: dstUVAddr)
-                        {
-                            Self.shrinkChromaRows(
-                                from: uvSrc, sourceRow: srcUVRow, sourceHeight: srcChromaHeight,
-                                to: uvDst, destinationRow: dstUVRow, rowBytes: lowChromaBytes,
-                                startY: startUV, endY: endUV, siting: siting)
-                        }
-                    }
-                } else {
-                    Self.shrinkLumaHalf(
-                        from: srcY, sourceRow: srcYRow, to: dstY, destinationRow: dstYRow,
-                        width: targetSize.width, height: targetSize.height)
-                    Self.shrinkChromaHalf(
-                        from: srcUV, sourceRow: srcUVRow, sourceHeight: srcChromaHeight,
-                        to: dstUV, destinationRow: dstUVRow,
-                        rowBytes: lowChromaBytes, height: lowChromaHeight, siting: siting)
-                }
+                Self.shrinkLumaHalf(
+                    from: srcY, sourceRow: srcYRow, to: dstY, destinationRow: dstYRow,
+                    width: targetSize.width, height: targetSize.height)
+                Self.shrinkChromaHalf(
+                    from: srcUV, sourceRow: srcUVRow, sourceHeight: srcChromaHeight,
+                    to: dstUV, destinationRow: dstUVRow,
+                    rowBytes: lowChromaBytes, height: lowChromaHeight, siting: siting)
                 CVPixelBufferFillExtendedPixels(dst)
                 PixelConverter.attach709(to: dst)
                 return true

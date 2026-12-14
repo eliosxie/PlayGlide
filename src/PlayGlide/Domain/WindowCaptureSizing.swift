@@ -22,15 +22,10 @@ struct WindowCapturePlan: Equatable, Sendable {
 }
 
 struct WindowCaptureSizing {
-    /// Decouple the 64 px backend texture floor from aspect-preserving visible content size for extreme
-    /// narrow/flat windows (`PLAYGLIDE_WINDOW_EXTREME_ASPECT=0` reverts to legacy independent 64 px clamping).
-    static let preserveExtremeAspectEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_WINDOW_EXTREME_ASPECT"] != "0"
-
     /// Computes both the backend canvas (`>= 64` per edge) and the aspect-preserving visible size inside it.
     static func plan(
         preview: VideoSize?, native: VideoSize, fallback: VideoSize, preserveNativePixels: Bool = false,
-        preserveExtremeAspect: Bool = WindowCaptureSizing.preserveExtremeAspectEnabled
+        preserveExtremeAspect: Bool = true
     ) -> WindowCapturePlan {
         guard native.width > 0, native.height > 0 else {
             return WindowCapturePlan(canvasSize: fallback, visibleSize: fallback)

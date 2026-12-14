@@ -151,25 +151,6 @@ private struct WindowCadence: Sendable {
 
 struct ContentCadence: Sendable {
     static let maximumInterpolationGap = 0.25
-    static let dynamicCadenceCapEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_DYNAMIC_CADENCE_CAP"] != "0"
-    static let interactiveSixtyGuardEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_INTERACTIVE_SIXTY_GUARD"] != "0"
-    /// Allow symmetric UVC 3+1 / 1+3 burst slips while confirming return from 60 fps passthrough to 30 fps
-    /// (`PLAYGLIDE_SLIP_AWARE_THIRTY_RETURN=0` restores strict consecutive-2-tick confirmation for A/B).
-    static let slipAwareThirtyReturnEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_SLIP_AWARE_THIRTY_RETURN"] != "0"
-    /// Require 2-frame confirmation before lowering `nominalPeriod` on 120 Hz harmonic rate drops (e.g., 60→40 fps)
-    /// so an isolated 1-tick hitch does not trigger two `clearReadiness()` cold restarts
-    /// (`PLAYGLIDE_120HZ_CADENCE_HYSTERESIS=0` restores legacy immediate overwrite for A/B rollback).
-    static let highRefresh120HzHysteresisEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_120HZ_CADENCE_HYSTERESIS"] != "0"
-    /// Allow burst-compensated 4-tick UVC gaps while carrying a `-1` tick early `shortSlip`
-    /// (`1 -> (2)* -> 4 -> 1` conserves `2` ticks/frame on a 30-over-60 stream without resetting
-    /// interpolation history or falling into `1×` passthrough).
-    /// `PLAYGLIDE_SYMMETRIC_BURST_SLIP=0` restores legacy `slipOffset >= 0` gating for A/B rollback.
-    static let symmetricBurstSlipEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_SYMMETRIC_BURST_SLIP"] != "0"
     /// Guard burst-slip entry against unbatched or uncompressed 3-tick console drops, rebase `CaptureClock`
     /// on clamped slip displacement, absorb isolated 5-tick console-drop + double-burst frames without
     /// `cadenceChanged` history resets, and recover sustained `CaptureClock` offsets under fast UVC sawtooth
@@ -310,11 +291,11 @@ struct ContentCadence: Sendable {
     init(
         toleratingWindowJitter: Bool = false, preservingRepeatedTransport: Bool = false,
         toleratingContentHitches: Bool = false, adaptiveHarmonicRate: Bool = false,
-        interactiveSixtyGuard: Bool = ContentCadence.interactiveSixtyGuardEnabled,
-        slipAwareThirtyReturn: Bool = ContentCadence.slipAwareThirtyReturnEnabled,
+        interactiveSixtyGuard: Bool = true,
+        slipAwareThirtyReturn: Bool = true,
         highRefresh120Hz: Bool = false,
-        highRefresh120HzHysteresis: Bool = ContentCadence.highRefresh120HzHysteresisEnabled,
-        symmetricBurstSlip: Bool = ContentCadence.symmetricBurstSlipEnabled,
+        highRefresh120HzHysteresis: Bool = true,
+        symmetricBurstSlip: Bool = true,
         cadenceSlipGuard: Bool = ContentCadence.cadenceSlipGuardEnabled
     ) {
         windowCadence = toleratingWindowJitter ? WindowCadence() : nil
@@ -674,11 +655,7 @@ struct ContentCadence: Sendable {
                     pendingHitchGap == nil && nominal >= tick * 1.5
                     && abs(gapSeconds - (nominal + tick)) <= tolerance
                     && (arrivalGap.map {
-                        let withinArrivalBound =
-                            CaptureClock.slipExpiryRebaseEnabled
-                            ? $0 <= nominal + max(0.006, nominal * 0.25)
-                            : abs($0 - nominal) <= max(0.006, nominal * 0.25)
-                        return $0 > 0 && (gapSeconds - $0) >= tick * 0.45 && withinArrivalBound
+                        $0 > 0 && (gapSeconds - $0) >= tick * 0.45 && $0 <= nominal + max(0.006, nominal * 0.25)
                     } ?? false)
                 let shortSlip =
                     pendingHitchGap == nil && nominal >= tick * 1.5
@@ -896,25 +873,13 @@ struct FrameTimeline: Sendable {
     private(set) var supersededReal = 0
     private(set) var capacityDropped = 0
     let capacity: Int
-    private let fullEarlySlotDefer: Bool
     private let wakeSkipExpiredHead: Bool
-
-    /// Opt-in half-slot ping-pong breaker (`PLAYGLIDE_FULL_EARLY_SLOT_DEFER=1`) pending hardware ABBA gate.
-    static let fullEarlySlotDeferEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_FULL_EARLY_SLOT_DEFER"] == "1"
-
-    /// Mirror `take()`'s expired-head / superseded-original skipping inside `shouldWaitForReadyFrame` and
-    /// `hasStableDueFrame` so a dead head never stalls preview wakeups (`PLAYGLIDE_WAKE_SKIP_EXPIRED_HEAD=0` opts out).
-    static let wakeSkipExpiredHeadEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_WAKE_SKIP_EXPIRED_HEAD"] != "0"
 
     init(
         capacity: Int = 8,
-        fullEarlySlotDefer: Bool = FrameTimeline.fullEarlySlotDeferEnabled,
-        wakeSkipExpiredHead: Bool = FrameTimeline.wakeSkipExpiredHeadEnabled
+        wakeSkipExpiredHead: Bool = true
     ) {
         self.capacity = max(1, capacity)
-        self.fullEarlySlotDefer = fullEarlySlotDefer
         self.wakeSkipExpiredHead = wakeSkipExpiredHead
     }
 
@@ -1084,12 +1049,7 @@ struct FrameTimeline: Sendable {
         guard first.live, let refresh, let lastLiveTakeTime else { return false }
         guard refresh <= first.latenessAllowance / 2 + 0.0001 else { return false }
         guard now - lastLiveTakeTime < first.latenessAllowance * 0.75 else { return false }
-        let prevWasThreeRefresh = lastLiveTakeGap.map { $0 >= refresh * 2.5 && $0 <= refresh * 3.5 } ?? false
-        let breaking = fullEarlySlotDefer && prevWasThreeRefresh && pingPongPairs >= 2
-        let hysteresis =
-            breaking
-            ? min(0.0020, tolerance * 0.48)
-            : min(0.00075, tolerance * 0.2)
+        let hysteresis = min(0.00075, tolerance * 0.2)
         guard first.time > now + tolerance - hysteresis else { return false }
         if headIndex + 1 < items.count, items[headIndex + 1].time <= now + refresh + 0.001 { return false }
         return true
@@ -1257,7 +1217,7 @@ struct DisplayClock {
     private var longerInterval: Double?
     private let filtersSpikes: Bool
 
-    init(filtersSpikes: Bool = DrawableSelectionBudget.budgetSpikeCapEnabled) {
+    init(filtersSpikes: Bool = true) {
         self.filtersSpikes = filtersSpikes
     }
 

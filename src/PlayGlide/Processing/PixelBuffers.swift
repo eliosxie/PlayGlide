@@ -300,7 +300,6 @@ final class PixelConverter {
     }
 
     private static let parallelCopyByteThreshold = 6_000_000
-    private static let parallelCopyEnabled = ProcessInfo.processInfo.environment["PLAYGLIDE_PARALLEL_COPY"] != "0"
 
     /// Copies every active plane byte. Matching strides use one copy per plane, ending at the last row's active bytes.
     /// Large 4K surfaces stripe across four workers to cut uncached UVC DMA IOSurface read latency by ~3×.
@@ -357,7 +356,7 @@ final class PixelConverter {
                 ))
             totalBytes += bytes * height
         }
-        if parallelCopyEnabled && totalBytes >= parallelCopyByteThreshold {
+        if totalBytes >= parallelCopyByteThreshold {
             let planeLayouts = layouts
             let strips = 4
             DispatchQueue.concurrentPerform(iterations: strips) { strip in
@@ -578,11 +577,6 @@ struct CaptureSurfaceDescription: Equatable, Sendable {
 /// Owned by one serial capture callback queue or test producer. Returns an owned read-only image
 /// before the borrowed source buffer goes back to its producer.
 final class CaptureFrameIngest {
-    /// Sample the sparse 32×18 `PictureSignature` inline during plane copy and skip redundant
-    /// `CVPixelBufferFillExtendedPixels` when rows have no padding (`PLAYGLIDE_INGEST_INLINE_SIGNATURE=0` opts out).
-    static let inlineSignatureEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_INGEST_INLINE_SIGNATURE"] != "0"
-
     enum Mode: String, Sendable {
         case automatic
         case coreImage = "coreimage"
@@ -641,7 +635,7 @@ final class CaptureFrameIngest {
     }
 
     func ingest(
-        _ buffer: CVPixelBuffer, collectSignature: Bool = CaptureFrameIngest.inlineSignatureEnabled
+        _ buffer: CVPixelBuffer, collectSignature: Bool = true
     ) throws -> Output {
         let description = CaptureSurfaceDescription(buffer)
         let frameIsHDR10: Bool
@@ -722,18 +716,12 @@ final class CaptureFrameIngest {
 
 /// Coarse color sampling for scene cuts and full-image confirmation for candidate duplicates.
 final class ContentDetector {
-    /// Dual-layer SIMD deduplication: reject >= 3 changed bytes (> 2 LSB) inside a local 16B window or
-    /// > 4 strong bytes (> 6 LSB) globally while tolerating sparse isolated 3..6 LSB capture thermal noise
-    /// proportional to frame size (`PLAYGLIDE_CLUSTERED_DEDUP=0` restores strict 4-byte global limit).
-    static let clusteredDedupEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_CLUSTERED_DEDUP"] != "0"
-
     let clusteredDedup: Bool
     private(set) var sceneCut = false
     private(set) var confirmationSeconds: Double?
     private var reference: (buffer: CVReadOnlyPixelBuffer, signature: PictureSignature?)?
 
-    init(clusteredDedup: Bool = ContentDetector.clusteredDedupEnabled) {
+    init(clusteredDedup: Bool = true) {
         self.clusteredDedup = clusteredDedup
     }
 
@@ -788,15 +776,13 @@ final class ContentDetector {
         let rejected = Atomic<Bool>(false)
     }
 
-    static let parallelConfirmationEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_PARALLEL_CONFIRM"] != "0"
     private static let parallelConfirmByteThreshold = 1_048_576
     private static let strongByteTolerance: UInt8 = 6
     private static let localClusterByteThreshold = 3
 
     static func matchesRaw(
         _ currentBuffer: CVPixelBuffer, _ previousBuffer: CVPixelBuffer,
-        clusteredDedup: Bool = ContentDetector.clusteredDedupEnabled
+        clusteredDedup: Bool = true
     ) -> Bool {
         guard CVPixelBufferLockBaseAddress(currentBuffer, .readOnly) == kCVReturnSuccess else { return false }
         defer { CVPixelBufferUnlockBaseAddress(currentBuffer, .readOnly) }
@@ -861,7 +847,7 @@ final class ContentDetector {
             totalBytes += width * height
         }
         let isolatedLimit = totalBytes >= parallelConfirmByteThreshold ? max(16, totalBytes / 65_536) : limit
-        if parallelConfirmationEnabled && totalBytes >= parallelConfirmByteThreshold {
+        if totalBytes >= parallelConfirmByteThreshold {
             let planeLayouts = layouts
             let strips = 4
             if clusteredDedup {

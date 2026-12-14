@@ -664,14 +664,9 @@ struct PreviewPollState {
         return reference > 0 && now - reference > 2
     }
 
-    /// Surface a non-blocking `waitingForPresentation` notice when frames reach the mailbox (`lastOutputTime > 0`)
-    /// without receiving any valid `presentedTime` for > 3 s (`PLAYGLIDE_PRESENTATION_STALL_NOTICE=0` disables).
-    static let presentationStallDetectionEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_PRESENTATION_STALL_NOTICE"] != "0"
-
     func isPresentationStalled(
         firstOutputAt: Double? = nil, lastOutputTime: Double, presented: Int, now: Double,
-        enabled: Bool = PreviewPollState.presentationStallDetectionEnabled
+        enabled: Bool = true
     ) -> Bool {
         guard enabled, active, lastOutputTime > 0, presented == 0 else { return false }
         let reference = firstOutputAt ?? (sessionStartedAt > 0 ? sessionStartedAt : lastOutputTime)
@@ -747,18 +742,6 @@ extension PresentationFrame {
 }
 
 final class FrameMailbox: Sendable {
-    static let fastPathEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_MAILBOX_FAST_PATH"] != "0"
-    /// Wake late-selection waits as soon as a half-slot eligible or future-refresh frame arrives
-    /// (`PLAYGLIDE_WAKE_HALF_SLOT=0` restores legacy deadline-only wakeups).
-    static let wakeHalfSlotEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_WAKE_HALF_SLOT"] != "0"
-    /// Poll lightweight scalar telemetry summaries without retaining the 27 `PresentationLatency` arrays
-    /// inside `PipelineStatistics`, preventing copy-on-write heap allocations under the real-time mailbox lock
-    /// (`PLAYGLIDE_LIVE_TELEMETRY_SUMMARY=0` reverts to full `snapshot()` polling for A/B rollback).
-    static let liveTelemetrySummaryEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_LIVE_TELEMETRY_SUMMARY"] != "0"
-
     enum PreviewSelectionResult {
         case gpuBusy
         case noFrame
@@ -901,7 +884,7 @@ final class FrameMailbox: Sendable {
         presentationRunLimit: Int? = BuildFeatures.developmentTools
             && ProcessInfo.processInfo.environment["PLAYGLIDE_PRESENTATION_RUN"] == "1"
             ? PresentationRun.capacity : nil,
-        wakeHalfSlot: Bool = FrameMailbox.wakeHalfSlotEnabled,
+        wakeHalfSlot: Bool = true,
         steadySnapshotWarmupSeconds: Double = 5.0
     ) {
         self.traceEnabled = traceEnabled
@@ -1265,7 +1248,7 @@ final class FrameMailbox: Sendable {
                 // frames; absolute-deadline originals scheduled before this midpoint stay intact.
                 $0.hasInterpolated = true
                 $0.trace?.append(FrameTraceEvent(.reset, at: mediaHostTime(), frame: frame))
-                if !Self.fastPathEnabled || frame.timing == nil {
+                if frame.timing == nil {
                     $0.statistics.presentationDropped += $0.frames.count
                     $0.frames.removeAll()
                     $0.timeline = FrameTimeline(capacity: $0.timelineCapacity)
@@ -1330,10 +1313,7 @@ final class FrameMailbox: Sendable {
             $0.statistics.outputSize = frame.outputSize
             $0.statistics.presentationDelay = frame.presentationDelay
             let rawDuration = frame.displayIntervalHint ?? frame.video.duration.seconds
-            $0.statistics.outputFrameDuration =
-                PreviewDisplayTiming.vrrHarmonicPacingEnabled
-                ? $0.outputDurationFilter.record(rawDuration)
-                : rawDuration
+            $0.statistics.outputFrameDuration = $0.outputDurationFilter.record(rawDuration)
             $0.statistics.capacityDropped += $0.timeline.capacityDropped
             $0.statistics.generatedExpired += $0.timeline.expiredGenerated
             $0.statistics.generatedTimedOut += $0.timeline.generatedTimedOut

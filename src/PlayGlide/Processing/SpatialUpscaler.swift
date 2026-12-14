@@ -11,25 +11,6 @@ final class SpatialUpscaler {
         case float16
     }
 
-    /// Selects MetalFX Spatial intermediate texture precision (default 10-bit `.bgr10a2Unorm`/`.rgb10a2Unorm`;
-    /// set `PLAYGLIDE_SPATIAL_10BIT=0` for 8-bit `.bgra8Unorm` A/B rollback, or `=fp16` for `.rgba16Float`).
-    static let configuredPrecision: Precision = {
-        switch ProcessInfo.processInfo.environment["PLAYGLIDE_SPATIAL_10BIT"]?.lowercased() {
-        case "0", "false", "8", "8bit":
-            return .unorm8
-        case "fp16", "16", "float16":
-            return .float16
-        default:
-            return .unorm10
-        }
-    }()
-
-    /// Keep `MTLFXSpatialScaler` intermediate textures at minimal usage (omitting `.shaderWrite` on the
-    /// Direct Metal / deferred hybrid render-target path) to preserve Apple Silicon hardware lossless texture
-    /// compression (`PLAYGLIDE_SPATIAL_MINIMAL_USAGE=0` restores legacy `.shaderWrite` flags for A/B rollback).
-    static let minimalTextureUsageEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_SPATIAL_MINIMAL_USAGE"] != "0"
-
     private let device: any MTLDevice
     let precision: Precision
     private let minimalTextureUsage: Bool
@@ -41,8 +22,8 @@ final class SpatialUpscaler {
 
     init(
         device: any MTLDevice,
-        precision: Precision = SpatialUpscaler.configuredPrecision,
-        minimalTextureUsage: Bool = SpatialUpscaler.minimalTextureUsageEnabled
+        precision: Precision = .unorm10,
+        minimalTextureUsage: Bool = true
     ) {
         self.device = device
         self.precision = precision

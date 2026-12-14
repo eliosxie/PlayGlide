@@ -45,8 +45,7 @@ struct SessionDraft: Sendable, Equatable {
         guard backend == .automatic else { return false }
         switch source {
         case .captureCard:
-            return interpolation == .off || interpolation == .double
-                || (interpolation == .triple && CaptureCatalog.allow120HzCaptureEnabled)
+            return interpolation == .off || interpolation == .double || interpolation == .triple
         case .window:
             return interpolation == .off || interpolation == .double
         case .testPattern:
@@ -61,9 +60,6 @@ struct SessionDraft: Sendable, Equatable {
         source == .window && windowSampling == .automatic && contentMode == .automatic && interpolation == .double
             && Self.stableWindowCadenceEnabled
     }
-
-    static let hotReconfigureEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_HOT_RECONFIGURE"] != "0"
 
     var preservesRepeatedTransportCadence: Bool {
         contentMode == .automatic && interpolation == .double && presentationMode == .responsive
@@ -99,7 +95,7 @@ struct SessionDraft: Sendable, Equatable {
 
     /// True when switching to `next` only changes processing/presentation parameters and can
     /// reconfigure `FrameProcessor` in place without restarting capture or HDMI audio.
-    func canHotReconfigure(to next: SessionDraft, enabled: Bool = Self.hotReconfigureEnabled) -> Bool {
+    func canHotReconfigure(to next: SessionDraft, enabled: Bool = true) -> Bool {
         guard enabled, hasRelevantChanges(comparedTo: next) else { return false }
         guard source == next.source else { return false }
         switch source {
@@ -260,9 +256,7 @@ struct SessionPreferences: Sendable, Equatable, Codable {
         draft.audioDeviceID = audioDeviceID
         draft.contentMode = contentMode
         let unsupportedMultiplier =
-            !BuildFeatures.developmentTools
-            && (interpolation == .quadruple
-                || (interpolation == .triple && !CaptureCatalog.allow120HzCaptureEnabled))
+            !BuildFeatures.developmentTools && interpolation == .quadruple
         draft.interpolation = unsupportedMultiplier ? .double : interpolation
         draft.backend = BuildFeatures.developmentTools ? backend : .automatic
         draft.hybridQuality = hybridQuality
@@ -292,18 +286,13 @@ struct SessionPreferences: Sendable, Equatable, Codable {
 }
 
 enum PresentationMode: String, CaseIterable, Identifiable, Sendable, Codable {
-    /// Lower 1× passthrough audio-video delay floor and enable late selection across 1×/4× modes
-    /// (`PLAYGLIDE_FAST_PASSTHROUGH=0` opts out for A/B rollback).
-    static let fastPassthroughEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_FAST_PASSTHROUGH"] != "0"
-
     case responsive, steady
     var id: Self { self }
     var title: AppText { self == .responsive ? AppText("低延迟", "Low Latency") : AppText("平稳优先", "Steady Playback") }
     var bufferedFrames: Double { self == .responsive ? 1 : 2 }
     var audioVideoDelayFloor: Double { audioVideoDelayFloor(multiplier: 2) }
     func audioVideoDelayFloor(
-        multiplier: Int, fastPassthrough: Bool = PresentationMode.fastPassthroughEnabled
+        multiplier: Int, fastPassthrough: Bool = true
     ) -> Double {
         guard self == .responsive else { return 0.08 }
         if multiplier >= 4 { return 0.03 }
@@ -362,11 +351,6 @@ struct PreviewFrameRateRange: Sendable, Equatable {
 }
 
 struct PreviewDisplayTiming: Sendable, Equatable {
-    /// Enable 60/100Hz late selection, non-integer high-refresh VRR harmonic pacing (e.g. 144/165Hz -> 119.88Hz),
-    /// and 5-sample median filtering on `outputFrameDuration` (`PLAYGLIDE_VRR_HARMONIC_PACING=0` opts out).
-    static let vrrHarmonicPacingEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_VRR_HARMONIC_PACING"] != "0"
-
     private static let canonicalOutputRates: [Double] = [
         24000.0 / 1001.0, 24.0, 25.0,
         30000.0 / 1001.0, 30.0,
@@ -393,7 +377,7 @@ struct PreviewDisplayTiming: Sendable, Equatable {
     var supportsVariableRefreshRate = true
 
     func frameRateRange(
-        vrrHarmonicPacing: Bool = PreviewDisplayTiming.vrrHarmonicPacingEnabled
+        vrrHarmonicPacing: Bool = true
     ) -> PreviewFrameRateRange {
         let maximum = maximumFPS.isFinite && maximumFPS >= 1 ? maximumFPS : 60
         let legacyTarget = mode.refreshRate(outputInterval: outputInterval, maximumFPS: maximum)
@@ -424,7 +408,7 @@ struct PreviewDisplayTiming: Sendable, Equatable {
     var requestedFPS: Float { frameRateRange.preferred }
 
     func usesLateSelection(
-        vrrHarmonicPacing: Bool = PreviewDisplayTiming.vrrHarmonicPacingEnabled
+        vrrHarmonicPacing: Bool = true
     ) -> Bool {
         let minimumFPS: Float = vrrHarmonicPacing ? 59 : 120
         return prefersLateSelection && mode == .responsive && maximumFPS >= minimumFPS
@@ -434,7 +418,7 @@ struct PreviewDisplayTiming: Sendable, Equatable {
 
     static func prefersLateSelection(
         for interpolation: InterpolationStrategy?, inputSize: VideoSize?,
-        fastPassthrough: Bool = PresentationMode.fastPassthroughEnabled
+        fastPassthrough: Bool = true
     ) -> Bool {
         guard let interpolation, PreviewLateSelection.configured.applies(to: inputSize) else { return false }
         return fastPassthrough || interpolation == .double
@@ -598,7 +582,7 @@ enum InterpolationStrategy: Int, CaseIterable, Identifiable, Sendable, Codable {
     case quadruple = 4
     static func availableModes(
         developmentTools: Bool = BuildFeatures.developmentTools,
-        allow120Hz: Bool = CaptureCatalog.allow120HzCaptureEnabled
+        allow120Hz: Bool = true
     ) -> [Self] {
         if developmentTools {
             return allow120Hz ? [.off, .double, .triple, .quadruple] : [.off, .double, .quadruple]
@@ -610,7 +594,7 @@ enum InterpolationStrategy: Int, CaseIterable, Identifiable, Sendable, Codable {
     var title: AppText {
         switch self {
         case .off: AppText("关闭 · 原始节奏", "Off · Original Cadence")
-        case .double: CaptureCatalog.allow120HzCaptureEnabled ? "2× · 30→60 / 60→120" : "2× · 30 → 60"
+        case .double: "2× · 30→60 / 60→120"
         case .triple: "3× · 40 → 120"
         case .quadruple: "4× · 30 → 120"
         }

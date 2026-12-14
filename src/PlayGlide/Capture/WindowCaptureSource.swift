@@ -156,11 +156,6 @@ struct PendingWindowSurface: @unchecked Sendable {
 
 /// One immutable latest surface. Sampling does not manufacture new content when the window is unchanged.
 final class WindowFrameSampler: Sendable {
-    /// Align fixed-rate window sampling phase with SCStream surface arrivals and defer CoreImage rendering
-    /// until a surface is actually sampled (`PLAYGLIDE_WINDOW_PHASE_LOCK=0` opts out for A/B rollback).
-    static let phaseLockEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_WINDOW_PHASE_LOCK"] != "0"
-
     private struct State {
         var latest: VideoFrame?
         var pending: PendingWindowSurface?
@@ -173,7 +168,7 @@ final class WindowFrameSampler: Sendable {
     let phaseLockActive: Bool
     private let state: Mutex<State>
 
-    init(duration: CMTime, phaseLock: Bool = WindowFrameSampler.phaseLockEnabled) {
+    init(duration: CMTime, phaseLock: Bool = true) {
         self.duration = duration
         self.phaseLockActive = phaseLock
         self.state = Mutex(State(phaseLock: WindowSamplingPhaseLock(period: duration.seconds)))
@@ -522,7 +517,7 @@ actor WindowCaptureSource: VideoCaptureSource {
         var lastSampled: Int64?
         let mailbox = self.mailbox
         let generation = self.generation
-        let allowUpscale = resolution == .fixed || !WindowCaptureSizing.preserveExtremeAspectEnabled
+        let allowUpscale = resolution == .fixed
         let convertPending: (PendingWindowSurface) throws -> VideoFrame = { pending in
             guard let pixel = CMSampleBufferGetImageBuffer(pending.sampleBuffer) else {
                 throw PipelineError(AppText("窗口采集没有图像缓冲", "Window capture returned no image buffer."))
@@ -721,7 +716,7 @@ final class WindowFrameReceiver: NSObject, SCStreamOutput, SCStreamDelegate {
                 guard let pool else {
                     throw PipelineError(AppText("无法建立窗口像素池", "Could not create the window pixel buffer pool."))
                 }
-                let allowUpscale = !adaptive || !WindowCaptureSizing.preserveExtremeAspectEnabled
+                let allowUpscale = !adaptive
                 let image = CIImage(cvPixelBuffer: pixel, options: [.applyCleanAperture: false])
                 let frame = VideoFrame(
                     // Copy into an owned surface before returning the system's reusable capture buffer.

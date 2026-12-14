@@ -910,25 +910,10 @@ struct ProcessingPlan: Sendable, Equatable {
 }
 
 actor FrameProcessor: VideoProcessingStage {
-    /// Enable `HybridInterpolator` for even-sized 2× window capture (`PLAYGLIDE_WINDOW_HYBRID=0` opts out).
-    static let windowHybridEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_WINDOW_HYBRID"] != "0"
-
     /// Enable `HybridInterpolator` for <=1080p 2× inputs (`⌘1` 1:1 zero-copy hybrid + `⌘2` 720p ANE SRAM fast path;
     /// `PLAYGLIDE_HYBRID_1080P=0` reverts to bare VideoToolbox Low Latency for A/B rollback).
     static let hybrid1080pEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_1080P"] != "0"
-
-    /// Hot-toggle MetalFX Spatial upscaling / output preset without tearing down VideoToolbox sessions,
-    /// hybrid/flow interpolators, or pixel buffer pools (`PLAYGLIDE_SPATIAL_HOT_TOGGLE=0` restores full rebuild).
-    static let spatialHotToggleEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_SPATIAL_HOT_TOGGLE"] != "0"
-
-    /// Reuse IOSurface-backed inputs zero-copy for bare VideoToolbox LowLatency / FRC when format, size,
-    /// row alignment, and color attachments match, and copy SDR FRC outputs via `copyReadOnly` without GPU wait
-    /// (`PLAYGLIDE_ZERO_COPY_VT_INPUT=0` restores legacy copies for A/B rollback).
-    static let zeroCopyVTInputEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_ZERO_COPY_VT_INPUT"] != "0"
 
     /// Opt-in 60→120 (2×) interpolation on 60 Hz capture formats (`PLAYGLIDE_60_TO_120_ON_60HZ=1`);
     /// default keeps 30↔60 dynamic 1× menu passthrough on 60 Hz formats while 120 Hz capture formats
@@ -938,7 +923,7 @@ actor FrameProcessor: VideoProcessingStage {
 
     static func supportsWindowHybrid(
         size: VideoSize, settings: SessionDraft,
-        windowHybridAllowed: Bool = FrameProcessor.windowHybridEnabled
+        windowHybridAllowed: Bool = true
     ) -> Bool {
         windowHybridAllowed && settings.source == .window && settings.backend == .automatic
             && settings.interpolation == .double && size.width >= 64 && size.height >= 64
@@ -948,7 +933,7 @@ actor FrameProcessor: VideoProcessingStage {
     static func supportsLowLatencyHybrid(
         size: VideoSize, settings: SessionDraft,
         hybrid1080pAllowed: Bool = FrameProcessor.hybrid1080pEnabled,
-        windowHybridAllowed: Bool = FrameProcessor.windowHybridEnabled
+        windowHybridAllowed: Bool = true
     ) -> Bool {
         hybrid1080pAllowed && settings.backend == .automatic && settings.interpolation == .double
             && size.width >= 64 && size.height >= 64 && size.width.isMultiple(of: 2)
@@ -1060,8 +1045,8 @@ actor FrameProcessor: VideoProcessingStage {
     /// optical-flow backend or `PLAYGLIDE_HYBRID_VT=0` keeps the flow path.
     private var hybrid: HybridInterpolator?
     private let hybridAllowed = ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_VT"] != "0"
-    private let dynamicCadenceCapEnabled = ContentCadence.dynamicCadenceCapEnabled
-    private let interactiveSixtyGuardEnabled = ContentCadence.interactiveSixtyGuardEnabled
+    private let dynamicCadenceCapEnabled = true
+    private let interactiveSixtyGuardEnabled = true
     private var sourcePool: PixelBufferPool?
     private var sourceRowAlignment = 1
     private var destinationPool: PixelBufferPool?
@@ -1106,16 +1091,16 @@ actor FrameProcessor: VideoProcessingStage {
 
     init(
         settings: SessionDraft, generation: UUID, mailbox: FrameMailbox, preferFlowTextureViews: Bool = true,
-        useUserInteractiveQueue: Bool = PipelineSession.userInteractiveQoSEnabled,
-        preservesFlowHDR10: Bool = FlowInterpolator.hdrPassthroughEnabled,
-        allow120HzCapture: Bool = CaptureCatalog.allow120HzCaptureEnabled,
-        windowHybridAllowed: Bool = FrameProcessor.windowHybridEnabled,
+        useUserInteractiveQueue: Bool = true,
+        preservesFlowHDR10: Bool = true,
+        allow120HzCapture: Bool = true,
+        windowHybridAllowed: Bool = true,
         hybrid1080pAllowed: Bool = FrameProcessor.hybrid1080pEnabled,
-        boundedMotionWaitEnabled: Bool = HybridInterpolator.boundedMotionWaitEnabled,
-        preserveContinuousClockEnabled: Bool = LivePresentationController.preserveContinuousClockEnabled,
-        spatialHotToggleEnabled: Bool = FrameProcessor.spatialHotToggleEnabled,
-        zeroCopyVTInputEnabled: Bool = FrameProcessor.zeroCopyVTInputEnabled,
-        adaptiveFlowScalePreSwitchEnabled: Bool = HybridInterpolator.adaptiveFlowScalePreSwitchEnabled,
+        boundedMotionWaitEnabled: Bool = true,
+        preserveContinuousClockEnabled: Bool = true,
+        spatialHotToggleEnabled: Bool = true,
+        zeroCopyVTInputEnabled: Bool = true,
+        adaptiveFlowScalePreSwitchEnabled: Bool = true,
         hybridVTStreamObserver: HybridVTStreamObserver? = nil
     ) {
         self.settings = settings
@@ -1407,7 +1392,7 @@ actor FrameProcessor: VideoProcessingStage {
                 mailbox.mutate(generation) { $0.fastPanGuardActive = false }
             }
         }
-        if CaptureClock.slipExpiryRebaseEnabled, !didReset,
+        if !didReset,
             expiredPhaseSlipOffset.isNumeric, CMTimeCompare(expiredPhaseSlipOffset, .zero) != 0
         {
             presentation.rebaseCaptureClock(ptsShift: expiredPhaseSlipOffset.seconds)
@@ -1946,9 +1931,6 @@ actor FrameProcessor: VideoProcessingStage {
         let vtOutputs = Self.streamVTOutputs(activeVTSession, parameters: parameters)
         let motionHandle = hybrid.startMotionEstimation(previous: previous, current: current)
         let lowPreparationTiming = hybrid.drainLowFramePreparation(preSwitchCPU: preSwitchCPU)
-        let usesDeferredCompose =
-            HybridInterpolator.deferredComposeEnabled
-            && (!plan.spatial || HybridInterpolator.spatialDeferredComposeEnabled)
         var ready: [Int: (frame: VTFrameProcessorFrame.ReadOnlyFrame, vtReadyAt: Double)] = [:]
         var nextIndex = 0
         var resolvedMotion: HybridInterpolator.MotionFields?
@@ -1978,7 +1960,7 @@ actor FrameProcessor: VideoProcessingStage {
                                 ? settings.presentationMode.audioVideoDelayFloor(multiplier: plan.multiplier) : 0
                             let budget = Self.motionWaitBudget(
                                 pair: activePair, midpointPTS: next.timeStamp.seconds,
-                                now: entry.vtReadyAt, deferredCompose: usesDeferredCompose,
+                                now: entry.vtReadyAt, deferredCompose: true,
                                 audioDelayFloor: audioFloor)
                             resolvedMotion = await motionHandle?.wait(budget: budget)
                             motionTimedOut = motionHandle.map { !$0.isFinished } ?? false
@@ -2048,29 +2030,23 @@ actor FrameProcessor: VideoProcessingStage {
                                 if didPreSwitch { $0.adaptiveFlowScalePreSwitches += 1 }
                             }
                         }
-                        if usesDeferredCompose {
-                            deferredRecipe = hybrid.makePreviewRecipe(
-                                previous: previous, current: current, previousLow: activePreviousLow,
-                                currentLow: activeCurrentLow, midpoint: next.frame, phase: phases[nextIndex],
-                                motionField: resolvedMotion, lowSize: activeLowSize,
-                                selectPreviousLow: useFastFlowScale ? previousLow1080 : nil,
-                                selectCurrentLow: useFastFlowScale ? currentLow1080 : nil,
-                                selectLowSize: useFastFlowScale ? hybrid.low : nil,
-                                preVTHUDInpaintApplied: preVTHUDInpaintApplied)
-                        } else {
-                            deferredRecipe = nil
-                        }
+                        deferredRecipe = hybrid.makePreviewRecipe(
+                            previous: previous, current: current, previousLow: activePreviousLow,
+                            currentLow: activeCurrentLow, midpoint: next.frame, phase: phases[nextIndex],
+                            motionField: resolvedMotion, lowSize: activeLowSize,
+                            selectPreviousLow: useFastFlowScale ? previousLow1080 : nil,
+                            selectCurrentLow: useFastFlowScale ? currentLow1080 : nil,
+                            selectLowSize: useFastFlowScale ? hybrid.low : nil,
+                            preVTHUDInpaintApplied: preVTHUDInpaintApplied)
                         if deferredRecipe != nil {
-                            pixel =
-                                HybridInterpolator.deferredFallbackMidpointEnabled
-                                ? next.frame : previous.pixelBuffer
+                            pixel = next.frame
                         } else {
                             pixel = try hybrid.compose(
                                 previous: previous, current: current, previousLow: activePreviousLow,
                                 currentLow: activeCurrentLow, midpoint: next.frame, phase: phases[nextIndex],
                                 motionField: resolvedMotion,
-                                stabilizesSpatialDetail: HybridInterpolator.spatialMovingDetailEnabled
-                                    && plan.spatial && multiplier == 2 && plan.input == InputPreset.qhd1440.size,
+                                stabilizesSpatialDetail: plan.spatial && multiplier == 2
+                                    && plan.input == InputPreset.qhd1440.size,
                                 lowSize: activeLowSize,
                                 selectPreviousLow: useFastFlowScale ? previousLow1080 : nil,
                                 selectCurrentLow: useFastFlowScale ? currentLow1080 : nil,
@@ -2141,9 +2117,9 @@ actor FrameProcessor: VideoProcessingStage {
         deltaSeconds: Double, schedulingSeconds: Double?, transportSeconds: Double,
         multiplier: Int, inputSize: VideoSize, source: InputSource, contentMode: ContentMode,
         hybridQuality: HybridQuality,
-        dynamicCadenceCap: Bool = ContentCadence.dynamicCadenceCapEnabled,
-        interactiveSixtyGuard: Bool = ContentCadence.interactiveSixtyGuardEnabled,
-        allow120HzCapture: Bool = CaptureCatalog.allow120HzCaptureEnabled,
+        dynamicCadenceCap: Bool = true,
+        interactiveSixtyGuard: Bool = true,
+        allow120HzCapture: Bool = true,
         sixtyToOneTwentyOnSixtyHz: Bool = FrameProcessor.sixtyToOneTwentyOnSixtyHzEnabled
     ) -> Bool {
         guard multiplier > 1, source != .window else { return false }

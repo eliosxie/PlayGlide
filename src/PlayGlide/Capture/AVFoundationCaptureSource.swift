@@ -227,18 +227,13 @@ actor CaptureCatalog {
 
     static let frameRateMatchTolerance = 0.002
 
-    /// Expose uncompressed 120 Hz UVC capture modes (e.g. 1440p120 / 1080p120 on Elgato 4K X) and unlock
-    /// high-refresh 60→120 (2×) and 40→120 (3×) interpolation pipelines (`PLAYGLIDE_ALLOW_120HZ_CAPTURE=0` opts out).
-    static let allow120HzCaptureEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_ALLOW_120HZ_CAPTURE"] != "0"
-
-    static func maximumFrameRate(allow120Hz: Bool = CaptureCatalog.allow120HzCaptureEnabled) -> Double {
+    static func maximumFrameRate(allow120Hz: Bool = true) -> Double {
         allow120Hz ? 120.1 : 60.01
     }
 
     static func supports(
         duration: CMTime, in ranges: [(minFPS: Double, maxFPS: Double, minDuration: CMTime, maxDuration: CMTime)],
-        allow120Hz: Bool = CaptureCatalog.allow120HzCaptureEnabled
+        allow120Hz: Bool = true
     ) -> Bool {
         guard duration.isNumeric, duration.seconds > 0 else { return false }
         let fps = 1 / duration.seconds
@@ -250,7 +245,7 @@ actor CaptureCatalog {
         }
     }
 
-    func devices(allow120Hz: Bool = CaptureCatalog.allow120HzCaptureEnabled) -> [CaptureDeviceDescriptor] {
+    func devices(allow120Hz: Bool = true) -> [CaptureDeviceDescriptor] {
         AVCaptureDevice.DiscoverySession(deviceTypes: [.external], mediaType: .video, position: .unspecified)
             .devices.map { device in
                 var choices: [CaptureFormatDescriptor] = []
@@ -310,17 +305,6 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
     /// backpressure strictly bounded.
     static let streamBufferCapacity = 4
 
-    /// Execute blocking `AVCaptureSession.startRunning()`/`stopRunning()` (`AVCaptureSession.h:586`) on a
-    /// dedicated serial queue off the capture actor so the watchdog and `stop()` stay responsive during slow
-    /// UVC driver handshakes (`PLAYGLIDE_OFF_ACTOR_SESSION_CONTROL=0` reverts to legacy in-actor execution).
-    static let offActorSessionControlEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_OFF_ACTOR_SESSION_CONTROL"] != "0"
-
-    /// Perform at most one automatic format-preserving UVC stream re-handshake when a fresh capture session
-    /// outputs only uniform black frames across its initial startup window (`PLAYGLIDE_COLD_BLACK_RECOVERY=0` opts out).
-    static let coldBlackRecoveryEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_COLD_BLACK_RECOVERY"] != "0"
-
     private static let lifecycleLogger = Logger(subsystem: "com.eliosxie.PlayGlide", category: "CaptureLifecycle")
 
     static func prefersSRGBActiveColorSpace(for colorMode: InputColorMode) -> Bool {
@@ -370,7 +354,7 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
     init(
         deviceID: String, format: CaptureFormatDescriptor, mailbox: FrameMailbox, generation: UUID,
         audioEnabled: Bool = false, audioDeviceID: String = "", colorMode: InputColorMode = .sdrRec709,
-        coldBlackRecoveryEnabled: Bool = AVFoundationCaptureSource.coldBlackRecoveryEnabled
+        coldBlackRecoveryEnabled: Bool = true
     ) {
         self.deviceID = deviceID
         self.format = format
@@ -433,7 +417,7 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
                 minDuration: $0.minFrameDuration, maxDuration: $0.maxFrameDuration
             )
         }
-        let formatAllow120Hz = CaptureCatalog.allow120HzCaptureEnabled && !format.isCompressed
+        let formatAllow120Hz = !format.isCompressed
         guard CaptureCatalog.supports(duration: format.duration, in: ranges, allow120Hz: formatAllow120Hz)
         else { throw PipelineError(AppText("设备不支持所选帧时长", "The device does not support the selected frame duration.")) }
         var selectedAudioDevice: AVCaptureDevice?
@@ -527,8 +511,7 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
             // UVC capture cards (e.g. Elgato 4K X under 4K HDR) deliver 2-to-3 frame micro-bursts 0.02–1.1 ms
             // apart while copyPlanes runs for ~0.55 ms; letting AVCaptureVideoDataOutput discard "late" callbacks
             // drops 10% of valid frames. Bounded queuing is enforced by AsyncThrowingStream(.bufferingNewest(4)).
-            output.alwaysDiscardsLateVideoFrames =
-                ProcessInfo.processInfo.environment["PLAYGLIDE_DISCARD_LATE_UVC"] == "1"
+            output.alwaysDiscardsLateVideoFrames = false
             guard session.canAddOutput(output) else {
                 session.commitConfiguration()
                 throw PipelineError(AppText("无法创建逐帧视频输出", "Could not create the frame-by-frame video output."))
@@ -663,23 +646,6 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
     ) async throws -> SessionStartResult {
         let duration = format.duration
         let prefersSRGB = Self.prefersSRGBActiveColorSpace(for: colorMode)
-        guard Self.offActorSessionControlEnabled else {
-            try device.lockForConfiguration()
-            defer { device.unlockForConfiguration() }
-            device.activeFormat = selected
-            device.activeVideoMinFrameDuration = duration
-            device.activeVideoMaxFrameDuration = duration
-            if prefersSRGB, selected.supportedColorSpaces.contains(.sRGB) {
-                device.activeColorSpace = .sRGB
-            }
-            session.startRunning()
-            let actual = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
-            return SessionStartResult(
-                isRunning: session.isRunning,
-                syncClock: session.synchronizationClock,
-                actualDimensions: actual,
-                actualMinDuration: device.activeVideoMinFrameDuration)
-        }
         let sessionBox = CaptureSessionQueueBox(value: session)
         let deviceBox = CaptureSessionQueueBox(value: device)
         let formatBox = CaptureSessionQueueBox(value: selected)
@@ -715,16 +681,6 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
     }
 
     private func stopSessionOffActor(removeIO: Bool) async {
-        guard Self.offActorSessionControlEnabled else {
-            if session.isRunning { session.stopRunning() }
-            if removeIO {
-                session.beginConfiguration()
-                for input in session.inputs { session.removeInput(input) }
-                for output in session.outputs { session.removeOutput(output) }
-                session.commitConfiguration()
-            }
-            return
-        }
         let sessionBox = CaptureSessionQueueBox(value: session)
         await withCheckedContinuation { continuation in
             sessionQueue.async {
@@ -851,64 +807,37 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
         delegate?.setSynchronizationClock(nil)
         let duration = format.duration
         let prefersSRGB = Self.prefersSRGBActiveColorSpace(for: colorMode)
-        let restarted: (isRunning: Bool, syncClock: CMClock?)
-        if !Self.offActorSessionControlEnabled {
-            if session.isRunning {
-                session.stopRunning()
-            }
-            if let selected = selectedDeviceFormat {
-                do {
-                    try device.lockForConfiguration()
-                    defer { device.unlockForConfiguration() }
-                    device.activeFormat = selected
-                    device.activeVideoMinFrameDuration = duration
-                    device.activeVideoMaxFrameDuration = duration
-                    if prefersSRGB, selected.supportedColorSpaces.contains(.sRGB) {
-                        device.activeColorSpace = .sRGB
-                    }
-                    session.startRunning()
-                    restarted = (session.isRunning, session.synchronizationClock)
-                } catch {
-                    session.startRunning()
-                    restarted = (session.isRunning, session.synchronizationClock)
+        let sessionBox = CaptureSessionQueueBox(value: session)
+        let deviceBox = CaptureSessionQueueBox(value: device)
+        let formatBox = selectedDeviceFormat.map { CaptureSessionQueueBox(value: $0) }
+        let restarted: (isRunning: Bool, syncClock: CMClock?) = await withCheckedContinuation { continuation in
+            sessionQueue.async {
+                let session = sessionBox.value
+                let device = deviceBox.value
+                if session.isRunning {
+                    session.stopRunning()
                 }
-            } else {
-                session.startRunning()
-                restarted = (session.isRunning, session.synchronizationClock)
-            }
-        } else {
-            let sessionBox = CaptureSessionQueueBox(value: session)
-            let deviceBox = CaptureSessionQueueBox(value: device)
-            let formatBox = selectedDeviceFormat.map { CaptureSessionQueueBox(value: $0) }
-            restarted = await withCheckedContinuation { continuation in
-                sessionQueue.async {
-                    let session = sessionBox.value
-                    let device = deviceBox.value
-                    if session.isRunning {
-                        session.stopRunning()
-                    }
-                    if let selected = formatBox?.value {
-                        do {
-                            try device.lockForConfiguration()
-                            defer { device.unlockForConfiguration() }
-                            device.activeFormat = selected
-                            device.activeVideoMinFrameDuration = duration
-                            device.activeVideoMaxFrameDuration = duration
-                            if prefersSRGB, selected.supportedColorSpaces.contains(.sRGB) {
-                                device.activeColorSpace = .sRGB
-                            }
-                            // Keep device configuration lock through startRunning on macOS so sessionPreset does not
-                            // reset activeFormat/frame duration (AVCaptureDevice.h:369-380 applies auto inputPriority on iOS).
-                            session.startRunning()
-                            continuation.resume(returning: (session.isRunning, session.synchronizationClock))
-                            return
-                        } catch {
-                            // Fall back to restarting without configuration lock if driver transiently rejects locking.
+                if let selected = formatBox?.value {
+                    do {
+                        try device.lockForConfiguration()
+                        defer { device.unlockForConfiguration() }
+                        device.activeFormat = selected
+                        device.activeVideoMinFrameDuration = duration
+                        device.activeVideoMaxFrameDuration = duration
+                        if prefersSRGB, selected.supportedColorSpaces.contains(.sRGB) {
+                            device.activeColorSpace = .sRGB
                         }
+                        // Keep device configuration lock through startRunning on macOS so sessionPreset does not
+                        // reset activeFormat/frame duration (AVCaptureDevice.h:369-380 applies auto inputPriority on iOS).
+                        session.startRunning()
+                        continuation.resume(returning: (session.isRunning, session.synchronizationClock))
+                        return
+                    } catch {
+                        // Fall back to restarting without configuration lock if driver transiently rejects locking.
                     }
-                    session.startRunning()
-                    continuation.resume(returning: (session.isRunning, session.synchronizationClock))
                 }
+                session.startRunning()
+                continuation.resume(returning: (session.isRunning, session.synchronizationClock))
             }
         }
         guard !stopRequested else {
@@ -1075,7 +1004,7 @@ final class CaptureDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
         continuation: AsyncThrowingStream<VideoFrame, Error>.Continuation, format: CaptureFormatDescriptor,
         mailbox: FrameMailbox, generation: UUID, colorMode: InputColorMode = .sdrRec709,
         synchronizationClock: CMClock? = nil,
-        coldBlackRecoveryEnabled: Bool = AVFoundationCaptureSource.coldBlackRecoveryEnabled,
+        coldBlackRecoveryEnabled: Bool = true,
         onHealthyFrame: (@Sendable (CaptureHealthSignal) -> Void)? = nil,
         onColdBlackRecovery: (@Sendable (ColdStartBlackFramePolicy.TriggerSummary) -> Void)? = nil
     ) {
@@ -1302,18 +1231,6 @@ private final class CaptureAudioDelegate: NSObject, AVCaptureAudioDataOutputSamp
 /// The lock owns all mutable audio state. Only app-owned, read-only PCM enters the queue.
 /// A bounded timer feeds up to 80 ms ahead plus one packet; backpressure cannot grow a task queue.
 final class CaptureAudioMonitor: Sendable {
-    /// Pump newly received capture audio packets immediately under the same lock instead of waiting
-    /// up to 5 ms for the periodic timer (`PLAYGLIDE_AUDIO_IMMEDIATE_PUMP=0` opts out independently).
-    static let immediatePumpEnabled: Bool = {
-        if let value = ProcessInfo.processInfo.environment["PLAYGLIDE_AUDIO_IMMEDIATE_PUMP"] {
-            return value != "0"
-        }
-        return PresentationMode.fastPassthroughEnabled
-    }()
-    /// Smooth audio continuity under transient video pauses, hot mode switches, USB timestamp micro-jitter,
-    /// and tight CoreAudio output latency (`PLAYGLIDE_AUDIO_SMOOTH_SYNC=0` restores legacy behavior for A/B).
-    static let smoothSyncEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_AUDIO_SMOOTH_SYNC"] != "0"
     /// Emit opt-in audio synchronization diagnostics to stderr (`PLAYGLIDE_AUDIO_TRACE=1`).
     static let traceEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_AUDIO_TRACE"] == "1"
@@ -1441,8 +1358,8 @@ final class CaptureAudioMonitor: Sendable {
         resolveOutputDevice: (@Sendable (String) -> String?)? = nil,
         resolveOutputRoute: (@Sendable (String) -> AudioOutputRouteResolution)? = nil,
         hostTime: @escaping @Sendable () -> Double = { mediaHostTime() },
-        immediatePump: Bool = CaptureAudioMonitor.immediatePumpEnabled,
-        smoothSync: Bool = CaptureAudioMonitor.smoothSyncEnabled,
+        immediatePump: Bool = true,
+        smoothSync: Bool = true,
         trace: Bool = CaptureAudioMonitor.traceEnabled,
         installSystemObserver: Bool = false,
         recoverDefaultOutputContinuously: Bool? = nil,
@@ -2020,14 +1937,13 @@ final class CaptureAudioMonitor: Sendable {
             }
         case .none: break
         }
-        let fastPath = FrameMailbox.fastPathEnabled
         guard let anchor, controller.rate > 0 else {
             state.controller = controller
             if state.alignmentWaitStartedAt != nil { finishAlignmentWait(&state, at: playbackNow, failed: true) }
             let telemetry = PublishedAudioTelemetry(
                 status: AppText("等待音频与视频呈现", "Waiting for audio and video"), rate: 0, muted: controls.muted,
                 volume: controls.clampedVolume, offsetMilliseconds: controls.clampedOffsetMilliseconds)
-            if !fastPath || state.lastTelemetry != telemetry || state.lastTelemetryError != nil
+            if state.lastTelemetry != telemetry || state.lastTelemetryError != nil
                 || playbackNow - state.lastTelemetryTime >= 0.05
             {
                 state.lastTelemetry = telemetry
@@ -2173,7 +2089,7 @@ final class CaptureAudioMonitor: Sendable {
         case (let old?, let current?): errorChanged = abs(old - current) >= 0.0001
         default: errorChanged = true
         }
-        if !fastPath || enqueuedCount > 0 || alignment != nil || state.lastTelemetry != telemetry
+        if enqueuedCount > 0 || alignment != nil || state.lastTelemetry != telemetry
             || errorChanged || now - state.lastTelemetryTime >= 0.05
         {
             state.lastTelemetry = telemetry

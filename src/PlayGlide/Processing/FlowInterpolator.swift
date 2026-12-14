@@ -160,16 +160,6 @@ final class FlowInterpolator {
     /// both sources keeps its source value instead of a resampled one, so static fine detail does not
     /// alternate between sharp sources and softer midpoints. A higher limit can erase thin moving details.
     static let defaultStaticFlowLimit: Float = 4
-    /// Preserve HDR10 PQ pixel encoding and BT.2020/ST.2084 attachments across explicit optical-flow and
-    /// VideoToolbox FRC backends so generated frames match original frame luminance and color
-    /// (`PLAYGLIDE_FLOW_HDR_PASSTHROUGH=0` opts out for A/B rollback).
-    static let hdrPassthroughEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_FLOW_HDR_PASSTHROUGH"] != "0"
-    /// Use full 4×4 bilinear coverage when downscaling >4:1 (e.g. 4K→270p) and align NV12 static-lock
-    /// threshold to 0.014 (> 1-LSB NV12 luma step `sqrt(3)/219 = 0.00791`)
-    /// (`PLAYGLIDE_FLOW_ANTIALIAS_DOWNSCALE=0` restores legacy 2×2 taps and 0.006 threshold for A/B rollback).
-    static let antialiasDownscaleEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_FLOW_ANTIALIAS_DOWNSCALE"] != "0"
     private let staticFlowLimit: Float
     private let preservesHDR10: Bool
     var hdr10ReferencePQOverride: Bool?
@@ -205,10 +195,9 @@ final class FlowInterpolator {
 
     init(
         size: VideoSize, preferFlowTextureViews: Bool = true, preferNV12: Bool = true,
-        prefersOcclusionSelection: Bool = ProcessInfo.processInfo.environment["PLAYGLIDE_FLOW_OCCLUSION_SELECT"] == "1",
-        staticFlowLimit: Float = Float(ProcessInfo.processInfo.environment["PLAYGLIDE_FLOW_STATIC_LIMIT"] ?? "")
-            ?? FlowInterpolator.defaultStaticFlowLimit,
-        preservesHDR10: Bool = FlowInterpolator.hdrPassthroughEnabled
+        prefersOcclusionSelection: Bool = false,
+        staticFlowLimit: Float = FlowInterpolator.defaultStaticFlowLimit,
+        preservesHDR10: Bool = true
     ) throws {
         input = size
         self.preferFlowTextureViews = preferFlowTextureViews
@@ -324,7 +313,7 @@ final class FlowInterpolator {
         let isSourceSRGB =
             !isHDR10Output && first.chroma == nil
             && first.frame.pixelBuffer.withUnsafeBuffer { PixelConverter.isSRGB($0) }
-        let antialiasDownscale = antialiasDownscaleOverride ?? Self.antialiasDownscaleEnabled
+        let antialiasDownscale = antialiasDownscaleOverride ?? true
         let hdrBits: UInt32 =
             isHDR10Output
             ? UInt32(
@@ -389,7 +378,6 @@ final class FlowInterpolator {
     }
 
     private func flushTextureCacheIfDue() {
-        guard PreviewImageRenderer.periodicTextureCacheFlushEnabled else { return }
         textureCacheFlushCounter &+= 1
         if textureCacheFlushCounter >= 60 {
             textureCacheFlushCounter = 0
@@ -448,17 +436,12 @@ final class FlowInterpolator {
             try secondOutput.withUnsafeBuffer { secondRaw in
                 let firstView: CVMetalTexture
                 let secondView: CVMetalTexture
-                if HybridInterpolator.concurrentShrinkEncoderEnabled {
-                    guard let encoder = command.makeComputeCommandEncoder(dispatchType: .concurrent) else {
-                        throw PipelineError(AppText("无法编码光流缩图", "Could not encode optical flow downscaling."))
-                    }
-                    firstView = try encodeDownscale(first, into: firstRaw, encoder: encoder)
-                    secondView = try encodeDownscale(second, into: secondRaw, encoder: encoder)
-                    encoder.endEncoding()
-                } else {
-                    firstView = try encodeDownscale(first, into: firstRaw, command: command)
-                    secondView = try encodeDownscale(second, into: secondRaw, command: command)
+                guard let encoder = command.makeComputeCommandEncoder(dispatchType: .concurrent) else {
+                    throw PipelineError(AppText("无法编码光流缩图", "Could not encode optical flow downscaling."))
                 }
+                firstView = try encodeDownscale(first, into: firstRaw, encoder: encoder)
+                secondView = try encodeDownscale(second, into: secondRaw, encoder: encoder)
+                encoder.endEncoding()
                 withExtendedLifetime((first, second, firstView, secondView)) {
                     command.commit()
                     command.waitUntilCompleted()
@@ -503,7 +486,7 @@ final class FlowInterpolator {
         }
         var chromaOffset = reference.chromaOffset
         encoder.setBytes(&chromaOffset, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
-        let antialiasDownscale = antialiasDownscaleOverride ?? Self.antialiasDownscaleEnabled
+        let antialiasDownscale = antialiasDownscaleOverride ?? true
         let hdrBits: UInt32 =
             preservesHDR10 && reference.isHDR10PQ
             ? UInt32(

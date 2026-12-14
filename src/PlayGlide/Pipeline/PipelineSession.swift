@@ -4,20 +4,11 @@ import Foundation
 import Synchronization
 
 actor PipelineSession {
-    /// Run `PipelineSession` and `FrameProcessor` actors on dedicated `.userInteractive` serial queues
-    /// to prevent QoS dips between capture callbacks and presentation (`PLAYGLIDE_PIPELINE_UI_QOS=0` opts out).
-    static let userInteractiveQoSEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_PIPELINE_UI_QOS"] != "0"
-    /// Reset deduplication and interpolation references whenever input color mode transitions between SDR
-    /// and HDR10 PQ (`PLAYGLIDE_COLOR_MODE_RESET=0` restores legacy size/epoch-only input resets for A/B).
-    static let colorModeResetEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_COLOR_MODE_RESET"] != "0"
-
     static func inputResetReason(
         previousSize: VideoSize?, size: VideoSize,
         previousEpoch: UInt64?, epoch: UInt64?,
         previousHDR10: Bool?, isHDR10: Bool,
-        resetsOnColorModeChange: Bool = PipelineSession.colorModeResetEnabled
+        resetsOnColorModeChange: Bool = true
     ) -> HistoryResetReason? {
         if previousSize == nil { return .startup }
         if previousSize != size { return .inputSizeChanged }
@@ -32,7 +23,7 @@ actor PipelineSession {
         reconfigured: Bool, inputResetReason: HistoryResetReason?,
         cadenceReset: Bool, cadenceResetReason: HistoryResetReason?,
         retainsReadinessOnReset: Bool, timelineDiscontinuity: Bool, sceneCut: Bool,
-        preserveContinuousClock: Bool = LivePresentationController.preserveContinuousClockEnabled
+        preserveContinuousClock: Bool = true
     ) -> InterpolationReset {
         if reconfigured || inputResetReason != nil || timelineDiscontinuity {
             return .timing
@@ -70,9 +61,7 @@ actor PipelineSession {
     func activeQoSClass() -> qos_class_t { qos_class_self() }
 
     private static func usesAdaptiveHarmonicRate(for settings: SessionDraft) -> Bool {
-        ContentCadence.dynamicCadenceCapEnabled && settings.source != .window
-            && settings.interpolation == .double
-            && (settings.contentMode == .automatic || ContentCadence.interactiveSixtyGuardEnabled)
+        settings.source != .window && settings.interpolation == .double
     }
 
     private static func makeCadence(
@@ -91,9 +80,9 @@ actor PipelineSession {
         settings: SessionDraft, format: CaptureFormatDescriptor?, generation: UUID, mailbox: FrameMailbox,
         windowSource: WindowCaptureSource? = nil, preferFlowTextureViews: Bool = true,
         performanceHoldSettle: Double = PerformanceHold.settleSeconds,
-        useUserInteractiveQueue: Bool = PipelineSession.userInteractiveQoSEnabled,
-        resetsOnColorModeChange: Bool = PipelineSession.colorModeResetEnabled,
-        allow120HzCapture: Bool = CaptureCatalog.allow120HzCaptureEnabled,
+        useUserInteractiveQueue: Bool = true,
+        resetsOnColorModeChange: Bool = true,
+        allow120HzCapture: Bool = true,
         customSource: (any VideoCaptureSource)? = nil
     ) throws {
         guard settings.isAvailableInBuild else {
@@ -200,9 +189,6 @@ actor PipelineSession {
                             || previousSettings.interpolation != next.interpolation
                             || previousSettings.backend != next.backend
                             || previousSettings.hybridQuality != next.hybridQuality
-                            || (!FrameProcessor.spatialHotToggleEnabled
-                                && (previousSettings.upscaling != next.upscaling
-                                    || previousSettings.outputPreset != next.outputPreset))
                             || previousSettings.presentationMode != next.presentationMode
                         if processingChanged {
                             detector.reset()
@@ -210,10 +196,10 @@ actor PipelineSession {
                                 for: next, adaptiveHarmonicRate: adaptiveHarmonicRate,
                                 highRefresh120Hz: allow120HzCapture)
                             duplicateWork = 0
-                            preserveAudioAnchorOnNextStartupReset = CaptureAudioMonitor.smoothSyncEnabled
+                            preserveAudioAnchorOnNextStartupReset = true
                             mailbox.flush(
                                 generation, fromSequence: frame.sequence,
-                                preserveAudioAnchor: CaptureAudioMonitor.smoothSyncEnabled)
+                                preserveAudioAnchor: true)
                         }
                         let wantsHold = PerformanceHold.applies(to: next)
                         if wantsHold && hold == nil {
@@ -330,8 +316,8 @@ actor PipelineSession {
                         transportSeconds: transportInterval, multiplier: activeSettings.interpolation.rawValue,
                         inputSize: size, source: activeSettings.source, contentMode: activeSettings.contentMode,
                         hybridQuality: activeSettings.hybridQuality,
-                        dynamicCadenceCap: ContentCadence.dynamicCadenceCapEnabled,
-                        interactiveSixtyGuard: ContentCadence.interactiveSixtyGuardEnabled,
+                        dynamicCadenceCap: true,
+                        interactiveSixtyGuard: true,
                         allow120HzCapture: allow120HzCapture)
                     if let hold, !passthroughNativeRate || cadence.prewarmingReturnToThirty,
                         mailbox.presentationSurfaceIsStable(

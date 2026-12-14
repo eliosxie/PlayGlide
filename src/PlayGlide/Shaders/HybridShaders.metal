@@ -5,14 +5,12 @@ constant bool hasMotion [[function_constant(1)]];
 constant bool hasForwardMotion [[function_constant(2)]];
 constant bool exactTwoX [[function_constant(3)]];
 constant bool sampleMid [[function_constant(4)]];
-constant bool hybridChromaticRescue [[function_constant(10)]];
-constant bool hybridChromaticRescueActive = sampleMid &&
-    (is_function_constant_defined(hybridChromaticRescue) ? hybridChromaticRescue : false);
-constant bool selectUseSpec [[function_constant(5)]];
 constant uint selectSpecFlags [[function_constant(6)]];
 constant bool selectSpecRestoreStatic [[function_constant(7)]];
 constant bool selectUseAnchorMap [[function_constant(8)]];
-constant bool anchorChromaContrast [[function_constant(9)]];
+constant bool hybridChromaticRescue [[function_constant(10)]];
+constant bool hybridChromaticRescueActive = sampleMid &&
+    (is_function_constant_defined(hybridChromaticRescue) ? hybridChromaticRescue : false);
 static constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
 static constexpr sampler nearestSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
 static inline half nv12Luma(half luma) {
@@ -36,16 +34,9 @@ static inline half3 decodeLowYCbCr(half y, half2 cbcr, uint hdrMode) {
     }
     if (hdrMode >= 1u) {
         half yPos = max(half(0.0), y);
-        half yAnchored;
-        half2 cBoost;
-        if (hdrMode == 2u) {
-            half t = saturate(yPos * half(1.0 / 0.08));
-            yAnchored = yPos * mix(half(0.25), half(1.0), t);
-            cBoost = cbcr * mix(half(0.75), half(1.12), t);
-        } else {
-            yAnchored = max(half(0.0), (yPos - half(0.042)) * half(1.0 / 0.958));
-            cBoost = cbcr * half(1.12);
-        }
+        half t = saturate(yPos * half(1.0 / 0.08));
+        half yAnchored = yPos * mix(half(0.25), half(1.0), t);
+        half2 cBoost = cbcr * mix(half(0.75), half(1.12), t);
         half3 rgb = saturate(half3(
             fma(half(1.4746), cBoost.y, yAnchored),
             fma(half(-0.57135), cBoost.y, fma(half(-0.16455), cBoost.x, yAnchored)),
@@ -77,13 +68,8 @@ static inline bool uvInBounds(float2 p) {
 static inline half casLuma(half rawY, uint hdrMode) {
     half y = saturate(nv12Luma(rawY));
     if (hdrMode == 0u || hdrMode == 3u) return y;
-    half yAnchored;
-    if (hdrMode == 2u) {
-        half t = saturate(y * half(1.0 / 0.08));
-        yAnchored = y * mix(half(0.25), half(1.0), t);
-    } else {
-        yAnchored = max(half(0.0), (y - half(0.042)) * half(1.0 / 0.958));
-    }
+    half t = saturate(y * half(1.0 / 0.08));
+    half yAnchored = y * mix(half(0.25), half(1.0), t);
     return saturate(powr(yAnchored, half(1.10)));
 }
 // Low-frequency color over about three downscaled pixels; ignores moire that VT adds to fine detail.
@@ -222,21 +208,9 @@ static inline float catmullRom(texture2d<half, access::sample> image, float2 uv,
     result += float(image.sample(linearSampler, float2(p0.x, p3.y)).r) * w0.x * w3.y;
     result += float(image.sample(linearSampler, float2(p12.x, p3.y)).r) * w12.x * w3.y;
     result += float(image.sample(linearSampler, float2(p3.x, p3.y)).r) * w3.x * w3.y;
-    float lo, hi;
-    if (gatherOpt) {
-        half4 g = image.gather(linearSampler, (center + 0.5f) / size, int2(0), component::x);
-        lo = float(min(min(g.x, g.y), min(g.z, g.w)));
-        hi = float(max(max(g.x, g.y), max(g.z, g.w)));
-    } else {
-        float2 c00 = center / size;
-        float2 c11 = (center + 1.0f) / size;
-        float s00 = float(image.sample(nearestSampler, float2(c00.x, c00.y)).r);
-        float s10 = float(image.sample(nearestSampler, float2(c11.x, c00.y)).r);
-        float s01 = float(image.sample(nearestSampler, float2(c00.x, c11.y)).r);
-        float s11 = float(image.sample(nearestSampler, float2(c11.x, c11.y)).r);
-        lo = min(min(s00, s10), min(s01, s11));
-        hi = max(max(s00, s10), max(s01, s11));
-    }
+    half4 g = image.gather(linearSampler, (center + 0.5f) / size, int2(0), component::x);
+    float lo = float(min(min(g.x, g.y), min(g.z, g.w)));
+    float hi = float(max(max(g.x, g.y), max(g.z, g.w)));
     return clamp(result, lo, hi);
 }
 // Edge-aware weighted 5-tap patch mismatch so cross taps across a sharp object silhouette
@@ -257,8 +231,7 @@ static inline bool isFiniteHalf2(half2 value) {
         && (as_type<ushort>(value.y) & 0x7C00u) != 0x7C00u;
 }
 static inline bool isFiniteMotion(half2 raw, float2 value, bool safeFinite) {
-    if (safeFinite) return isFiniteHalf2(raw);
-    return isfinite(value.x) && isfinite(value.y);
+    return isFiniteHalf2(raw);
 }
 // ITU-R BT.2100-2 Table 6 NCL R'G'B' Chebyshev contrast: recovers full signal edge contrast when
 // saturated low-luma UI edges split across Y' and Cb/Cr under BT.2020/ST.2084 PQ (ITU-R BT.2087).
@@ -762,7 +735,7 @@ kernel void buildStaticAnchorMap(
     if (abs(cA - cB) < half(0.015)) {
         float2 lowStep = 1.0f / float2(w, h);
         float2 uv = (float2(gid) + 0.5f) * lowStep;
-        uint kind = staticContrastAnchorKind(lowA, lowAChroma, lowB, lowBChroma, uv, lowStep, anchorChromaContrast);
+        uint kind = staticContrastAnchorKind(lowA, lowAChroma, lowB, lowBChroma, uv, lowStep, true);
         if (kind != 0u) {
             bits = 1u | (kind == 2u ? 4u : 0u);
             half dY = abs(rawA - rawB) * half(255.0 / 219.0);
@@ -804,21 +777,21 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
     float2 lowSize = float2(lowA.get_width(), lowA.get_height());
     float2 lowStep = 1.0f / lowSize;
     float2 uv = (float2(gid) + 0.5f) / float2(w, h);
-    uint motionFlags = selectUseSpec ? selectSpecFlags : uint(motionScale.w + 0.5f);
+    uint motionFlags = selectSpecFlags;
     uint hdrMode = motionFlags & 3u;
-    bool hudDehalo = (motionFlags & 8u) != 0u;
-    bool safeFinite = (motionFlags & 16u) != 0u;
-    bool strictFB = (motionFlags & 32u) != 0u;
-    bool mvGridAlign = (motionFlags & 64u) != 0u;
-    bool motionOOBGuard = (motionFlags & 256u) != 0u;
-    bool staticContourGuard = (motionFlags & 512u) != 0u;
-    bool bilateralFlowRescue = (motionFlags & 1024u) != 0u;
-    bool subpixelMVRefine = (motionFlags & 2048u) != 0u;
-    bool hd1080SharpnessRescue = (motionFlags & 4096u) != 0u;
-    bool chromaStaticAnchor = (motionFlags & 16384u) != 0u;
+    constexpr bool hudDehalo = true;
+    constexpr bool safeFinite = true;
+    constexpr bool strictFB = true;
+    constexpr bool mvGridAlign = true;
+    constexpr bool motionOOBGuard = true;
+    constexpr bool staticContourGuard = true;
+    constexpr bool bilateralFlowRescue = true;
+    constexpr bool subpixelMVRefine = true;
+    const bool hd1080SharpnessRescue = !sampleMid;
+    constexpr bool chromaStaticAnchor = true;
     bool preVTActive = (motionFlags & 32768u) != 0u;
     bool lowStatic = false;
-    if (selectUseSpec ? selectSpecRestoreStatic : (weights.y > 0.5f)) {
+    if (selectSpecRestoreStatic) {
         half3 la = lowBlur(lowA, lowAChroma, uv, hdrMode);
         half3 lb = lowBlur(lowB, lowBChroma, uv, hdrMode);
         lowStatic = length(la - lb) < half(0.012);
@@ -1947,16 +1920,16 @@ kernel void merge(texture2d<half, access::sample> a [[texture(0)]],
     float2 uv = (float2(gid) + 0.5f) / float2(output.get_width(), output.get_height());
     uint qualityFlags = uint(weights.w + 0.5f);
     uint hdrMode = qualityFlags & 3u;
-    bool hudDehalo = (qualityFlags & 4u) != 0u;
-    bool iconEnvelope = (qualityFlags & 16u) != 0u;
-    bool adaptiveCAS = (qualityFlags & 32u) != 0u;
+    constexpr bool hudDehalo = true;
+    constexpr bool iconEnvelope = true;
+    constexpr bool adaptiveCAS = true;
     bool identityLow = (qualityFlags & 64u) != 0u;
-    bool motionOOBGuard = (qualityFlags & 256u) != 0u;
-    bool shaderGatherOpt = (qualityFlags & 512u) != 0u;
-    bool staticContourGuard = (qualityFlags & 1024u) != 0u;
-    bool haloSuppress = (qualityFlags & 2048u) != 0u;
-    bool bilateralFlowRescue = (qualityFlags & 4096u) != 0u;
-    bool vtBorderGuard = (qualityFlags & 8192u) != 0u;
+    constexpr bool motionOOBGuard = true;
+    constexpr bool shaderGatherOpt = true;
+    constexpr bool staticContourGuard = true;
+    constexpr bool haloSuppress = true;
+    constexpr bool bilateralFlowRescue = true;
+    constexpr bool vtBorderGuard = true;
     float2 lowChromaOffset = identityLow ? 0.5f * (offsets.xy + offsets.zw) : float2(0.0f);
     half4 md = half4(0.0);
     bool lowStatic = false;
@@ -2234,17 +2207,17 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
     uint qualityFlags = uint(weights.w + 0.5f);
     uint hdrMode = qualityFlags & 3u;
     bool bt2020 = hdrMode >= 1u;
-    bool hudDehalo = (qualityFlags & 4u) != 0u;
-    bool iconEnvelope = (qualityFlags & 16u) != 0u;
-    bool adaptiveCAS = (qualityFlags & 32u) != 0u;
+    constexpr bool hudDehalo = true;
+    constexpr bool iconEnvelope = true;
+    constexpr bool adaptiveCAS = true;
     bool identityLow = (qualityFlags & 64u) != 0u;
-    bool motionOOBGuard = (qualityFlags & 256u) != 0u;
-    bool shaderGatherOpt = (qualityFlags & 512u) != 0u;
-    bool staticContourGuard = (qualityFlags & 1024u) != 0u;
-    bool haloSuppress = (qualityFlags & 2048u) != 0u;
-    bool bilateralFlowRescue = (qualityFlags & 4096u) != 0u;
-    bool vtBorderGuard = (qualityFlags & 8192u) != 0u;
-    bool chromaStaticAnchor = (qualityFlags & 32768u) != 0u;
+    constexpr bool motionOOBGuard = true;
+    constexpr bool shaderGatherOpt = true;
+    constexpr bool staticContourGuard = true;
+    constexpr bool haloSuppress = true;
+    constexpr bool bilateralFlowRescue = true;
+    constexpr bool vtBorderGuard = true;
+    constexpr bool chromaStaticAnchor = true;
     half4 md = half4(0.0);
     bool lowStatic = false;
     bool bilateralRescue = false;
@@ -2888,150 +2861,7 @@ kernel void updateHUDPersistMap(
         half4(half(outOpq) * half(1.0 / 255.0), half(outEdg) * half(1.0 / 255.0), outRefY, outRefAng), gid);
 }
 
-// 4x4 max-pool onto a 1/4-resolution tile grid combining:
-//  (1) opaque persistent HUD tile density (`opqCount >= 2` at 720p / `>= 3` at 1056p rejects single-pixel
-//      tangent noise), and
-//  (2) BT.2100 chroma-aware directional static gradients (posX, negX, posY, negY) for the Stroke Width
-//      Transform opposing-polarity invariant (Epshtein et al. CVPR 2010 / Wang et al. IEEE ICME 2006),
-//      separating bounded 2D HUD graphics from one-sided 3D foreground silhouettes.
-kernel void poolPersistOpaque4x(
-    texture2d<half, access::sample> persistMap [[texture(0)]],
-    texture2d<half, access::read> lowALuma [[texture(1)]],
-    texture2d<half, access::sample> lowAChroma [[texture(2)]],
-    texture2d<half, access::read> lowBLuma [[texture(3)]],
-    texture2d<half, access::sample> lowBChroma [[texture(4)]],
-    texture2d<half, access::write> opqZoneOut [[texture(5)]],
-    texture2d<half, access::write> gradZoneOut [[texture(6)]],
-    constant uint &minAge [[buffer(0)]],
-    uint2 gid [[thread_position_in_grid]]
-) {
-    uint ow = opqZoneOut.get_width(), oh = opqZoneOut.get_height();
-    if (gid.x >= ow || gid.y >= oh) return;
-    uint lw = lowALuma.get_width(), lh = lowALuma.get_height();
-    float2 invL = 1.0f / float2(lw, lh);
-    float2 pStep = 1.0f / float2(persistMap.get_width(), persistMap.get_height());
-    bool subPersist = lw < persistMap.get_width();
-    uint x0 = gid.x * 4u, y0 = gid.y * 4u;
-
-    uint opqCount = 0u;
-    half maxPX = half(0.0), maxNX = half(0.0), maxPY = half(0.0), maxNY = half(0.0);
-    half sumAbsX = half(0.0), sumAbsY = half(0.0);
-    for (uint dy = 0u; dy < 4u; ++dy) {
-        uint ny = min(y0 + dy, lh - 1u);
-        uint ym = (ny > 0u) ? ny - 1u : 0u;
-        uint yp = (ny + 1u < lh) ? ny + 1u : lh - 1u;
-        for (uint dx = 0u; dx < 4u; ++dx) {
-            uint nx = min(x0 + dx, lw - 1u);
-            float2 uv = (float2(nx, ny) + 0.5f) * invL;
-            half pVal = persistMap.sample(nearestSampler, uv).r;
-            if (subPersist) {
-                pVal = max(pVal, persistMap.sample(nearestSampler, uv + float2(0.5f * pStep.x, 0.0f)).r);
-                pVal = max(pVal, persistMap.sample(nearestSampler, uv + float2(0.0f, 0.5f * pStep.y)).r);
-            }
-            uint opq = uint(fma(float(pVal), 255.0f, 0.5f));
-            if (opq >= minAge) {
-                opqCount += 1u;
-            }
-            half yA = saturate(nv12Luma(lowALuma.read(uint2(nx, ny)).r));
-            half yB = saturate(nv12Luma(lowBLuma.read(uint2(nx, ny)).r));
-            if (abs(yA - yB) >= half(0.015)) continue;
-            half2 cA = lowAChroma.sample(linearSampler, uv).rg;
-            half2 cB = lowBChroma.sample(linearSampler, uv).rg;
-            half2 dC = abs(cA - cB) * half(255.0 / 224.0);
-            if (max(dC.x, dC.y) >= half(0.018)) continue;
-
-            uint xm = (nx > 0u) ? nx - 1u : 0u;
-            uint xp = (nx + 1u < lw) ? nx + 1u : lw - 1u;
-            half yAE = saturate(nv12Luma(lowALuma.read(uint2(xp, ny)).r));
-            half yAW = saturate(nv12Luma(lowALuma.read(uint2(xm, ny)).r));
-            half yAS = saturate(nv12Luma(lowALuma.read(uint2(nx, yp)).r));
-            half yAN = saturate(nv12Luma(lowALuma.read(uint2(nx, ym)).r));
-            half yBE = saturate(nv12Luma(lowBLuma.read(uint2(xp, ny)).r));
-            half yBW = saturate(nv12Luma(lowBLuma.read(uint2(xm, ny)).r));
-            half yBS = saturate(nv12Luma(lowBLuma.read(uint2(nx, yp)).r));
-            half yBN = saturate(nv12Luma(lowBLuma.read(uint2(nx, ym)).r));
-            half gAx = (yAE - yAW) * half(0.5);
-            half gAy = (yAS - yAN) * half(0.5);
-            half gBx = (yBE - yBW) * half(0.5);
-            half gBy = (yBS - yBN) * half(0.5);
-            half pxAbsX = half(0.0), pxAbsY = half(0.0);
-            if (abs(gAx - gBx) < half(0.018) && abs(gAy - gBy) < half(0.018)) {
-                half gx = (gAx + gBx) * half(0.5);
-                half gy = (gAy + gBy) * half(0.5);
-                maxPX = max(maxPX, max(gx, half(0.0)));
-                maxNX = max(maxNX, max(-gx, half(0.0)));
-                maxPY = max(maxPY, max(gy, half(0.0)));
-                maxNY = max(maxNY, max(-gy, half(0.0)));
-                pxAbsX = abs(gx);
-                pxAbsY = abs(gy);
-            }
-            // Chroma-aware BT.2100 R/B channel static gradients preserve saturated dark-on-dark
-            // chromatic HUD icons (e.g. red wanted stars over dark night sky).
-            half2 sat = abs(cA - half2(half(128.0 / 255.0))) * half(255.0 / 224.0);
-            if (max(sat.x, sat.y) >= half(0.04)) {
-                float2 uvE = (float2(xp, ny) + 0.5f) * invL;
-                float2 uvW = (float2(xm, ny) + 0.5f) * invL;
-                float2 uvS = (float2(nx, yp) + 0.5f) * invL;
-                float2 uvN = (float2(nx, ym) + 0.5f) * invL;
-                half2 cAE = (lowAChroma.sample(linearSampler, uvE).rg - half2(half(128.0 / 255.0))) * half(255.0 / 224.0);
-                half2 cAW = (lowAChroma.sample(linearSampler, uvW).rg - half2(half(128.0 / 255.0))) * half(255.0 / 224.0);
-                half2 cAS = (lowAChroma.sample(linearSampler, uvS).rg - half2(half(128.0 / 255.0))) * half(255.0 / 224.0);
-                half2 cAN = (lowAChroma.sample(linearSampler, uvN).rg - half2(half(128.0 / 255.0))) * half(255.0 / 224.0);
-                half2 cBE = (lowBChroma.sample(linearSampler, uvE).rg - half2(half(128.0 / 255.0))) * half(255.0 / 224.0);
-                half2 cBW = (lowBChroma.sample(linearSampler, uvW).rg - half2(half(128.0 / 255.0))) * half(255.0 / 224.0);
-                half2 cBS = (lowBChroma.sample(linearSampler, uvS).rg - half2(half(128.0 / 255.0))) * half(255.0 / 224.0);
-                half2 cBN = (lowBChroma.sample(linearSampler, uvN).rg - half2(half(128.0 / 255.0))) * half(255.0 / 224.0);
-                half gRAx = ((yAE + half(1.4746) * cAE.y) - (yAW + half(1.4746) * cAW.y)) * half(0.5);
-                half gRAy = ((yAS + half(1.4746) * cAS.y) - (yAN + half(1.4746) * cAN.y)) * half(0.5);
-                half gRBx = ((yBE + half(1.4746) * cBE.y) - (yBW + half(1.4746) * cBW.y)) * half(0.5);
-                half gRBy = ((yBS + half(1.4746) * cBS.y) - (yBN + half(1.4746) * cBN.y)) * half(0.5);
-                if (abs(gRAx - gRBx) < half(0.018) && abs(gRAy - gRBy) < half(0.018)) {
-                    half gx = (gRAx + gRBx) * half(0.5);
-                    half gy = (gRAy + gRBy) * half(0.5);
-                    maxPX = max(maxPX, max(gx, half(0.0)));
-                    maxNX = max(maxNX, max(-gx, half(0.0)));
-                    maxPY = max(maxPY, max(gy, half(0.0)));
-                    maxNY = max(maxNY, max(-gy, half(0.0)));
-                    pxAbsX = max(pxAbsX, abs(gx));
-                    pxAbsY = max(pxAbsY, abs(gy));
-                }
-                half gBAx = ((yAE + half(1.8814) * cAE.x) - (yAW + half(1.8814) * cAW.x)) * half(0.5);
-                half gBAy = ((yAS + half(1.8814) * cAS.x) - (yAN + half(1.8814) * cAN.x)) * half(0.5);
-                half gBBx = ((yBE + half(1.8814) * cBE.x) - (yBW + half(1.8814) * cBW.x)) * half(0.5);
-                half gBBy = ((yBS + half(1.8814) * cBS.x) - (yBN + half(1.8814) * cBN.x)) * half(0.5);
-                if (abs(gBAx - gBBx) < half(0.018) && abs(gBAy - gBBy) < half(0.018)) {
-                    half gx = (gBAx + gBBx) * half(0.5);
-                    half gy = (gBAy + gBBy) * half(0.5);
-                    maxPX = max(maxPX, max(gx, half(0.0)));
-                    maxNX = max(maxNX, max(-gx, half(0.0)));
-                    maxPY = max(maxPY, max(gy, half(0.0)));
-                    maxNY = max(maxNY, max(-gy, half(0.0)));
-                    pxAbsX = max(pxAbsX, abs(gx));
-                    pxAbsY = max(pxAbsY, abs(gy));
-                }
-            }
-            sumAbsX += pxAbsX;
-            sumAbsY += pxAbsY;
-        }
-    }
-    // Dominant-axis structure-tensor suppression (Bigun & Granlund 1987 / Epshtein et al. CVPR 2010):
-    // reject tangential raster-staircase gradients on gently curved 3D silhouettes (e.g. cap/helmet dome
-    // apex where |gX| < 0.5 |gY|) while preserving orthogonal and 45-degree 2D HUD strokes.
-    if (sumAbsX < half(0.5) * sumAbsY) {
-        maxPX = half(0.0);
-        maxNX = half(0.0);
-    }
-    if (sumAbsY < half(0.5) * sumAbsX) {
-        maxPY = half(0.0);
-        maxNY = half(0.0);
-    }
-    uint minCount = (lw <= 1280u) ? 2u : 3u;
-    opqZoneOut.write(half4((opqCount >= minCount) ? half(1.0) : half(0.0), half(0.0), half(0.0), half(0.0)), gid);
-    gradZoneOut.write(saturate(half4(maxPX, maxNX, maxPY, maxNY)), gid);
-}
-
-// Opt-in sparse Pre-VT HUD zone front-end (`PLAYGLIDE_PREVT_SPARSE_GRAD=1`), mathematically bit-exact
-// with `poolPersistOpaque4x -> dilateGradH1D -> gateOpqSeedsByGradV -> dilateMask1D`:
+// Sparse Pre-VT HUD zone front-end:
 // Pass 1: 4x4 opaque-persistence tile detector using 4x .gather(component::x) at 1:1 (1056p) + early exit.
 kernel void poolOpqZoneRaw4x(
     texture2d<half, access::sample> persistMap [[texture(0)]],
@@ -3420,77 +3250,6 @@ kernel void dilateMask2DSparseTG(
     uint8_t acc = 0u;
     for (int k = 0; k <= 2 * r; ++k) acc |= mHoriz[tid.y + uint(k)][tid.x];
     dstMask.write(half4(acc != 0u ? half(1.0) : half(0.0), half(0.0), half(0.0), half(0.0)), gid);
-}
-
-// Separable 1D horizontal max-dilation of directional static gradients (posX, negX, posY, negY).
-kernel void dilateGradH1D(
-    texture2d<half, access::read> srcGrad [[texture(0)]],
-    texture2d<half, access::write> dstGrad [[texture(1)]],
-    constant int4 &params [[buffer(0)]], // x=dx, y=dy, z=rGrad
-    uint2 gid [[thread_position_in_grid]]
-) {
-    uint w = dstGrad.get_width(), h = dstGrad.get_height();
-    if (gid.x >= w || gid.y >= h) return;
-    int ix = int(gid.x), iy = int(gid.y);
-    int r = params.z;
-    half4 acc = half4(0.0);
-    for (int k = -r; k <= r; ++k) {
-        uint2 p = uint2(clamp(ix + k * params.x, 0, int(w) - 1), clamp(iy + k * params.y, 0, int(h) - 1));
-        acc = max(acc, srcGrad.read(p));
-    }
-    dstGrad.write(acc, gid);
-}
-
-// Fused vertical gradient dilation + SWT opposing-polarity Canny strong-seed gate (Epshtein et al.
-// CVPR 2010 / Canny TPAMI 1986): gates opaque persistent HUD seeds BEFORE hysteresis dilation so
-// verified 2D HUD graphics (oppGrad >= 0.045; real HUD 0.151..0.252) expand cleanly to their outer
-// translucent rings/borders while one-sided 3D foreground silhouettes (cap/head <= 0.015) yield 0.
-kernel void gateOpqSeedsByGradV(
-    texture2d<half, access::read> srcGradH [[texture(0)]],
-    texture2d<half, access::read> srcOpqRaw [[texture(1)]],
-    texture2d<half, access::write> dstOpqSeed [[texture(2)]],
-    constant int4 &params [[buffer(0)]], // x=dx, y=dy, z=rGrad
-    uint2 gid [[thread_position_in_grid]]
-) {
-    uint w = dstOpqSeed.get_width(), h = dstOpqSeed.get_height();
-    if (gid.x >= w || gid.y >= h) return;
-    if (srcOpqRaw.read(gid).r < half(0.5)) {
-        dstOpqSeed.write(half4(half(0.0)), gid);
-        return;
-    }
-    int ix = int(gid.x), iy = int(gid.y);
-    int r = params.z;
-    half4 acc = half4(0.0);
-    for (int k = -r; k <= r; ++k) {
-        uint2 p = uint2(clamp(ix + k * params.x, 0, int(w) - 1), clamp(iy + k * params.y, 0, int(h) - 1));
-        acc = max(acc, srcGradH.read(p));
-    }
-    half oppGrad = max(min(acc.x, acc.y), min(acc.z, acc.w));
-    dstOpqSeed.write(half4((oppGrad >= half(0.045)) ? half(1.0) : half(0.0), half(0.0), half(0.0), half(0.0)), gid);
-}
-
-// Separable 1D binary mask dilation (O(2r) instead of O(r^2)): used both for the 1/4-res Canny hysteresis
-// anchor zone (r=2 -> +/-8..12 px) and for Pre-VT HUD outline/ring margin dilation (r=2 720p, r=3 1056p).
-kernel void dilateMask1D(
-    texture2d<half, access::read> srcMask [[texture(0)]],
-    texture2d<half, access::write> dstMask [[texture(1)]],
-    constant int4 &params [[buffer(0)]], // x=dx, y=dy, z=radius
-    uint2 gid [[thread_position_in_grid]]
-) {
-    uint w = dstMask.get_width(), h = dstMask.get_height();
-    if (gid.x >= w || gid.y >= h) return;
-    int ix = int(gid.x), iy = int(gid.y);
-    int r = params.z;
-    half acc = half(0.0);
-    for (int k = -r; k <= r; ++k) {
-        int nx = clamp(ix + k * params.x, 0, int(w) - 1);
-        int ny = clamp(iy + k * params.y, 0, int(h) - 1);
-        if (srcMask.read(uint2(nx, ny)).r > half(0.5)) {
-            acc = half(1.0);
-            break;
-        }
-    }
-    dstMask.write(half4(acc, half(0.0), half(0.0), half(0.0)), gid);
 }
 
 kernel void buildHUDInpaintMask(

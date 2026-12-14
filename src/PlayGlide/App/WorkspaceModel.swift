@@ -1118,7 +1118,7 @@ final class WorkspaceModel {
         } else {
             wantsHUDRefresh = false
         }
-        if FrameMailbox.liveTelemetrySummaryEnabled && !diagnosticsPresented {
+        if !diagnosticsPresented {
             let summary: LiveTelemetrySummary
             if !forcePublish && previewOnly && !wantsHUDRefresh {
                 guard let changed = mailbox.previewLiveSummary(token, previous: previous, now: now) else { return }

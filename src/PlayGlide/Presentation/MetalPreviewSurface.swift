@@ -90,11 +90,8 @@ final class PreviewImageRenderer {
         let hdrMode: UInt32
         let colorMode: UInt32
         let primaryIsNV12: Bool
-        let bilateralChroma: Bool
         let hdr10Deband: Bool
-        let full2LSBDither: Bool
         let ditherEnabled: Bool
-        let shaderGatherOpt: Bool
     }
     private struct PreviewPipelineKey: Hashable {
         let format: UInt
@@ -106,22 +103,10 @@ final class PreviewImageRenderer {
         let hasRCAS: Bool
         let hdrMode: UInt32
         let colorMode: UInt32
-        let bilateralChroma: Bool
         let hdr10Deband: Bool
-        let preDetailHDRDeband: Bool
-        let full2LSBDither: Bool
         let ditherEnabled: Bool
-        let shaderGatherOpt: Bool
-        let edgeRefine: Bool
-        let hudDehalo: Bool
         let spatialMovingDetail: Bool
-        let iconEnvelope: Bool
-        let adaptiveCAS: Bool
         let identityLow: Bool
-        let motionOOBGuard: Bool
-        let staticContourGuard: Bool
-        let haloSuppress: Bool
-        let bilateralFlowRescue: Bool
         let vtBorderGuard: Bool
         let sameMotionLowSize: Bool
     }
@@ -159,24 +144,11 @@ final class PreviewImageRenderer {
         func decrement(by delta: Int) { count.withLock { $0 = max(0, $0 - delta) } }
     }
 
-    static let hybridEdgeRefineEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_EDGE_REFINE"] != "0"
-    static let hybridWindowAAEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_WINDOW_AA"] != "0"
-    static let hdr10SoftBlackToeEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_HDR10_SOFT_TOE"] != "0"
-    /// Strict ITU-R BT.2100 reference PQ decode without shadow gamma crush or chroma boost
-    /// (`PLAYGLIDE_HDR10_REFERENCE_PQ=1`).
-    static let hdr10ReferencePQEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_HDR10_REFERENCE_PQ"] == "1"
+    /// Strict ITU-R BT.2100 reference PQ decode without shadow gamma crush or chroma boost.
+    static var hdr10ReferencePQEnabled: Bool { HDRDisplayStyle.defaultStyle == .reference }
     static func hdr10ShaderModeBits(referencePQ: Bool) -> Int {
-        if referencePQ { return 3 }
-        return hdr10SoftBlackToeEnabled ? 2 : 1
+        referencePQ ? 3 : 2
     }
-    /// Prewarm preview render and motion-selection Metal pipeline states off the display link callback
-    /// (`PLAYGLIDE_PREWARM_PIPELINES=0` opts out for cold-start A/B comparison).
-    static let prewarmPipelinesEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_PREWARM_PIPELINES"] != "0"
     /// Optional 5-tap overshoot-clamped RCAS applied symmetrically to original and midpoint frames
     /// (`PLAYGLIDE_GLOBAL_RCAS=0.0..1.0`; unset or `0` disables).
     static let globalRCASStrength: Float = {
@@ -188,43 +160,6 @@ final class PreviewImageRenderer {
         else { return 0 }
         return min(1, value)
     }()
-    /// Luma-guided 2×2 joint-bilateral 4:2:0 → 4:4:4 chroma upsampling to suppress color bleeding on
-    /// saturated UI/text edges (`PLAYGLIDE_BILATERAL_CHROMA=1`).
-    static let bilateralChromaEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_BILATERAL_CHROMA"] == "1"
-    /// Gradient-preserving 2-tap symmetric luma debanding for 8-bit UVC HDR10 PQ inputs before YCbCr→RGB decode
-    /// (`PLAYGLIDE_HDR10_DEBAND=0` opts out for A/B rollback). Strictly bypasses high-contrast text and micro-texture edges.
-    static let hdr10DebandEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_HDR10_DEBAND"] != "0"
-    /// Run HDR10 luma debanding before moving-detail injection and CAS/RCAS at full source pixel scale
-    /// (`PLAYGLIDE_PRE_DETAIL_HDR_DEBAND=0` restores legacy post-RCAS `lowMidTex` debanding for A/B rollback).
-    static let preDetailHDRDebandEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_PRE_DETAIL_HDR_DEBAND"] != "0"
-    /// Opt-in full +/-1 LSB triangular PDF dither (`PLAYGLIDE_TPDF_FULL_2LSB=1`); default preserves the
-    /// calibrated 0.5 LSB TPDF amplitude (`[-0.5, +0.5]` LSB) for 10-bit OLED quiet dark gradients.
-    static let full2LSBDitherEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_TPDF_FULL_2LSB"] == "1"
-    /// Periodically flush `CVMetalTextureCache` every 60 frames after command submission to prevent unbounded
-    /// internal cache growth over multi-hour sessions (`PLAYGLIDE_PERIODIC_TEXTURE_CACHE_FLUSH=0` opts out).
-    static let periodicTextureCacheFlushEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_PERIODIC_TEXTURE_CACHE_FLUSH"] != "0"
-    /// Specialize `previewFragment` and `previewHybridFragment` pipelines via
-    /// `MTLFunctionConstantValues` (dead-branch/register reduction across all Apple Silicon GPUs) and
-    /// zero-extra-fetch `gather` quad reuse in `edgeRefine` (`PLAYGLIDE_SPECIALIZED_PREVIEW_PSO=0` opts out).
-    static let specializedPreviewPSOEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_SPECIALIZED_PREVIEW_PSO"] != "0"
-    /// Two-level (`1056p -> 4K`) Tikhonov-damped Symmetric Bilateral Lucas-Kanade sub-pixel MV refinement
-    /// (`PLAYGLIDE_SUBPIXEL_MV_REFINE=0` opts out for A/B rollback).
-    static let subpixelMVRefineEnabled = HybridInterpolator.subpixelMVRefineEnabled
-    /// Scale-consistent (`1056p` vs `1056p`) VT sharpness-collapse & fast-icon bilateral rescue on `hd1080`
-    /// (`PLAYGLIDE_HD1080_SHARPNESS_RESCUE=0` opts out for A/B rollback).
-    static let hd1080SharpnessRescueEnabled = HybridInterpolator.hd1080SharpnessRescueEnabled
-    /// Static-HUD outlined-digit disocclusion & Karis temporal-spatial envelope dehalo
-    /// (`PLAYGLIDE_HUD_DEHALO_V2=0` opts out for A/B rollback).
-    static let hudDehaloV2Enabled = HybridInterpolator.hudDehaloV2Enabled
-    /// ITU-R BT.2100-2 NCL chroma-aware static contrast anchor for saturated low-luma HUD icons
-    /// (`PLAYGLIDE_CHROMA_STATIC_ANCHOR=0` restores legacy luma-only anchors for A/B rollback).
-    static let chromaStaticAnchorEnabled = HybridInterpolator.chromaStaticAnchorEnabled
 
     private let device: any MTLDevice
     private let context: CIContext
@@ -266,35 +201,9 @@ final class PreviewImageRenderer {
     /// Test hook to inject CVMetalTexture mapping failures without altering production behavior.
     var failTextureMapping: ((CVPixelBuffer, Int) -> Bool)?
     /// Optional overrides for deterministic GPU tests without mutating process environment variables.
-    var spatialDeferredComposeOverride: Bool?
-    var spatialMovingDetailOverride: Bool?
-    var iconEnvelopeOverride: Bool?
-    var hudDehaloOverride: Bool?
-    var adaptiveCASOverride: Bool?
     var globalRCASOverride: Float?
-    var bilateralChromaOverride: Bool?
     var hdr10ReferencePQOverride: Bool?
-    var hdr10DebandOverride: Bool?
-    var preDetailHDRDebandOverride: Bool?
-    var strictFBConsistencyOverride: Bool?
-    var identityHybridSitingFixOverride: Bool?
-    var mvGridAlignOverride: Bool?
-    var motionOOBGuardOverride: Bool?
-    var full2LSBDitherOverride: Bool?
-    var shaderGatherOptOverride: Bool?
-    var staticContourGuardOverride: Bool?
-    var haloSuppressOverride: Bool?
-    var bilateralFlowRescueOverride: Bool?
-    var vtBorderGuardOverride: Bool?
-    var specializedPreviewPSOOverride: Bool?
-    var subpixelMVRefineOverride: Bool?
-    var hd1080SharpnessRescueOverride: Bool?
-    var hudDehaloV2Override: Bool?
-    var chromaStaticAnchorOverride: Bool?
     private var resolvedReferencePQ: Bool { hdr10ReferencePQOverride ?? Self.hdr10ReferencePQEnabled }
-    private var resolvedSpecializedPreviewPSO: Bool {
-        specializedPreviewPSOOverride ?? Self.specializedPreviewPSOEnabled
-    }
     /// The frame whose MetalFX output is still in the upscaler's output texture.
     private var spatialKey: Key?
     private var reusedSpatialOutput = false
@@ -304,7 +213,7 @@ final class PreviewImageRenderer {
 
     init(
         device: any MTLDevice, context: CIContext, caching: Bool = true, prefersDirectDownsampling: Bool = true,
-        spatialPrecision: SpatialUpscaler.Precision = SpatialUpscaler.configuredPrecision
+        spatialPrecision: SpatialUpscaler.Precision = .unorm10
     ) {
         self.device = device
         self.context = context
@@ -354,7 +263,7 @@ final class PreviewImageRenderer {
     }
 
     func flushTextureCacheIfDue() {
-        guard Self.periodicTextureCacheFlushEnabled, let textureCache else { return }
+        guard let textureCache else { return }
         textureCacheFlushCounter &+= 1
         if textureCacheFlushCounter >= 60 {
             textureCacheFlushCounter = 0
@@ -404,7 +313,7 @@ final class PreviewImageRenderer {
                 fullRenders += 1
                 return false
             }
-            if frame.spatial, spatialDeferredComposeOverride ?? HybridInterpolator.spatialDeferredComposeEnabled,
+            if frame.spatial,
                 try encodeDeferredHybridSpatial(
                     frame, recipe: recipe, compare: compare, pqOutput: pqOutput, linearEDROutput: linearEDROutput,
                     to: destination, command: command,
@@ -417,23 +326,21 @@ final class PreviewImageRenderer {
                 if reusedSpatialOutput { cacheHits += 1 } else { fullRenders += 1 }
                 return reusedSpatialOutput
             }
-            if HybridInterpolator.deferredFallbackMidpointEnabled {
-                if try encodeDeferredHybridFallback(
-                    frame, recipe: recipe, compare: compare, pqOutput: pqOutput, linearEDROutput: linearEDROutput,
-                    to: destination, size: size,
-                    command: command, retainedViews: &pendingViews)
-                {
-                    retainTextureViews(pendingViews, untilCompleted: command)
-                    key = nil
-                    writer = nil
-                    deferredHybridFallbacks += 1
-                    directRenders += 1
-                    if reusedSpatialOutput { cacheHits += 1 } else { fullRenders += 1 }
-                    return reusedSpatialOutput
-                }
-                deferredHybridFallbackFailures += 1
-                throw DeferredHybridUnavailableError()
+            if try encodeDeferredHybridFallback(
+                frame, recipe: recipe, compare: compare, pqOutput: pqOutput, linearEDROutput: linearEDROutput,
+                to: destination, size: size,
+                command: command, retainedViews: &pendingViews)
+            {
+                retainTextureViews(pendingViews, untilCompleted: command)
+                key = nil
+                writer = nil
+                deferredHybridFallbacks += 1
+                directRenders += 1
+                if reusedSpatialOutput { cacheHits += 1 } else { fullRenders += 1 }
+                return reusedSpatialOutput
             }
+            deferredHybridFallbackFailures += 1
+            throw DeferredHybridUnavailableError()
         }
         let downsampling = requiresCoreImageDownsampling(frame, compare: compare, output: size)
         if !downsampling,
@@ -879,13 +786,9 @@ final class PreviewImageRenderer {
             ditherScale = 0
         }
         let rcasStrength = suppressRCAS ? 0 : min(1, max(0, globalRCASOverride ?? Self.globalRCASStrength))
-        let bilateralChroma = bilateralChromaOverride ?? Self.bilateralChromaEnabled
-        let hdr10Deband = !suppressDeband && (hdr10DebandOverride ?? Self.hdr10DebandEnabled)
-        let preDetailHDRDeband = preDetailHDRDebandOverride ?? Self.preDetailHDRDebandEnabled
-        let full2LSBDither = full2LSBDitherOverride ?? Self.full2LSBDitherEnabled
-        let shaderGatherOpt = shaderGatherOptOverride ?? HybridInterpolator.shaderGatherOptEnabled
+        let hdr10Deband = !suppressDeband
         let previewSpec: PreviewSpecialization?
-        if resolvedSpecializedPreviewPSO, !compare {
+        if !compare {
             let hdrMode: UInt32 =
                 primaryUniforms.flags.x > 1.5 ? UInt32(primaryUniforms.flags.x - 0.5) : 0
             previewSpec = PreviewSpecialization(
@@ -894,11 +797,8 @@ final class PreviewImageRenderer {
                 hdrMode: hdrMode,
                 colorMode: UInt32(primaryUniforms.flags.y.rounded()),
                 primaryIsNV12: primaryUniforms.flags.x > 0.5,
-                bilateralChroma: bilateralChroma,
                 hdr10Deband: hdr10Deband,
-                full2LSBDither: full2LSBDither,
-                ditherEnabled: ditherScale > 0,
-                shaderGatherOpt: shaderGatherOpt)
+                ditherEnabled: ditherScale > 0)
         } else {
             previewSpec = nil
         }
@@ -912,9 +812,7 @@ final class PreviewImageRenderer {
         guard let encoder = command.makeRenderCommandEncoder(descriptor: descriptor) else {
             throw PipelineError(AppText("无法编码 Metal 预览渲染", "Could not encode Metal preview rendering."))
         }
-        let postFlags: Float = Float(
-            (bilateralChroma ? 1 : 0) | (hdr10Deband ? 2 : 0) | (preDetailHDRDeband ? 4 : 0)
-                | (full2LSBDither ? 8 : 0) | (shaderGatherOpt ? 16 : 0))
+        let postFlags: Float = Float(hdr10Deband ? 2 : 0)
         var uniforms = PreviewUniforms(
             primary: primaryUniforms, original: originalUniforms,
             split: SIMD4<Float>(compare ? 1 : 0, floor(Float(destination.width) * 0.5), ditherScale, 0),
@@ -1078,70 +976,29 @@ final class PreviewImageRenderer {
         } else {
             ditherScale = 0
         }
-        let stabilizesSpatialDetail =
-            (spatialMovingDetailOverride ?? HybridInterpolator.spatialMovingDetailEnabled) && frame.spatial
-        let iconEnvelope = iconEnvelopeOverride ?? HybridInterpolator.iconEnvelopeEnabled
-        let hudDehalo = hudDehaloOverride ?? HybridInterpolator.hudDehaloEnabled
-        let adaptiveCAS = adaptiveCASOverride ?? HybridInterpolator.adaptiveCASEnabled
+        let stabilizesSpatialDetail = frame.spatial
         let rcasStrength = suppressRCAS ? 0 : min(1, max(0, globalRCASOverride ?? Self.globalRCASStrength))
-        let bilateralChroma = bilateralChromaOverride ?? Self.bilateralChromaEnabled
-        let hdr10Deband = !suppressDeband && (hdr10DebandOverride ?? Self.hdr10DebandEnabled)
-        let preDetailHDRDeband = preDetailHDRDebandOverride ?? Self.preDetailHDRDebandEnabled
-        let full2LSBDither = full2LSBDitherOverride ?? Self.full2LSBDitherEnabled
-        let shaderGatherOpt = shaderGatherOptOverride ?? HybridInterpolator.shaderGatherOptEnabled
-        let postFlags: Float = Float(
-            (bilateralChroma ? 1 : 0) | (hdr10Deband ? 2 : 0) | (preDetailHDRDeband ? 4 : 0)
-                | (full2LSBDither ? 8 : 0) | (shaderGatherOpt ? 16 : 0))
-        let motionOOBGuard = motionOOBGuardOverride ?? HybridInterpolator.motionOOBGuardEnabled
-        let staticContourGuard = staticContourGuardOverride ?? HybridInterpolator.staticContourGuardEnabled
-        let haloSuppress = haloSuppressOverride ?? HybridInterpolator.haloSuppressEnabled
-        let subpixelMVRefine = subpixelMVRefineOverride ?? Self.subpixelMVRefineEnabled
-        let hd1080SharpnessRescue =
-            (recipe.selectSize == recipe.lowSize)
-            && (hd1080SharpnessRescueOverride ?? Self.hd1080SharpnessRescueEnabled)
-        let hudDehaloV2 = hudDehalo && staticContourGuard && (hudDehaloV2Override ?? Self.hudDehaloV2Enabled)
-        let chromaStaticAnchor = chromaStaticAnchorOverride ?? Self.chromaStaticAnchorEnabled
-        let bilateralFlowRescue =
-            recipe.selectSize != recipe.lowSize
-            ? (bilateralFlowRescueOverride ?? HybridInterpolator.bilateralFlowRescueEnabled)
-            : hd1080SharpnessRescue
-        let vtBorderGuard = vtBorderGuardOverride ?? HybridInterpolator.vtBorderGuardEnabled
-        let identityLow =
-            (identityHybridSitingFixOverride ?? HybridInterpolator.identityHybridSitingFixEnabled)
-            && recipe.lowSize == recipe.inputSize
-        let edgeRefine = Self.hybridEdgeRefineEnabled
-        let windowAA = Self.hybridWindowAAEnabled && primaryUniforms.fitMax.z > 0
+        let hdr10Deband = !suppressDeband
+        let postFlags: Float = Float(hdr10Deband ? 2 : 0)
+        let identityLow = recipe.lowSize == recipe.inputSize
+        let windowAA = primaryUniforms.fitMax.z > 0
         let hdrMode: UInt32 =
             primaryUniforms.flags.x > 1.5 ? UInt32(primaryUniforms.flags.x - 0.5) : 0
         let colorMode = UInt32(primaryUniforms.flags.y.rounded())
-        let effectiveVTBorderGuard = vtBorderGuard && (recipe.lowSize.height & 15) != 0
+        let effectiveVTBorderGuard = (recipe.lowSize.height & 15) != 0
         func makeHybridSpec(hasMotion: Bool) -> HybridSpecialization? {
-            guard resolvedSpecializedPreviewPSO, !recipe.isBGRA else { return nil }
-            let sameMotionLowSize =
-                hasMotion && recipe.selectSize == recipe.lowSize
-                && !identityLow && !windowAA && edgeRefine && shaderGatherOpt
+            guard !recipe.isBGRA else { return nil }
+            let sameMotionLowSize = hasMotion && recipe.selectSize == recipe.lowSize && !identityLow && !windowAA
             return HybridSpecialization(
                 compare: compare,
                 windowAA: windowAA,
                 hasRCAS: rcasStrength > 0.001,
                 hdrMode: hdrMode,
                 colorMode: colorMode,
-                bilateralChroma: bilateralChroma,
                 hdr10Deband: hdr10Deband,
-                preDetailHDRDeband: preDetailHDRDeband,
-                full2LSBDither: full2LSBDither,
                 ditherEnabled: ditherScale > 0,
-                shaderGatherOpt: shaderGatherOpt,
-                edgeRefine: edgeRefine,
-                hudDehalo: hudDehalo,
                 spatialMovingDetail: stabilizesSpatialDetail && hasMotion,
-                iconEnvelope: iconEnvelope && !(staticContourGuard && hasMotion),
-                adaptiveCAS: adaptiveCAS,
                 identityLow: identityLow,
-                motionOOBGuard: motionOOBGuard,
-                staticContourGuard: staticContourGuard,
-                haloSuppress: haloSuppress,
-                bilateralFlowRescue: bilateralFlowRescue,
                 vtBorderGuard: effectiveVTBorderGuard,
                 sameMotionLowSize: sameMotionLowSize)
         }
@@ -1153,7 +1010,7 @@ final class PreviewImageRenderer {
             command.encodeWaitForEvent(precomputed.event, value: precomputed.signalValue)
             command.addCompletedHandler { _ in withExtendedLifetime(precomputed) {} }
             activeMotionDetailTexture = precomputed.texture
-            if let anchorTex = precomputed.anchorTexture, precomputed.anchorChromaContrast == chromaStaticAnchor {
+            if let anchorTex = precomputed.anchorTexture {
                 activeAnchorMapTexture = anchorTex
             }
             precomputedMotionUses += 1
@@ -1196,7 +1053,7 @@ final class PreviewImageRenderer {
                     hybridMotionDetailFrameID = nil
                 }
                 let hasForward = forwardMotionTexture != nil
-                if FrameMailbox.fastPathEnabled, hybridMotionDetailTexture != nil,
+                if hybridMotionDetailTexture != nil,
                     hybridMotionDetailFrameID == frame.id, hybridMotionDetailHasForward == hasForward
                 {
                     activeMotionDetailTexture = hybridMotionDetailTexture
@@ -1210,20 +1067,7 @@ final class PreviewImageRenderer {
                     let select = command.makeComputeCommandEncoder()
                 {
                     let hdrBits = recipe.isHDR10PQ ? Self.hdr10ShaderModeBits(referencePQ: resolvedReferencePQ) : 0
-                    let strictFB = strictFBConsistencyOverride ?? HybridInterpolator.strictFBConsistencyEnabled
-                    let mvGridAlign = mvGridAlignOverride ?? HybridInterpolator.mvGridAlignEnabled
-                    let motionFlags =
-                        hdrBits | (hudDehalo ? 8 : 0)
-                        | (HybridInterpolator.shaderSafeFiniteEnabled ? 16 : 0)
-                        | (strictFB ? 32 : 0)
-                        | (mvGridAlign ? 64 : 0)
-                        | (motionOOBGuard ? 256 : 0)
-                        | (staticContourGuard ? 512 : 0)
-                        | (bilateralFlowRescue ? 1024 : 0)
-                        | (subpixelMVRefine ? 2048 : 0)
-                        | (hd1080SharpnessRescue ? 4096 : 0)
-                        | (hudDehaloV2 ? 8192 : 0)
-                        | (chromaStaticAnchor ? 16384 : 0)
+                    let motionFlags = hdrBits
                     var weights = SIMD4<Float>(
                         recipe.phase, recipe.restoresStaticPixels ? 1 : 0, recipe.sharpenStrength,
                         Float(recipe.motionSize.width))
@@ -1295,19 +1139,13 @@ final class PreviewImageRenderer {
         guard let encoder = command.makeRenderCommandEncoder(descriptor: descriptor) else {
             throw PipelineError(AppText("无法编码融合混合预览渲染", "Could not encode fused hybrid preview rendering."))
         }
-        var qualityFlags =
-            (edgeRefine ? 1 : 0) | (hudDehalo ? 4 : 0)
-            | (stabilizesSpatialDetail ? 8 : 0) | (iconEnvelope ? 16 : 0) | (adaptiveCAS ? 32 : 0)
-            | (identityLow ? 64 : 0) | (motionOOBGuard ? 256 : 0)
-        qualityFlags |=
-            (shaderGatherOpt ? 512 : 0) | (staticContourGuard ? 1024 : 0) | (haloSuppress ? 2048 : 0)
-            | (bilateralFlowRescue ? 4096 : 0) | (vtBorderGuard ? 8192 : 0) | (hudDehaloV2 ? 16384 : 0)
-            | (chromaStaticAnchor ? 32768 : 0) | (recipe.preVTHUDInpaintApplied ? 65536 : 0)
+        let qualityFlags =
+            (stabilizesSpatialDetail ? 8 : 0) | (identityLow ? 64 : 0) | (effectiveVTBorderGuard ? 8192 : 0)
+            | (recipe.preVTHUDInpaintApplied ? 65536 : 0)
         var uniforms = HybridPreviewUniforms(
             primary: primaryUniforms,
             split: SIMD4<Float>(
-                compare ? 1 : 0, floor(Float(destination.width) * 0.5), ditherScale,
-                Self.hybridWindowAAEnabled ? 1 : 0),
+                compare ? 1 : 0, floor(Float(destination.width) * 0.5), ditherScale, 1),
             offsets: SIMD4<Float>(srcA.chromaOffset.x, srcA.chromaOffset.y, srcB.chromaOffset.x, srcB.chromaOffset.y),
             weights: SIMD4<Float>(
                 recipe.phase, recipe.restoresStaticPixels ? 1 : 0, recipe.sharpenStrength,
@@ -1363,62 +1201,32 @@ final class PreviewImageRenderer {
         var seen: Set<UInt> = []
         let hdrBits = UInt32(Self.hdr10ShaderModeBits(referencePQ: resolvedReferencePQ))
         let hasRCAS = (globalRCASOverride ?? Self.globalRCASStrength) > 0.001
-        let bilateralChroma = bilateralChromaOverride ?? Self.bilateralChromaEnabled
-        let hdr10Deband = hdr10DebandOverride ?? Self.hdr10DebandEnabled
-        let preDetailHDRDeband = preDetailHDRDebandOverride ?? Self.preDetailHDRDebandEnabled
-        let full2LSBDither = full2LSBDitherOverride ?? Self.full2LSBDitherEnabled
-        let shaderGatherOpt = shaderGatherOptOverride ?? HybridInterpolator.shaderGatherOptEnabled
-        let edgeRefine = Self.hybridEdgeRefineEnabled
-        let hudDehalo = hudDehaloOverride ?? HybridInterpolator.hudDehaloEnabled
-        let adaptiveCAS = adaptiveCASOverride ?? HybridInterpolator.adaptiveCASEnabled
-        let motionOOBGuard = motionOOBGuardOverride ?? HybridInterpolator.motionOOBGuardEnabled
-        let staticContourGuard = staticContourGuardOverride ?? HybridInterpolator.staticContourGuardEnabled
-        let haloSuppress = haloSuppressOverride ?? HybridInterpolator.haloSuppressEnabled
-        let prewarmBilateralRescue = hd1080SharpnessRescueOverride ?? Self.hd1080SharpnessRescueEnabled
-        let vtBorderGuard = vtBorderGuardOverride ?? HybridInterpolator.vtBorderGuardEnabled
-        let vtBorderGuardStates = vtBorderGuard ? [false, true] : [false]
         for format in pixelFormats where seen.insert(format.rawValue).inserted {
             _ = try? renderPipeline(for: format, specialization: nil)
-            _ = try? hybridRenderPipeline(for: format, hasMotion: false, specialization: nil)
-            _ = try? hybridRenderPipeline(for: format, hasMotion: true, specialization: nil)
-            if resolvedSpecializedPreviewPSO {
-                let ditherEnabled = format == .bgra8Unorm || format == .bgr10a2Unorm || format == .rgb10a2Unorm
-                let modes: [(hdrMode: UInt32, colorMode: UInt32)]
-                switch format {
-                case .bgr10a2Unorm, .rgb10a2Unorm:
-                    modes = [(hdrBits, 0), (0, 1)]
-                case .rgba16Float:
-                    modes = [(hdrBits, 5)]
-                default:
-                    modes = [(0, 1)]
-                }
-                for mode in modes {
-                    let pSpec = PreviewSpecialization(
-                        windowAA: false, hasRCAS: hasRCAS, hdrMode: mode.hdrMode, colorMode: mode.colorMode,
-                        primaryIsNV12: true, bilateralChroma: bilateralChroma, hdr10Deband: hdr10Deband,
-                        full2LSBDither: full2LSBDither, ditherEnabled: ditherEnabled, shaderGatherOpt: shaderGatherOpt)
-                    _ = try? renderPipeline(for: format, specialization: pSpec)
-                    for borderGuard in vtBorderGuardStates {
-                        let hSpec = HybridSpecialization(
-                            compare: false, windowAA: false, hasRCAS: hasRCAS, hdrMode: mode.hdrMode,
-                            colorMode: mode.colorMode, bilateralChroma: bilateralChroma, hdr10Deband: hdr10Deband,
-                            preDetailHDRDeband: preDetailHDRDeband, full2LSBDither: full2LSBDither,
-                            ditherEnabled: ditherEnabled, shaderGatherOpt: shaderGatherOpt, edgeRefine: edgeRefine,
-                            hudDehalo: hudDehalo, spatialMovingDetail: false,
-                            iconEnvelope: (iconEnvelopeOverride ?? HybridInterpolator.iconEnvelopeEnabled)
-                                && !staticContourGuard,
-                            adaptiveCAS: adaptiveCAS, identityLow: false, motionOOBGuard: motionOOBGuard,
-                            staticContourGuard: staticContourGuard, haloSuppress: haloSuppress,
-                            bilateralFlowRescue: prewarmBilateralRescue, vtBorderGuard: borderGuard,
-                            sameMotionLowSize: edgeRefine && shaderGatherOpt)
-                        _ = try? hybridRenderPipeline(for: format, hasMotion: true, specialization: hSpec)
-                        if HybridInterpolator.precomputeMotionDetailEnabled,
-                            HybridInterpolator.specializedSelectMotionEnabled
-                        {
-                            _ = try? hybridRenderPipeline(
-                                for: format, hasMotion: true, hasAnchorMap: true, specialization: hSpec)
-                        }
-                    }
+            let ditherEnabled = format == .bgra8Unorm || format == .bgr10a2Unorm || format == .rgb10a2Unorm
+            let modes: [(hdrMode: UInt32, colorMode: UInt32)]
+            switch format {
+            case .bgr10a2Unorm, .rgb10a2Unorm:
+                modes = [(hdrBits, 0), (0, 1)]
+            case .rgba16Float:
+                modes = [(hdrBits, 5)]
+            default:
+                modes = [(0, 1)]
+            }
+            for mode in modes {
+                let pSpec = PreviewSpecialization(
+                    windowAA: false, hasRCAS: hasRCAS, hdrMode: mode.hdrMode, colorMode: mode.colorMode,
+                    primaryIsNV12: true, hdr10Deband: true, ditherEnabled: ditherEnabled)
+                _ = try? renderPipeline(for: format, specialization: pSpec)
+                for borderGuard in [false, true] {
+                    let hSpec = HybridSpecialization(
+                        compare: false, windowAA: false, hasRCAS: hasRCAS, hdrMode: mode.hdrMode,
+                        colorMode: mode.colorMode, hdr10Deband: true, ditherEnabled: ditherEnabled,
+                        spatialMovingDetail: false, identityLow: false,
+                        vtBorderGuard: borderGuard, sameMotionLowSize: true)
+                    _ = try? hybridRenderPipeline(for: format, hasMotion: true, specialization: hSpec)
+                    _ = try? hybridRenderPipeline(
+                        for: format, hasMotion: true, hasAnchorMap: true, specialization: hSpec)
                 }
             }
         }
@@ -1454,8 +1262,7 @@ final class PreviewImageRenderer {
         _ constants: MTLFunctionConstantValues,
         useSpec: Bool, compare: Bool, windowAA: Bool, hasRCAS: Bool,
         hdrMode: UInt32, colorMode: UInt32, primaryIsNV12: Bool,
-        bilateralChroma: Bool, hdr10Deband: Bool, preDetailHDRDeband: Bool,
-        full2LSBDither: Bool, ditherEnabled: Bool, shaderGatherOpt: Bool
+        hdr10Deband: Bool, ditherEnabled: Bool
     ) {
         var cUseSpec = useSpec
         var cCompare = compare
@@ -1464,12 +1271,8 @@ final class PreviewImageRenderer {
         var cHDRMode = hdrMode
         var cColorMode = colorMode
         var cPrimaryIsNV12 = primaryIsNV12
-        var cBilateralChroma = bilateralChroma
         var cHDR10Deband = hdr10Deband
-        var cPreDetailHDRDeband = preDetailHDRDeband
-        var cFull2LSBDither = full2LSBDither
         var cDitherEnabled = ditherEnabled
-        var cShaderGatherOpt = shaderGatherOpt
         constants.setConstantValue(&cUseSpec, type: .bool, index: 3)
         constants.setConstantValue(&cCompare, type: .bool, index: 4)
         constants.setConstantValue(&cWindowAA, type: .bool, index: 5)
@@ -1477,12 +1280,8 @@ final class PreviewImageRenderer {
         constants.setConstantValue(&cHDRMode, type: .uint, index: 7)
         constants.setConstantValue(&cColorMode, type: .uint, index: 8)
         constants.setConstantValue(&cPrimaryIsNV12, type: .bool, index: 9)
-        constants.setConstantValue(&cBilateralChroma, type: .bool, index: 10)
         constants.setConstantValue(&cHDR10Deband, type: .bool, index: 11)
-        constants.setConstantValue(&cPreDetailHDRDeband, type: .bool, index: 12)
-        constants.setConstantValue(&cFull2LSBDither, type: .bool, index: 13)
         constants.setConstantValue(&cDitherEnabled, type: .bool, index: 14)
-        constants.setConstantValue(&cShaderGatherOpt, type: .bool, index: 15)
     }
 
     private func hybridRenderPipeline(
@@ -1525,35 +1324,15 @@ final class PreviewImageRenderer {
                 hdrMode: s?.hdrMode ?? 0,
                 colorMode: s?.colorMode ?? 0,
                 primaryIsNV12: true,
-                bilateralChroma: s?.bilateralChroma ?? false,
                 hdr10Deband: s?.hdr10Deband ?? false,
-                preDetailHDRDeband: s?.preDetailHDRDeband ?? false,
-                full2LSBDither: s?.full2LSBDither ?? false,
-                ditherEnabled: s?.ditherEnabled ?? false,
-                shaderGatherOpt: s?.shaderGatherOpt ?? false)
-            var cEdgeRefine = s?.edgeRefine ?? false
-            var cHudDehalo = s?.hudDehalo ?? false
+                ditherEnabled: s?.ditherEnabled ?? false)
             var cSpatial = s?.spatialMovingDetail ?? false
-            var cIconEnvelope = s?.iconEnvelope ?? false
-            var cAdaptiveCAS = s?.adaptiveCAS ?? false
             var cIdentityLow = s?.identityLow ?? false
-            var cMotionOOBGuard = s?.motionOOBGuard ?? false
-            var cStaticContourGuard = s?.staticContourGuard ?? false
-            var cHaloSuppress = s?.haloSuppress ?? false
-            var cBilateralFlowRescue = s?.bilateralFlowRescue ?? false
             var cVTBorderGuard = s?.vtBorderGuard ?? false
             var cSameMotionLowSize = s?.sameMotionLowSize ?? false
             var cHasAnchorMap = resolvedAnchorMap
-            constants.setConstantValue(&cEdgeRefine, type: .bool, index: 16)
-            constants.setConstantValue(&cHudDehalo, type: .bool, index: 17)
             constants.setConstantValue(&cSpatial, type: .bool, index: 18)
-            constants.setConstantValue(&cIconEnvelope, type: .bool, index: 19)
-            constants.setConstantValue(&cAdaptiveCAS, type: .bool, index: 20)
             constants.setConstantValue(&cIdentityLow, type: .bool, index: 21)
-            constants.setConstantValue(&cMotionOOBGuard, type: .bool, index: 22)
-            constants.setConstantValue(&cStaticContourGuard, type: .bool, index: 23)
-            constants.setConstantValue(&cHaloSuppress, type: .bool, index: 24)
-            constants.setConstantValue(&cBilateralFlowRescue, type: .bool, index: 25)
             constants.setConstantValue(&cVTBorderGuard, type: .bool, index: 26)
             constants.setConstantValue(&cSameMotionLowSize, type: .bool, index: 27)
             constants.setConstantValue(&cHasAnchorMap, type: .bool, index: 28)
@@ -1588,12 +1367,8 @@ final class PreviewImageRenderer {
             hdrMode: s?.hdrMode ?? 0,
             colorMode: s?.colorMode ?? 0,
             primaryIsNV12: s?.primaryIsNV12 ?? false,
-            bilateralChroma: s?.bilateralChroma ?? false,
             hdr10Deband: s?.hdr10Deband ?? false,
-            preDetailHDRDeband: false,
-            full2LSBDither: s?.full2LSBDither ?? false,
-            ditherEnabled: s?.ditherEnabled ?? false,
-            shaderGatherOpt: s?.shaderGatherOpt ?? false)
+            ditherEnabled: s?.ditherEnabled ?? false)
         let fragment = try renderLibrary.makeFunction(name: "previewFragment", constantValues: constants)
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = vertex
@@ -1686,16 +1461,9 @@ final class PreviewImageRenderer {
 }
 
 enum PreviewSurfaceSizing {
-    /// On a scaled HiDPI monitor (e.g. a 3840×2160 4K OLED set to "Looks like 2560×1440", producing a
-    /// 5120×2880 virtual backing), rendering fullscreen video at the oversampled backing forces
-    /// `3840 → 5120 → 3840` double resampling and 1.78× drawable fillrate. Cap immersive drawables to
-    /// the physical panel resolution when aspects match so 4K frames map 1:1 to physical pixels.
-    static let prefersNativeFullscreenDrawable =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_NATIVE_FULLSCREEN_DRAWABLE"] != "0"
-
     static func drawableSize(
         backing: VideoSize, nativePhysical: VideoSize?, immersive: Bool,
-        prefersNative: Bool = prefersNativeFullscreenDrawable
+        prefersNative: Bool = true
     ) -> VideoSize {
         guard prefersNative, immersive, let native = nativePhysical,
             backing.width > 0, backing.height > 0, native.width > 0, native.height > 0
@@ -1711,18 +1479,12 @@ enum PreviewSurfaceSizing {
 }
 
 enum PreviewContainerPolicy {
-    /// Keep a unified 10-bit `itur_2100_PQ` EDR container when the display already runs macOS HDR
-    /// (`maximumExtendedDynamicRangeColorComponentValue > 1.0`), avoiding DP 1.4 DSC sRGB <-> PQ
-    /// mode-switch blackouts (`PLAYGLIDE_UNIFIED_EDR_CONTAINER=0` disables).
-    static let unifiedEDRContainerEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_UNIFIED_EDR_CONTAINER"] != "0"
-    static let defaultPreviewPixelFormat: MTLPixelFormat =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_PREVIEW_10BIT"] == "0" ? .bgra8Unorm : .bgr10a2Unorm
+    static let defaultPreviewPixelFormat: MTLPixelFormat = .bgr10a2Unorm
 
     static func prefersPQContainer(
         hdr10Input: Bool,
         displayEDRHeadroom: CGFloat,
-        unifiedEnabled: Bool = unifiedEDRContainerEnabled
+        unifiedEnabled: Bool = true
     ) -> Bool {
         if hdr10Input { return true }
         guard unifiedEnabled, displayEDRHeadroom.isFinite else { return false }
@@ -1738,7 +1500,7 @@ enum PreviewContainerPolicy {
         displayEDRHeadroom: CGFloat,
         immersive: Bool,
         referencePQ: Bool,
-        unifiedEnabled: Bool = unifiedEDRContainerEnabled
+        unifiedEnabled: Bool = true
     ) -> PreviewLayerContainerState {
         let wantsEDR = prefersPQContainer(
             hdr10Input: hdr10Input, displayEDRHeadroom: displayEDRHeadroom, unifiedEnabled: unifiedEnabled)
@@ -1828,10 +1590,6 @@ struct SystemDisplayHDRDescriptor: Equatable, Sendable {
 final class SystemDisplayHDRController {
     static let shared = SystemDisplayHDRController()
 
-    /// Restrict automatic HDR toggling to the exact display hosting the preview window
-    /// (`PLAYGLIDE_STRICT_HDR_DISPLAY=0` restores legacy first-HDR-display fallback for A/B).
-    nonisolated static let strictDisplayMatchingEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_STRICT_HDR_DISPLAY"] != "0"
     static let persistedManagedDisplayIDsKey = "com.eliosxie.PlayGlide.managedHDRDisplayIDs.v1"
 
     private(set) var managedDisplayIDs: Set<Int> = []
@@ -1845,7 +1603,7 @@ final class SystemDisplayHDRController {
     private var fallbackDisplayID: (@MainActor () -> Int?)?
 
     private init() {
-        self.strictDisplayMatching = Self.strictDisplayMatchingEnabled
+        self.strictDisplayMatching = true
         self.persistence = .standard
         restoreOrphanedManagedDisplays()
         NotificationCenter.default.addObserver(
@@ -1859,7 +1617,7 @@ final class SystemDisplayHDRController {
     }
 
     init(
-        strictDisplayMatching: Bool = SystemDisplayHDRController.strictDisplayMatchingEnabled,
+        strictDisplayMatching: Bool = true,
         persistence: UserDefaults? = nil,
         listDisplays: @escaping @MainActor () -> [SystemDisplayHDRDescriptor],
         setPreferHDRModes: @escaping @MainActor (Int, Bool) -> Void,
@@ -2663,28 +2421,11 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
     private let surface: DisplaySurface
     private let containerController: PreviewLayerContainerController
     private let currentDrawableSize: @Sendable () -> VideoSize
-    private final class GPUExecutionTracker: Sendable {
-        private let peak = Mutex<Double>(0)
-        func record(_ seconds: Double) {
-            peak.withLock { $0 = max($0, seconds) }
-        }
-        func drain() -> Double {
-            peak.withLock { value in
-                let current = value
-                value = 0
-                return current
-            }
-        }
-    }
     private var displayClock = DisplayClock()
     private var selectionBudget = DrawableSelectionBudget()
-    private let latestGPUExecution = GPUExecutionTracker()
     private var scanoutRecovery = ScanoutLatencyRecovery()
     private let wakesOnFrameReadiness = ProcessInfo.processInfo.environment["PLAYGLIDE_PREVIEW_READY_WAKE"] != "0"
-    private let advancesLateSelectionHorizon = ProcessInfo.processInfo.environment["PLAYGLIDE_LATE_ADVANCE"] != "0"
-    private let usesNominalLateAdvance = ProcessInfo.processInfo.environment["PLAYGLIDE_LATE_ADVANCE_NOMINAL"] != "0"
     private let logsDisplayLeadTransitions = ProcessInfo.processInfo.environment["PLAYGLIDE_DISPLAY_LEAD_LOG"] == "1"
-    private let recoversElevatedLead = ProcessInfo.processInfo.environment["PLAYGLIDE_LEAD_RECOVER"] != "0"
     private struct RenderedPresentationState: Equatable {
         let frameID: UUID
         let compare: Bool
@@ -2694,7 +2435,6 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
         let linearEDR: Bool
         let referencePQ: Bool
     }
-    private let skipsRedundantRedraw = ProcessInfo.processInfo.environment["PLAYGLIDE_SKIP_REDUNDANT_REDRAW"] != "0"
     private var lastRenderedState: RenderedPresentationState?
     private var recentCallbacks: [String] = []
     private var lastLoggedLead: Double?
@@ -2702,7 +2442,6 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
     private var immersive = false
     private var displayEDRHeadroom: CGFloat = 1.0
     private var referencePQ = PreviewImageRenderer.hdr10ReferencePQEnabled
-    private let vrrHarmonicPacingEnabled = PreviewDisplayTiming.vrrHarmonicPacingEnabled
     private let imageRenderer: PreviewImageRenderer?
     private var requestedFrameRateRange: PreviewFrameRateRange?
     private var maximumFPS: Float = 0
@@ -2725,9 +2464,7 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
         super.init()
     }
     func install() {
-        if PreviewImageRenderer.prewarmPipelinesEnabled {
-            imageRenderer?.prewarmPipelines(pixelFormats: [surface.layer.pixelFormat, .rgba16Float, .bgra8Unorm])
-        }
+        imageRenderer?.prewarmPipelines(pixelFormats: [surface.layer.pixelFormat, .rgba16Float, .bgra8Unorm])
         let link = surface.link
         link.delegate = self
         link.preferredFrameLatency = 1
@@ -2829,9 +2566,8 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
         }
         // Even a busy renderer received this refresh; its next callback still spans one period.
         let refresh = displayClock.observeRefresh(target: targetTime)
-        if recoversElevatedLead,
-            scanoutRecovery.observe(
-                immersive: immersive, refreshInterval: refresh, scanoutLag: scanoutLag, now: started)
+        if scanoutRecovery.observe(
+            immersive: immersive, refreshInterval: refresh, scanoutLag: scanoutLag, now: started)
         {
             if logsDisplayLeadTransitions {
                 print(String(format: "PLAYGLIDE_LEAD_RECOVER t=%.4f scanLag=%.2fms", started, scanoutLagMs))
@@ -2845,22 +2581,10 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
         }
         let selection: (sourceTime: Double, generation: UUID?)?
         if lateSelection {
-            let gpuDuration = latestGPUExecution.drain()
-            if gpuDuration > 0 {
-                selectionBudget.recordGPUExecution(seconds: gpuDuration)
-            }
             let submissionDeadline = displayUpdate.targetTimestamp
             let delay = selectionBudget.selectionDelay(
-                now: started, deadline: submissionDeadline,
-                refreshInterval: vrrHarmonicPacingEnabled ? refresh : nil)
-            let advance: Double
-            if !advancesLateSelectionHorizon {
-                advance = 0
-            } else if usesNominalLateAdvance {
-                advance = selectionBudget.nominalSelectionAdvance(refreshInterval: refresh, fallbackDelay: delay)
-            } else {
-                advance = selectionBudget.selectionAdvance(delay: delay, refreshInterval: refresh)
-            }
+                now: started, deadline: submissionDeadline, refreshInterval: refresh)
+            let advance = selectionBudget.nominalSelectionAdvance(refreshInterval: refresh, fallbackDelay: delay)
             let sourceTime = displayClock.sourceTime(target: targetTime, now: started) + advance
             let remaining = max(0, started + delay - mediaHostTime())
             if wakesOnFrameReadiness {
@@ -2931,7 +2655,7 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
             frameID: frame.id, compare: compare, drawableSize: expectedSize, hdr10: wantsHDR10,
             pqOutput: drawableContainer.pqActive, linearEDR: drawableContainer.linearEDR,
             referencePQ: drawableContainer.referencePQ)
-        if skipsRedundantRedraw, !frame.presentation.needsSubmission, lastRenderedState == expectedRenderState,
+        if !frame.presentation.needsSubmission, lastRenderedState == expectedRenderState,
             !PreviewLayerContainerState.needsLayerUpdate(from: drawableContainer, to: desiredContainer)
         {
             logCB("skipRedundant")
@@ -2990,16 +2714,12 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
                         drawable: actualSize, target: targetTime, targetPresentation: targetTime)
                 }
             }
-            let latestGPUExecution = self.latestGPUExecution
             let completedFrameID = frame.id
             command.addCompletedHandler { completed in
                 withExtendedLifetime(frame) {}
                 let gpuDuration =
                     completed.gpuEndTime > completed.gpuStartTime
                     ? completed.gpuEndTime - completed.gpuStartTime : 0
-                if gpuDuration > 0 {
-                    latestGPUExecution.record(gpuDuration)
-                }
                 mailbox.completeGPU(
                     generation: frame.generation, submittedAt: submittedAt, completedAt: mediaHostTime(),
                     gpuDuration: gpuDuration, error: completed.error, frameID: completedFrameID,
