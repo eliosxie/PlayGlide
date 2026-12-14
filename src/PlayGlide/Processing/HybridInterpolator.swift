@@ -206,7 +206,7 @@ final class HybridInterpolator {
         }
     }
 
-    private struct SelectMotionSpecKey: Hashable, Sendable {
+    struct SelectMotionSpecKey: Hashable, Sendable {
         let hasForwardMotion: Bool
         let sampleMid: Bool
         let useAnchorMap: Bool
@@ -214,7 +214,7 @@ final class HybridInterpolator {
         let motionFlags: UInt32
     }
 
-    private final class SelectMotionPipelineCache: Sendable {
+    final class SelectMotionPipelineCache: Sendable {
         private let entries: Mutex<[SelectMotionSpecKey: any MTLComputePipelineState]>
         init(_ initial: [SelectMotionSpecKey: any MTLComputePipelineState] = [:]) {
             entries = Mutex(initial)
@@ -227,7 +227,7 @@ final class HybridInterpolator {
         }
     }
 
-    private struct HybridPipelines: Sendable {
+    struct HybridPipelines: Sendable {
         let loadedFromPrecompiledMetallib: Bool
         let library: any MTLLibrary
         let shrinkLuma: any MTLComputePipelineState
@@ -297,30 +297,30 @@ final class HybridInterpolator {
     }
     var adaptiveFastSession: VTFrameProcessor? { fastSession }
     let session = VTFrameProcessor()
-    private let fastSession: VTFrameProcessor?
-    private let fastSourcePool: PixelBufferPool?
-    private let fastCleanSourcePool: PixelBufferPool?
-    private var lowCleanSourcePool: PixelBufferPool?
-    private let fastDestinationPool: PixelBufferPool?
+    let fastSession: VTFrameProcessor?
+    let fastSourcePool: PixelBufferPool?
+    let fastCleanSourcePool: PixelBufferPool?
+    var lowCleanSourcePool: PixelBufferPool?
+    let fastDestinationPool: PixelBufferPool?
     private let motionSession: VTMotionEstimationSession?
     private let forwardMotionSession: VTMotionEstimationSession?
     let motionSize: VideoSize
-    private let forwardMotionSize: VideoSize
-    private let selectSize: VideoSize
-    private let device: any MTLDevice
-    private let queue: any MTLCommandQueue
-    private let pipelines: HybridPipelines
-    private var shrinkLuma: any MTLComputePipelineState { pipelines.shrinkLuma }
-    private var shrinkChroma: any MTLComputePipelineState { pipelines.shrinkChroma }
-    private var mergeNV12: any MTLComputePipelineState { pipelines.mergeNV12 }
-    private var mergeBGRA: any MTLComputePipelineState { pipelines.mergeBGRA }
-    private var mergeDetailNV12: any MTLComputePipelineState { pipelines.mergeDetailNV12 }
-    private var mergeDetailBGRA: any MTLComputePipelineState { pipelines.mergeDetailBGRA }
-    private var mergeNV12Out: any MTLComputePipelineState { pipelines.mergeNV12Out }
-    private var mergeDetailNV12Out: any MTLComputePipelineState { pipelines.mergeDetailNV12Out }
-    private var mergeNV12Out2x: any MTLComputePipelineState { pipelines.mergeNV12Out2x }
-    private var mergeDetailNV12Out2x: any MTLComputePipelineState { pipelines.mergeDetailNV12Out2x }
-    private struct HUDInpaintPyramid {
+    let forwardMotionSize: VideoSize
+    let selectSize: VideoSize
+    let device: any MTLDevice
+    let queue: any MTLCommandQueue
+    let pipelines: HybridPipelines
+    var shrinkLuma: any MTLComputePipelineState { pipelines.shrinkLuma }
+    var shrinkChroma: any MTLComputePipelineState { pipelines.shrinkChroma }
+    var mergeNV12: any MTLComputePipelineState { pipelines.mergeNV12 }
+    var mergeBGRA: any MTLComputePipelineState { pipelines.mergeBGRA }
+    var mergeDetailNV12: any MTLComputePipelineState { pipelines.mergeDetailNV12 }
+    var mergeDetailBGRA: any MTLComputePipelineState { pipelines.mergeDetailBGRA }
+    var mergeNV12Out: any MTLComputePipelineState { pipelines.mergeNV12Out }
+    var mergeDetailNV12Out: any MTLComputePipelineState { pipelines.mergeDetailNV12Out }
+    var mergeNV12Out2x: any MTLComputePipelineState { pipelines.mergeNV12Out2x }
+    var mergeDetailNV12Out2x: any MTLComputePipelineState { pipelines.mergeDetailNV12Out2x }
+    struct HUDInpaintPyramid {
         let size: VideoSize
         let opqZoneRaw: any MTLTexture
         let opqZoneSeed: any MTLTexture
@@ -333,46 +333,46 @@ final class HybridInterpolator {
         let pushA: [any MTLTexture]
         let pushB: [any MTLTexture]
     }
-    private struct ActivePreVTCleanPair {
+    struct ActivePreVTCleanPair {
         let pairIDs: (ObjectIdentifier, ObjectIdentifier)
         let previous: CVReadOnlyPixelBuffer
         let current: CVReadOnlyPixelBuffer
         let dilatedMask: any MTLTexture
         let size: VideoSize
     }
-    private var motionDetailTexture: (any MTLTexture)?
-    private var motionAnchorTexture: (any MTLTexture)?
-    private var motionAnchorScratchTexture: (any MTLTexture)?
-    private var hudPersistTextures: [any MTLTexture] = []
-    private var hudPersistReadIndex = 0
-    private var hudPersistNeedsClear = true
-    private var hudPersistMovingFrames = 0
-    private var lastSceneMoving = false
-    private var lastPanMoving = false
-    private var lastPanCalmPairs = 0
+    var motionDetailTexture: (any MTLTexture)?
+    var motionAnchorTexture: (any MTLTexture)?
+    var motionAnchorScratchTexture: (any MTLTexture)?
+    var hudPersistTextures: [any MTLTexture] = []
+    var hudPersistReadIndex = 0
+    var hudPersistNeedsClear = true
+    var hudPersistMovingFrames = 0
+    var lastSceneMoving = false
+    var lastPanMoving = false
+    var lastPanCalmPairs = 0
     var shouldInpaintBaseLowForPan: Bool { lastPanMoving }
-    private var lastHUDPersistPairIDs: (ObjectIdentifier, ObjectIdentifier)?
+    var lastHUDPersistPairIDs: (ObjectIdentifier, ObjectIdentifier)?
     static let hudPersistMinAge: UInt32 = 8
-    private var hudInpaintPyramids: [VideoSize: HUDInpaintPyramid] = [:]
-    private var lastPreVTCleanPair: ActivePreVTCleanPair?
-    private var motionDetailPool: MotionDetailSlotPool?
+    var hudInpaintPyramids: [VideoSize: HUDInpaintPyramid] = [:]
+    var lastPreVTCleanPair: ActivePreVTCleanPair?
+    var motionDetailPool: MotionDetailSlotPool?
     var precomputedMotionPoolExhaustions: Int { motionDetailPool?.exhaustionFallbacks ?? 0 }
     var precomputedMotionInUseCount: Int { motionDetailPool?.inUseCount ?? 0 }
-    private let cache: CVMetalTextureCache
-    private var textureCacheFlushCounter = 0
-    private let transfer: VTPixelTransferSession
-    private let sourceFormat: OSType
-    private let sourceRequirements: [String: any Sendable]
-    private var sourcePool: PixelBufferPool?
+    let cache: CVMetalTextureCache
+    var textureCacheFlushCounter = 0
+    let transfer: VTPixelTransferSession
+    let sourceFormat: OSType
+    let sourceRequirements: [String: any Sendable]
+    var sourcePool: PixelBufferPool?
     var hasAllocatedSourcePool: Bool { sourcePool != nil }
-    private let requiredSourceRowAlignment: Int
-    private let motionSourcePool: PixelBufferPool?
+    let requiredSourceRowAlignment: Int
+    let motionSourcePool: PixelBufferPool?
     private let forwardSourcePool: PixelBufferPool?
     private let destinationPool: PixelBufferPool
-    private var outputPool: PixelBufferPool?
-    private var outputNV12Pool: PixelBufferPool?
+    var outputPool: PixelBufferPool?
+    var outputNV12Pool: PixelBufferPool?
     var hasAllocatedOutputPools: Bool { outputPool != nil || outputNV12Pool != nil }
-    private(set) var lastPrecomputedHDRModeBits: Int = 0
+    var lastPrecomputedHDRModeBits: Int = 0
     private final class ForwardLowCache: Sendable {
         private let entries = Mutex<[(source: CVReadOnlyPixelBuffer, low: CVReadOnlyPixelBuffer)]>([])
         func lookup(_ key: CVReadOnlyPixelBuffer) -> CVReadOnlyPixelBuffer? {
@@ -392,18 +392,18 @@ final class HybridInterpolator {
         func advance() { value.wrappingAdd(1, ordering: .releasing) }
     }
 
-    private var cachedLow: [(source: CVReadOnlyPixelBuffer, low: CVReadOnlyPixelBuffer)] = []
-    private var cachedFastLow: [(source: CVReadOnlyPixelBuffer, low: CVReadOnlyPixelBuffer)] = []
-    private var cachedMotionLow: [(source: CVReadOnlyPixelBuffer, low: CVReadOnlyPixelBuffer)] = []
-    private var pendingLowCacheHits = 0
-    private var pendingLowCacheMisses = 0
-    private var pendingLowGPUWait: Double = 0
-    private var pendingLowGPUExecution: Double = 0
-    private var pendingLowCPUDuration: Double = 0
-    private var pendingFastLowGPUWait: Double = 0
-    private var pendingFastLowGPUExecution: Double = 0
-    private var pendingInpaintGPUWait: Double = 0
-    private var pendingInpaintGPUExecution: Double = 0
+    var cachedLow: [(source: CVReadOnlyPixelBuffer, low: CVReadOnlyPixelBuffer)] = []
+    var cachedFastLow: [(source: CVReadOnlyPixelBuffer, low: CVReadOnlyPixelBuffer)] = []
+    var cachedMotionLow: [(source: CVReadOnlyPixelBuffer, low: CVReadOnlyPixelBuffer)] = []
+    var pendingLowCacheHits = 0
+    var pendingLowCacheMisses = 0
+    var pendingLowGPUWait: Double = 0
+    var pendingLowGPUExecution: Double = 0
+    var pendingLowCPUDuration: Double = 0
+    var pendingFastLowGPUWait: Double = 0
+    var pendingFastLowGPUExecution: Double = 0
+    var pendingInpaintGPUWait: Double = 0
+    var pendingInpaintGPUExecution: Double = 0
     private var pendingForwardShrinkCPU: Double = 0
     private let cachedForwardLow = ForwardLowCache()
     private var lastMotionCurrentBufferID: ObjectIdentifier?
@@ -834,14 +834,14 @@ final class HybridInterpolator {
             mergeDetailNV12Out2x: try pipeline("mergeNV12Out", nv12: true, hasMotion: true, exactTwoX: true))
     }
 
-    private func resolveSourcePool() throws -> PixelBufferPool {
+    func resolveSourcePool() throws -> PixelBufferPool {
         if let existing = sourcePool { return existing }
         let pool = try PixelBufferPool(size: low, format: sourceFormat, requirements: sourceRequirements)
         sourcePool = pool
         return pool
     }
 
-    private func resolveOutputPool(nv12: Bool) throws -> PixelBufferPool {
+    func resolveOutputPool(nv12: Bool) throws -> PixelBufferPool {
         if nv12 {
             if let existing = outputNV12Pool { return existing }
             let pool = try PixelBufferPool(size: input, format: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
@@ -854,7 +854,7 @@ final class HybridInterpolator {
         return pool
     }
 
-    private func resolveMotionDetailTexture() -> (any MTLTexture)? {
+    func resolveMotionDetailTexture() -> (any MTLTexture)? {
         guard detailMode.usesMotion else { return nil }
         if let existing = motionDetailTexture { return existing }
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
@@ -866,7 +866,7 @@ final class HybridInterpolator {
         return created
     }
 
-    private func resolveMotionAnchorTexture() -> (any MTLTexture)? {
+    func resolveMotionAnchorTexture() -> (any MTLTexture)? {
         if let existing = motionAnchorTexture { return existing }
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .rgba8Unorm, width: selectSize.width, height: selectSize.height, mipmapped: false)
@@ -877,7 +877,7 @@ final class HybridInterpolator {
         return created
     }
 
-    private func resolveMotionAnchorScratchTexture() -> (any MTLTexture)? {
+    func resolveMotionAnchorScratchTexture() -> (any MTLTexture)? {
         if let existing = motionAnchorScratchTexture { return existing }
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .r8Unorm, width: selectSize.width, height: selectSize.height, mipmapped: false)
@@ -903,7 +903,7 @@ final class HybridInterpolator {
         return compiled
     }
 
-    private func encodeSelectMotionPass(
+    func encodeSelectMotionPass(
         encoder: any MTLComputeCommandEncoder,
         lowA: (luma: any MTLTexture, chroma: any MTLTexture),
         lowB: (luma: any MTLTexture, chroma: any MTLTexture),
@@ -1096,691 +1096,6 @@ final class HybridInterpolator {
         }
     }
 
-    private func resolveHUDPersistTextures() -> (read: any MTLTexture, write: any MTLTexture)? {
-        if hudPersistTextures.count < 2 {
-            let desc = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .rgba8Unorm, width: selectSize.width, height: selectSize.height, mipmapped: false)
-            desc.storageMode = .private
-            desc.usage = [.shaderRead, .shaderWrite]
-            guard let t0 = device.makeTexture(descriptor: desc), let t1 = device.makeTexture(descriptor: desc) else {
-                return nil
-            }
-            hudPersistTextures = [t0, t1]
-            hudPersistReadIndex = 0
-            hudPersistNeedsClear = true
-        }
-        return (hudPersistTextures[hudPersistReadIndex], hudPersistTextures[1 - hudPersistReadIndex])
-    }
-
-    private func resolveHUDInpaintPyramid(for target: VideoSize) -> HUDInpaintPyramid? {
-        if let existing = hudInpaintPyramids[target] { return existing }
-        // Starts directly at half-res L1 (w/2 x h/2) down to L6 (w/64 x h/64), eliminating full-res
-        // L0 rgba8Unorm allocation and cutting VRAM traffic by 4.5x!
-        let dims: [(Int, Int)] = [
-            (max(2, target.width / 2), max(2, target.height / 2)),
-            (max(2, target.width / 4), max(2, target.height / 4)),
-            (max(2, target.width / 8), max(2, target.height / 8)),
-            (max(2, target.width / 16), max(2, target.height / 16)),
-            (max(2, target.width / 32), max(2, target.height / 32)),
-            (max(2, target.width / 64), max(2, target.height / 64)),
-        ]
-        func makePriv(_ fmt: MTLPixelFormat, _ w: Int, _ h: Int) -> (any MTLTexture)? {
-            let desc = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: fmt, width: w, height: h, mipmapped: false)
-            desc.storageMode = .private
-            desc.usage = [.shaderRead, .shaderWrite]
-            return device.makeTexture(descriptor: desc)
-        }
-        let zw = max(2, (target.width + 3) / 4)
-        let zh = max(2, (target.height + 3) / 4)
-        guard let opqZoneRaw = makePriv(.r8Unorm, zw, zh),
-            let opqZoneSeed = makePriv(.r8Unorm, zw, zh),
-            let opqZoneFinal = makePriv(.r8Unorm, zw, zh),
-            let gradZoneRaw = makePriv(.rgba8Unorm, zw, zh),
-            let maskRaw = makePriv(.r8Unorm, target.width, target.height),
-            let maskDil = makePriv(.r8Unorm, target.width, target.height)
-        else { return nil }
-        var pA: [any MTLTexture] = []
-        var pB: [any MTLTexture] = []
-        for (w, h) in dims {
-            guard let a = makePriv(.rgba8Unorm, w, h), let b = makePriv(.rgba8Unorm, w, h) else { return nil }
-            pA.append(a)
-            pB.append(b)
-        }
-        var uA: [any MTLTexture] = []
-        var uB: [any MTLTexture] = []
-        for (w, h) in dims.dropLast() {
-            guard let a = makePriv(.rgba8Unorm, w, h), let b = makePriv(.rgba8Unorm, w, h) else { return nil }
-            uA.append(a)
-            uB.append(b)
-        }
-        let created = HUDInpaintPyramid(
-            size: target, opqZoneRaw: opqZoneRaw, opqZoneSeed: opqZoneSeed,
-            opqZoneFinal: opqZoneFinal, gradZoneRaw: gradZoneRaw,
-            maskRaw: maskRaw, maskDil: maskDil,
-            pyrA: pA, pyrB: pB, pushA: uA, pushB: uB)
-        hudInpaintPyramids[target] = created
-        return created
-    }
-
-    private func resolveCleanSourcePool(for target: VideoSize) -> PixelBufferPool? {
-        if target == Self.adaptiveFlowScaleSize {
-            return fastCleanSourcePool
-        }
-        if target == low {
-            if let existing = lowCleanSourcePool { return existing }
-            let created = try? PixelBufferPool(size: low, format: sourceFormat, requirements: sourceRequirements)
-            lowCleanSourcePool = created
-            return created
-        }
-        return nil
-    }
-
-    struct BatchedFastLowPairResult {
-        let previousLow1080: CVReadOnlyPixelBuffer
-        let currentLow1080: CVReadOnlyPixelBuffer
-        let fastPrevious: CVReadOnlyPixelBuffer
-        let fastCurrent: CVReadOnlyPixelBuffer
-        let vtPrevious: CVReadOnlyPixelBuffer
-        let vtCurrent: CVReadOnlyPixelBuffer
-        let preVTHUDInpaintApplied: Bool
-        let commandBufferCount: Int
-    }
-
-    /// Encodes all 19 Pre-VT HUD inpaint compute dispatches into a serial compute encoder. Shared identically
-    /// between standalone `inpaintLowPair` and batched `prepareFastLowPairBatched` for bit-exact parity.
-    private func encodeHUDInpaintPair(
-        into encoder: any MTLComputeCommandEncoder,
-        persistTex: any MTLTexture,
-        lowALuma: any MTLTexture, lowAChroma: any MTLTexture,
-        lowBLuma: any MTLTexture, lowBChroma: any MTLTexture,
-        refALuma: any MTLTexture, refAChroma: any MTLTexture,
-        refBLuma: any MTLTexture, refBChroma: any MTLTexture,
-        target: VideoSize, pyramid: HUDInpaintPyramid,
-        minAge activeMinAge: UInt32, dilateRadius: Int32,
-        outAY: any MTLTexture, outAC: any MTLTexture,
-        outBY: any MTLTexture, outBC: any MTLTexture
-    ) {
-        let half = VideoSize(width: target.width / 2, height: target.height / 2)
-        let tg = MTLSize(width: 16, height: 16, depth: 1)
-        var minAge: UInt32 = activeMinAge
-        let zoneGrid = MTLSize(width: pyramid.opqZoneRaw.width, height: pyramid.opqZoneRaw.height, depth: 1)
-        let fullGrid = MTLSize(width: target.width, height: target.height, depth: 1)
-        let zoneGroups = MTLSize(
-            width: (zoneGrid.width + 15) / 16, height: (zoneGrid.height + 15) / 16, depth: 1)
-        let fullGroups = MTLSize(
-            width: (fullGrid.width + 15) / 16, height: (fullGrid.height + 15) / 16, depth: 1)
-        var lowSize = SIMD2<UInt32>(UInt32(target.width), UInt32(target.height))
-        encoder.setComputePipelineState(pipelines.poolOpqZoneRaw4x)
-        encoder.setTexture(persistTex, index: 0)
-        encoder.setTexture(pyramid.opqZoneRaw, index: 1)
-        encoder.setBytes(&minAge, length: MemoryLayout<UInt32>.stride, index: 0)
-        encoder.setBytes(&lowSize, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 1)
-        encoder.dispatchThreads(zoneGrid, threadsPerThreadgroup: tg)
-
-        encoder.setComputePipelineState(pipelines.poolGradZoneSparseTG4x)
-        encoder.setTexture(pyramid.opqZoneRaw, index: 0)
-        encoder.setTexture(lowALuma, index: 1)
-        encoder.setTexture(lowAChroma, index: 2)
-        encoder.setTexture(lowBLuma, index: 3)
-        encoder.setTexture(lowBChroma, index: 4)
-        encoder.setTexture(pyramid.gradZoneRaw, index: 5)
-        encoder.dispatchThreadgroups(zoneGroups, threadsPerThreadgroup: tg)
-
-        encoder.setComputePipelineState(pipelines.gateOpqSeedsTG)
-        encoder.setTexture(pyramid.gradZoneRaw, index: 0)
-        encoder.setTexture(pyramid.opqZoneRaw, index: 1)
-        encoder.setTexture(pyramid.opqZoneSeed, index: 2)
-        encoder.dispatchThreadgroups(zoneGroups, threadsPerThreadgroup: tg)
-
-        var zoneRadius: Int32 = 2
-        encoder.setComputePipelineState(pipelines.dilateMask2DTG)
-        encoder.setTexture(pyramid.opqZoneSeed, index: 0)
-        encoder.setTexture(pyramid.opqZoneFinal, index: 1)
-        encoder.setBytes(&zoneRadius, length: MemoryLayout<Int32>.stride, index: 0)
-        encoder.dispatchThreadgroups(zoneGroups, threadsPerThreadgroup: tg)
-
-        encoder.setComputePipelineState(pipelines.buildHUDInpaintMask)
-        encoder.setTexture(refALuma, index: 0)
-        encoder.setTexture(refAChroma, index: 1)
-        encoder.setTexture(refBLuma, index: 2)
-        encoder.setTexture(refBChroma, index: 3)
-        encoder.setTexture(persistTex, index: 4)
-        encoder.setTexture(pyramid.opqZoneFinal, index: 5)
-        encoder.setTexture(pyramid.maskRaw, index: 6)
-        encoder.setBytes(&minAge, length: MemoryLayout<UInt32>.stride, index: 0)
-        encoder.dispatchThreads(fullGrid, threadsPerThreadgroup: tg)
-
-        var maskRadius = min(max(dilateRadius, 0), 3)
-        encoder.setComputePipelineState(pipelines.dilateMask2DSparseTG)
-        encoder.setTexture(pyramid.maskRaw, index: 0)
-        encoder.setTexture(pyramid.opqZoneFinal, index: 1)
-        encoder.setTexture(pyramid.maskDil, index: 2)
-        encoder.setBytes(&maskRadius, length: MemoryLayout<Int32>.stride, index: 0)
-        encoder.dispatchThreadgroups(fullGroups, threadsPerThreadgroup: tg)
-
-        let halfGrid = MTLSize(width: half.width, height: half.height, depth: 1)
-        encoder.setComputePipelineState(pipelines.seedHUDInpaintL1)
-        encoder.setTexture(lowALuma, index: 0)
-        encoder.setTexture(lowAChroma, index: 1)
-        encoder.setTexture(lowBLuma, index: 2)
-        encoder.setTexture(lowBChroma, index: 3)
-        encoder.setTexture(pyramid.maskDil, index: 4)
-        encoder.setTexture(pyramid.pyrA[0], index: 5)
-        encoder.setTexture(pyramid.pyrB[0], index: 6)
-        encoder.dispatchThreads(halfGrid, threadsPerThreadgroup: tg)
-
-        encoder.setComputePipelineState(pipelines.pullPushDownPair)
-        for lvl in 0..<(pyramid.pyrA.count - 1) {
-            let cw = pyramid.pyrA[lvl + 1].width
-            let ch = pyramid.pyrA[lvl + 1].height
-            let grid = MTLSize(width: cw, height: ch, depth: 1)
-            encoder.setTexture(pyramid.pyrA[lvl], index: 0)
-            encoder.setTexture(pyramid.pyrA[lvl + 1], index: 1)
-            encoder.setTexture(pyramid.pyrB[lvl], index: 2)
-            encoder.setTexture(pyramid.pyrB[lvl + 1], index: 3)
-            encoder.dispatchThreads(grid, threadsPerThreadgroup: tg)
-        }
-        encoder.setComputePipelineState(pipelines.pullPushUpPair)
-        for idx in stride(from: pyramid.pushA.count - 1, through: 0, by: -1) {
-            let coarseA = (idx == pyramid.pushA.count - 1) ? pyramid.pyrA[idx + 1] : pyramid.pushA[idx + 1]
-            let coarseB = (idx == pyramid.pushB.count - 1) ? pyramid.pyrB[idx + 1] : pyramid.pushB[idx + 1]
-            let grid = MTLSize(width: pyramid.pyrA[idx].width, height: pyramid.pyrA[idx].height, depth: 1)
-            encoder.setTexture(pyramid.pyrA[idx], index: 0)
-            encoder.setTexture(coarseA, index: 1)
-            encoder.setTexture(pyramid.pushA[idx], index: 2)
-            encoder.setTexture(pyramid.pyrB[idx], index: 3)
-            encoder.setTexture(coarseB, index: 4)
-            encoder.setTexture(pyramid.pushB[idx], index: 5)
-            encoder.dispatchThreads(grid, threadsPerThreadgroup: tg)
-        }
-        encoder.setComputePipelineState(pipelines.finalizeHUDInpaintPair)
-        encoder.setTexture(lowALuma, index: 0)
-        encoder.setTexture(lowAChroma, index: 1)
-        encoder.setTexture(lowBLuma, index: 2)
-        encoder.setTexture(lowBChroma, index: 3)
-        encoder.setTexture(pyramid.maskDil, index: 4)
-        encoder.setTexture(pyramid.pushA[0], index: 5)
-        encoder.setTexture(pyramid.pushB[0], index: 6)
-        encoder.setTexture(outAY, index: 7)
-        encoder.setTexture(outAC, index: 8)
-        encoder.setTexture(outBY, index: 9)
-        encoder.setTexture(outBC, index: 10)
-        encoder.dispatchThreads(halfGrid, threadsPerThreadgroup: tg)
-    }
-
-    /// Single-command-buffer Pre-VT preparation for fast-pan (`720p`) pairs (enabled by default; opt out via
-    /// `PLAYGLIDE_PREVT_BATCH_CMD=0`): batches uncached `4K -> 1056p` shrink (when `existing*Low` are nil and GPU
-    /// shrink applies), uncached `1056p -> 720p` shrink, and HUD Pull-Push inpainting into one serial
-    /// `MTLCommandBuffer` and one `waitUntilCompleted()`. Publishes caches only after GPU completion and returns nil
-    /// on any fallback path.
-    func prepareFastLowPairBatched(
-        previous: VideoFrame, current: VideoFrame,
-        existingPreviousLow: CVReadOnlyPixelBuffer? = nil,
-        existingCurrentLow: CVReadOnlyPixelBuffer? = nil
-    ) -> BatchedFastLowPairResult? {
-        guard isPreVTBatchCommandEnabled, let fastSourcePool else { return nil }
-        let fastTarget = Self.adaptiveFlowScaleSize
-        let lowHalf = VideoSize(width: low.width / 2, height: low.height / 2)
-        let fastHalf = VideoSize(width: fastTarget.width / 2, height: fastTarget.height / 2)
-        let tg = MTLSize(width: 16, height: 16, depth: 1)
-        let canBatchGPUPrimaryLow =
-            input != low && motionSourcePool == nil
-            && !(usesCPUDownscale && input.width == low.width * 2 && input.height == low.height * 2)
-
-        var retained: [Any] = []
-
-        // 1. Resolve primary low1080 buffers (either already prepared, cached, or queued for GPU shrink).
-        func resolveLow(_ frame: VideoFrame, existing: CVReadOnlyPixelBuffer?) -> (
-            ready: CVReadOnlyPixelBuffer?, mutable: ExclusiveMutableBuffer?,
-            tex: (luma: any MTLTexture, chroma: any MTLTexture),
-            gpuSrc: (source: Source, chroma: any MTLTexture)?,
-            cacheHit: Bool, cacheMiss: Bool
-        )? {
-            if let existing {
-                guard let mapped = try? planes(existing, size: low) else { return nil }
-                retained.append(mapped)
-                return (existing, nil, (mapped.luma, mapped.chroma), nil, false, false)
-            }
-            if let hit = cachedLow.first(where: { $0.source === frame.pixelBuffer }) {
-                guard let mapped = try? planes(hit.low, size: low) else { return nil }
-                retained.append(mapped)
-                return (hit.low, nil, (mapped.luma, mapped.chroma), nil, true, false)
-            }
-            if canReuseIdentitySource(frame.pixelBuffer) {
-                guard let mapped = try? planes(frame.pixelBuffer, size: low) else { return nil }
-                retained.append(mapped)
-                return (frame.pixelBuffer, nil, (mapped.luma, mapped.chroma), nil, true, false)
-            }
-            guard canBatchGPUPrimaryLow,
-                let source = try? reference(frame), let chroma = source.chroma,
-                let pool = try? resolveSourcePool(),
-                let output = try? pool.makeMutable()
-            else { return nil }
-            var mappedViews: (CVMetalTexture, CVMetalTexture, any MTLTexture, any MTLTexture)?
-            output.withUnsafeBuffer { dest in
-                PixelConverter.attach709(to: dest)
-                if let yView = try? texture(
-                    dest, format: .r8Unorm, size: low, usage: [.shaderRead, .shaderWrite]),
-                    let cView = try? texture(
-                        dest, format: .rg8Unorm, size: lowHalf, plane: 1, usage: [.shaderRead, .shaderWrite]),
-                    let yTex = CVMetalTextureGetTexture(yView),
-                    let cTex = CVMetalTextureGetTexture(cView)
-                {
-                    mappedViews = (yView, cView, yTex, cTex)
-                }
-            }
-            guard let mappedViews else { return nil }
-            let boxed = ExclusiveMutableBuffer(output)
-            retained.append(source)
-            retained.append(boxed)
-            retained.append(mappedViews.0)
-            retained.append(mappedViews.1)
-            return (nil, boxed, (mappedViews.2, mappedViews.3), (source, chroma), false, true)
-        }
-
-        guard let lowP = resolveLow(previous, existing: existingPreviousLow),
-            let lowC = resolveLow(current, existing: existingCurrentLow)
-        else { return nil }
-        let readyLowPrev = lowP.ready
-        let mutLowPrev = lowP.mutable
-        let lowPrevTex = lowP.tex
-        let lowPrevSource = lowP.gpuSrc
-        let readyLowCurr = lowC.ready
-        let mutLowCurr = lowC.mutable
-        let lowCurrTex = lowC.tex
-        let lowCurrSource = lowC.gpuSrc
-
-        // 2. Resolve fastLow720 buffers (either cached or queued for GPU shrink from low1080).
-        func resolveFast(_ frame: VideoFrame) -> (
-            ready: CVReadOnlyPixelBuffer?, mutable: ExclusiveMutableBuffer?,
-            tex: (luma: any MTLTexture, chroma: any MTLTexture), needsShrink: Bool
-        )? {
-            if let hit = cachedFastLow.first(where: { $0.source === frame.pixelBuffer }) {
-                guard let mapped = try? planes(hit.low, size: fastTarget) else { return nil }
-                retained.append(mapped)
-                return (hit.low, nil, (mapped.luma, mapped.chroma), false)
-            }
-            guard let output = try? fastSourcePool.makeMutable() else { return nil }
-            var mappedViews: (CVMetalTexture, CVMetalTexture, any MTLTexture, any MTLTexture)?
-            output.withUnsafeBuffer { dest in
-                PixelConverter.attach709(to: dest)
-                if let yView = try? texture(
-                    dest, format: .r8Unorm, size: fastTarget, usage: [.shaderRead, .shaderWrite]),
-                    let cView = try? texture(
-                        dest, format: .rg8Unorm, size: fastHalf, plane: 1, usage: [.shaderRead, .shaderWrite]),
-                    let yTex = CVMetalTextureGetTexture(yView),
-                    let cTex = CVMetalTextureGetTexture(cView)
-                {
-                    mappedViews = (yView, cView, yTex, cTex)
-                }
-            }
-            guard let mappedViews else { return nil }
-            let boxed = ExclusiveMutableBuffer(output)
-            retained.append(boxed)
-            retained.append(mappedViews.0)
-            retained.append(mappedViews.1)
-            return (nil, boxed, (mappedViews.2, mappedViews.3), true)
-        }
-
-        guard let fastP = resolveFast(previous), let fastC = resolveFast(current) else { return nil }
-        let readyFastPrev = fastP.ready
-        let mutFastPrev = fastP.mutable
-        let fastPrevTex = fastP.tex
-        let needsFastPrevShrink = fastP.needsShrink
-        let readyFastCurr = fastC.ready
-        let mutFastCurr = fastC.mutable
-        let fastCurrTex = fastC.tex
-        let needsFastCurrShrink = fastC.needsShrink
-
-        // 3. Determine whether Pre-VT HUD inpainting runs on this 720p pair.
-        let activeMinAge = hudPersistMinAgeOverride ?? Self.hudPersistMinAge
-        var mutCleanPrev: ExclusiveMutableBuffer?
-        var mutCleanCurr: ExclusiveMutableBuffer?
-        var cleanTex: (ay: any MTLTexture, ac: any MTLTexture, by: any MTLTexture, bc: any MTLTexture)?
-        var activePyramid: HUDInpaintPyramid?
-        var activePersistTex: (any MTLTexture)?
-        let wantsInpaint =
-            (preVTHUDInpaintOverride ?? Self.preVTHUDInpaintEnabled)
-            && hudPersistMovingFrames >= Int(activeMinAge)
-            && !hudPersistNeedsClear
-            && hudPersistTextures.count == 2
-        if wantsInpaint,
-            let cleanPool = resolveCleanSourcePool(for: fastTarget),
-            let pyramid = resolveHUDInpaintPyramid(for: fastTarget),
-            let outA = try? cleanPool.makeMutable(),
-            let outB = try? cleanPool.makeMutable()
-        {
-            var mappedClean:
-                (
-                    CVMetalTexture, CVMetalTexture, CVMetalTexture, CVMetalTexture,
-                    any MTLTexture, any MTLTexture, any MTLTexture, any MTLTexture
-                )?
-            outA.withUnsafeBuffer { destA in
-                outB.withUnsafeBuffer { destB in
-                    PixelConverter.attach709(to: destA)
-                    PixelConverter.attach709(to: destB)
-                    if let cAYView = try? texture(destA, format: .r8Unorm, size: fastTarget, usage: .shaderWrite),
-                        let cACView = try? texture(
-                            destA, format: .rg8Unorm, size: fastHalf, plane: 1, usage: .shaderWrite),
-                        let cBYView = try? texture(destB, format: .r8Unorm, size: fastTarget, usage: .shaderWrite),
-                        let cBCView = try? texture(
-                            destB, format: .rg8Unorm, size: fastHalf, plane: 1, usage: .shaderWrite),
-                        let cAY = CVMetalTextureGetTexture(cAYView),
-                        let cAC = CVMetalTextureGetTexture(cACView),
-                        let cBY = CVMetalTextureGetTexture(cBYView),
-                        let cBC = CVMetalTextureGetTexture(cBCView)
-                    {
-                        mappedClean = (cAYView, cACView, cBYView, cBCView, cAY, cAC, cBY, cBC)
-                    }
-                }
-            }
-            if let mappedClean {
-                let boxedA = ExclusiveMutableBuffer(outA)
-                let boxedB = ExclusiveMutableBuffer(outB)
-                retained.append(boxedA)
-                retained.append(boxedB)
-                retained.append(mappedClean.0)
-                retained.append(mappedClean.1)
-                retained.append(mappedClean.2)
-                retained.append(mappedClean.3)
-                cleanTex = (mappedClean.4, mappedClean.5, mappedClean.6, mappedClean.7)
-                mutCleanPrev = boxedA
-                mutCleanCurr = boxedB
-                activePyramid = pyramid
-                activePersistTex = hudPersistTextures[hudPersistReadIndex]
-            }
-        }
-
-        // 4. Encode all required stages into ONE serial MTLCommandBuffer + ONE waitUntilCompleted().
-        let didPrimaryLow = lowPrevSource != nil || lowCurrSource != nil
-        let didFastLow = needsFastPrevShrink || needsFastCurrShrink
-        let didInpaint = cleanTex != nil && activePyramid != nil && activePersistTex != nil
-        var commandBufferCount = 0
-        if didPrimaryLow || didFastLow || didInpaint {
-            guard let command = queue.makeCommandBuffer(),
-                let encoder = command.makeComputeCommandEncoder()
-            else { return nil }
-            if let lowPrevSource {
-                encoder.setComputePipelineState(shrinkLuma)
-                encoder.setTexture(lowPrevSource.source.image, index: 0)
-                encoder.setTexture(lowPrevTex.luma, index: 1)
-                encoder.dispatchThreads(
-                    MTLSize(width: low.width, height: low.height, depth: 1), threadsPerThreadgroup: tg)
-                encoder.setComputePipelineState(shrinkChroma)
-                encoder.setTexture(lowPrevSource.chroma, index: 0)
-                encoder.setTexture(lowPrevTex.chroma, index: 1)
-                var offset = lowPrevSource.source.offset
-                encoder.setBytes(&offset, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
-                encoder.dispatchThreads(
-                    MTLSize(width: lowHalf.width, height: lowHalf.height, depth: 1), threadsPerThreadgroup: tg)
-            }
-            if let lowCurrSource {
-                encoder.setComputePipelineState(shrinkLuma)
-                encoder.setTexture(lowCurrSource.source.image, index: 0)
-                encoder.setTexture(lowCurrTex.luma, index: 1)
-                encoder.dispatchThreads(
-                    MTLSize(width: low.width, height: low.height, depth: 1), threadsPerThreadgroup: tg)
-                encoder.setComputePipelineState(shrinkChroma)
-                encoder.setTexture(lowCurrSource.chroma, index: 0)
-                encoder.setTexture(lowCurrTex.chroma, index: 1)
-                var offset = lowCurrSource.source.offset
-                encoder.setBytes(&offset, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
-                encoder.dispatchThreads(
-                    MTLSize(width: lowHalf.width, height: lowHalf.height, depth: 1), threadsPerThreadgroup: tg)
-            }
-            var zeroOffset = SIMD2<Float>.zero
-            if needsFastPrevShrink {
-                encoder.setComputePipelineState(shrinkLuma)
-                encoder.setTexture(lowPrevTex.luma, index: 0)
-                encoder.setTexture(fastPrevTex.luma, index: 1)
-                encoder.dispatchThreads(
-                    MTLSize(width: fastTarget.width, height: fastTarget.height, depth: 1), threadsPerThreadgroup: tg)
-                encoder.setComputePipelineState(shrinkChroma)
-                encoder.setTexture(lowPrevTex.chroma, index: 0)
-                encoder.setTexture(fastPrevTex.chroma, index: 1)
-                encoder.setBytes(&zeroOffset, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
-                encoder.dispatchThreads(
-                    MTLSize(width: fastHalf.width, height: fastHalf.height, depth: 1), threadsPerThreadgroup: tg)
-            }
-            if needsFastCurrShrink {
-                encoder.setComputePipelineState(shrinkLuma)
-                encoder.setTexture(lowCurrTex.luma, index: 0)
-                encoder.setTexture(fastCurrTex.luma, index: 1)
-                encoder.dispatchThreads(
-                    MTLSize(width: fastTarget.width, height: fastTarget.height, depth: 1), threadsPerThreadgroup: tg)
-                encoder.setComputePipelineState(shrinkChroma)
-                encoder.setTexture(lowCurrTex.chroma, index: 0)
-                encoder.setTexture(fastCurrTex.chroma, index: 1)
-                encoder.setBytes(&zeroOffset, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
-                encoder.dispatchThreads(
-                    MTLSize(width: fastHalf.width, height: fastHalf.height, depth: 1), threadsPerThreadgroup: tg)
-            }
-            if let cleanTex, let activePyramid, let activePersistTex {
-                let useLow1080Ref = activePersistTex.width > fastTarget.width
-                let refA = useLow1080Ref ? lowPrevTex : fastPrevTex
-                let refB = useLow1080Ref ? lowCurrTex : fastCurrTex
-                encodeHUDInpaintPair(
-                    into: encoder, persistTex: activePersistTex,
-                    lowALuma: fastPrevTex.luma, lowAChroma: fastPrevTex.chroma,
-                    lowBLuma: fastCurrTex.luma, lowBChroma: fastCurrTex.chroma,
-                    refALuma: refA.luma, refAChroma: refA.chroma,
-                    refBLuma: refB.luma, refBChroma: refB.chroma,
-                    target: fastTarget, pyramid: activePyramid,
-                    minAge: activeMinAge, dilateRadius: 2,
-                    outAY: cleanTex.ay, outAC: cleanTex.ac,
-                    outBY: cleanTex.by, outBC: cleanTex.bc)
-            }
-            encoder.endEncoding()
-            let waitStarted = mediaHostTime()
-            withExtendedLifetime(retained) {
-                command.commit()
-                command.waitUntilCompleted()
-            }
-            let waitDuration = max(0, mediaHostTime() - waitStarted)
-            let execDuration = command.gpuEndTime > command.gpuStartTime ? command.gpuEndTime - command.gpuStartTime : 0
-            // Attribute the single combined GPU wait/exec to the final batched stage so preVT_sum never double-counts.
-            if didInpaint {
-                pendingInpaintGPUWait += waitDuration
-                pendingInpaintGPUExecution += execDuration
-            } else if didFastLow {
-                pendingFastLowGPUWait += waitDuration
-                pendingFastLowGPUExecution += execDuration
-            } else {
-                pendingLowGPUWait += waitDuration
-                pendingLowGPUExecution += execDuration
-            }
-            flushTextureCacheIfDue()
-            guard command.status == .completed else { return nil }
-            commandBufferCount = 1
-        }
-
-        // 5. Publish outputs & caches atomically ONLY after GPU completion.
-        if lowP.cacheHit { pendingLowCacheHits += 1 }
-        if lowP.cacheMiss { pendingLowCacheMisses += 1 }
-        if lowC.cacheHit { pendingLowCacheHits += 1 }
-        if lowC.cacheMiss { pendingLowCacheMisses += 1 }
-        let finalLowPrev: CVReadOnlyPixelBuffer
-        if let mut = mutLowPrev?.take() {
-            let ro = CVReadOnlyPixelBuffer(mut)
-            cachedLow = Array((cachedLow + [(previous.pixelBuffer, ro)]).suffix(2))
-            finalLowPrev = ro
-        } else if let readyLowPrev {
-            if existingPreviousLow == nil && !cachedLow.contains(where: { $0.source === previous.pixelBuffer }) {
-                cachedLow = Array((cachedLow + [(previous.pixelBuffer, readyLowPrev)]).suffix(2))
-            }
-            finalLowPrev = readyLowPrev
-        } else {
-            return nil
-        }
-
-        let finalLowCurr: CVReadOnlyPixelBuffer
-        if let mut = mutLowCurr?.take() {
-            let ro = CVReadOnlyPixelBuffer(mut)
-            cachedLow = Array((cachedLow + [(current.pixelBuffer, ro)]).suffix(2))
-            finalLowCurr = ro
-        } else if let readyLowCurr {
-            if existingCurrentLow == nil && !cachedLow.contains(where: { $0.source === current.pixelBuffer }) {
-                cachedLow = Array((cachedLow + [(current.pixelBuffer, readyLowCurr)]).suffix(2))
-            }
-            finalLowCurr = readyLowCurr
-        } else {
-            return nil
-        }
-
-        let finalFastPrev: CVReadOnlyPixelBuffer
-        if let mut = mutFastPrev?.take() {
-            let ro = CVReadOnlyPixelBuffer(mut)
-            cachedFastLow = Array((cachedFastLow + [(previous.pixelBuffer, ro)]).suffix(2))
-            finalFastPrev = ro
-        } else if let readyFastPrev {
-            finalFastPrev = readyFastPrev
-        } else {
-            return nil
-        }
-
-        let finalFastCurr: CVReadOnlyPixelBuffer
-        if let mut = mutFastCurr?.take() {
-            let ro = CVReadOnlyPixelBuffer(mut)
-            cachedFastLow = Array((cachedFastLow + [(current.pixelBuffer, ro)]).suffix(2))
-            finalFastCurr = ro
-        } else if let readyFastCurr {
-            finalFastCurr = readyFastCurr
-        } else {
-            return nil
-        }
-
-        let vtPrev: CVReadOnlyPixelBuffer
-        let vtCurr: CVReadOnlyPixelBuffer
-        let inpaintApplied: Bool
-        if let cleanA = mutCleanPrev?.take(), let cleanB = mutCleanCurr?.take(), let activePyramid {
-            let roA = CVReadOnlyPixelBuffer(cleanA)
-            let roB = CVReadOnlyPixelBuffer(cleanB)
-            let pairIDs = (ObjectIdentifier(finalLowPrev), ObjectIdentifier(finalLowCurr))
-            lastPreVTCleanPair = ActivePreVTCleanPair(
-                pairIDs: pairIDs, previous: roA, current: roB,
-                dilatedMask: activePyramid.maskDil, size: fastTarget)
-            vtPrev = roA
-            vtCurr = roB
-            inpaintApplied = true
-        } else {
-            vtPrev = finalFastPrev
-            vtCurr = finalFastCurr
-            inpaintApplied = false
-        }
-
-        return BatchedFastLowPairResult(
-            previousLow1080: finalLowPrev, currentLow1080: finalLowCurr,
-            fastPrevious: finalFastPrev, fastCurrent: finalFastCurr,
-            vtPrevious: vtPrev, vtCurrent: vtCurr,
-            preVTHUDInpaintApplied: inpaintApplied, commandBufferCount: commandBufferCount)
-    }
-
-    /// Removes multi-frame persistent opaque and semi-transparent HUD overlays from `720p` or `1056p`
-    /// panning VT inputs using Canny-hysteresis Dekel persistent gradients and a 7-level premultiplied
-    /// Metal Pull-Push pyramid (Burt & Adelson 1983 / Kraus & Strengert 2007 / Dekel et al. CVPR 2017)
-    /// so Apple VT interpolates unobstructed world motion before native 4K HUD + Porter-Duff compositing.
-    func inpaintLowPair(
-        previousLow: CVReadOnlyPixelBuffer, currentLow: CVReadOnlyPixelBuffer, size target: VideoSize,
-        selectPairIDs: (ObjectIdentifier, ObjectIdentifier)? = nil,
-        persistReferencePrevious: CVReadOnlyPixelBuffer? = nil,
-        persistReferenceCurrent: CVReadOnlyPixelBuffer? = nil
-    ) -> (previous: CVReadOnlyPixelBuffer, current: CVReadOnlyPixelBuffer)? {
-        let activeMinAge = hudPersistMinAgeOverride ?? Self.hudPersistMinAge
-        guard preVTHUDInpaintOverride ?? Self.preVTHUDInpaintEnabled,
-            hudPersistMovingFrames >= Int(activeMinAge),
-            !hudPersistNeedsClear,
-            hudPersistTextures.count == 2,
-            let cleanPool = resolveCleanSourcePool(for: target),
-            let pyramid = resolveHUDInpaintPyramid(for: target)
-        else { return nil }
-        let half = VideoSize(width: target.width / 2, height: target.height / 2)
-        guard let lowA = try? planes(previousLow, size: target),
-            let lowB = try? planes(currentLow, size: target),
-            let outA = try? cleanPool.makeMutable(),
-            let outB = try? cleanPool.makeMutable()
-        else { return nil }
-        let persistTex = hudPersistTextures[hudPersistReadIndex]
-        let persistSize = VideoSize(width: persistTex.width, height: persistTex.height)
-        let refPlanesA: Planes?
-        let refPlanesB: Planes?
-        if let refPrev = persistReferencePrevious, let refCurr = persistReferenceCurrent,
-            persistSize.width > target.width,
-            let mappedA = try? planes(refPrev, size: persistSize),
-            let mappedB = try? planes(refCurr, size: persistSize)
-        {
-            refPlanesA = mappedA
-            refPlanesB = mappedB
-        } else {
-            refPlanesA = nil
-            refPlanesB = nil
-        }
-        let dilateRadius: Int32 = target.width <= Self.adaptiveFlowScaleSize.width ? 2 : 3
-        var succeeded = false
-        outA.withUnsafeBuffer { destA in
-            outB.withUnsafeBuffer { destB in
-                PixelConverter.attach709(to: destA)
-                PixelConverter.attach709(to: destB)
-                guard let cAYView = try? texture(destA, format: .r8Unorm, size: target, usage: .shaderWrite),
-                    let cACView = try? texture(destA, format: .rg8Unorm, size: half, plane: 1, usage: .shaderWrite),
-                    let cBYView = try? texture(destB, format: .r8Unorm, size: target, usage: .shaderWrite),
-                    let cBCView = try? texture(destB, format: .rg8Unorm, size: half, plane: 1, usage: .shaderWrite),
-                    let cAY = CVMetalTextureGetTexture(cAYView),
-                    let cAC = CVMetalTextureGetTexture(cACView),
-                    let cBY = CVMetalTextureGetTexture(cBYView),
-                    let cBC = CVMetalTextureGetTexture(cBCView),
-                    let command = queue.makeCommandBuffer(),
-                    let encoder = command.makeComputeCommandEncoder()
-                else { return }
-                let maskRefA = refPlanesA ?? lowA
-                let maskRefB = refPlanesB ?? lowB
-                encodeHUDInpaintPair(
-                    into: encoder, persistTex: persistTex,
-                    lowALuma: lowA.luma, lowAChroma: lowA.chroma,
-                    lowBLuma: lowB.luma, lowBChroma: lowB.chroma,
-                    refALuma: maskRefA.luma, refAChroma: maskRefA.chroma,
-                    refBLuma: maskRefB.luma, refBChroma: maskRefB.chroma,
-                    target: target, pyramid: pyramid,
-                    minAge: activeMinAge, dilateRadius: dilateRadius,
-                    outAY: cAY, outAC: cAC, outBY: cBY, outBC: cBC)
-                encoder.endEncoding()
-                let waitStarted = mediaHostTime()
-                withExtendedLifetime((lowA, lowB, refPlanesA, refPlanesB, cAYView, cACView, cBYView, cBCView)) {
-                    command.commit()
-                    command.waitUntilCompleted()
-                }
-                pendingInpaintGPUWait += max(0, mediaHostTime() - waitStarted)
-                if command.gpuEndTime > command.gpuStartTime {
-                    pendingInpaintGPUExecution += command.gpuEndTime - command.gpuStartTime
-                }
-                succeeded = command.status == .completed
-            }
-        }
-        guard succeeded else { return nil }
-        let readOnlyA = CVReadOnlyPixelBuffer(outA)
-        let readOnlyB = CVReadOnlyPixelBuffer(outB)
-        if let pairIDs = selectPairIDs {
-            lastPreVTCleanPair = ActivePreVTCleanPair(
-                pairIDs: pairIDs, previous: readOnlyA, current: readOnlyB,
-                dilatedMask: pyramid.maskDil, size: target)
-        }
-        return (readOnlyA, readOnlyB)
-    }
-
-    func inpaintFastLowPair(
-        previousLow: CVReadOnlyPixelBuffer, currentLow: CVReadOnlyPixelBuffer,
-        selectPairIDs: (ObjectIdentifier, ObjectIdentifier)? = nil,
-        persistReferencePrevious: CVReadOnlyPixelBuffer? = nil,
-        persistReferenceCurrent: CVReadOnlyPixelBuffer? = nil
-    ) -> (previous: CVReadOnlyPixelBuffer, current: CVReadOnlyPixelBuffer)? {
-        inpaintLowPair(
-            previousLow: previousLow, currentLow: currentLow,
-            size: Self.adaptiveFlowScaleSize, selectPairIDs: selectPairIDs,
-            persistReferencePrevious: persistReferencePrevious,
-            persistReferenceCurrent: persistReferenceCurrent)
-    }
-
-    /// Downscales 4K NV12 to 1080p on CPU SIMD for L2 (720p ANE VT + 1080p media-engine motion).
     private func motionLowFrame(_ frame: VideoFrame) throws -> CVReadOnlyPixelBuffer? {
         guard let motionSourcePool else { return nil }
         if let hit = cachedMotionLow.first(where: { $0.source === frame.pixelBuffer }) { return hit.low }
@@ -1815,7 +1130,7 @@ final class HybridInterpolator {
         return low
     }
 
-    private func canReuseIdentitySource(_ buffer: CVReadOnlyPixelBuffer) -> Bool {
+    func canReuseIdentitySource(_ buffer: CVReadOnlyPixelBuffer) -> Bool {
         guard input == low else { return false }
         let alignment = max(1, requiredSourceRowAlignment)
         return buffer.withUnsafeBuffer { pixel in
@@ -2079,7 +1394,7 @@ final class HybridInterpolator {
         return frame
     }
 
-    private final class ExclusiveMutableBuffer: @unchecked Sendable {
+    final class ExclusiveMutableBuffer: @unchecked Sendable {
         var buffer: CVMutablePixelBuffer?
         init(_ buffer: consuming CVMutablePixelBuffer) { self.buffer = consume buffer }
         func take() -> CVMutablePixelBuffer? { buffer.take() }
@@ -2160,7 +1475,7 @@ final class HybridInterpolator {
         return handle
     }
 
-    private final class RetainedMotionInputs: @unchecked Sendable {
+    final class RetainedMotionInputs: @unchecked Sendable {
         let items: [Any]
         init(_ items: [Any]) { self.items = items }
     }
@@ -2168,753 +1483,4 @@ final class HybridInterpolator {
     /// Asynchronously encodes `selectMotion` into a bounded 3-slot private texture pool synced via `MTLSharedEvent`
     /// without blocking the caller or passing `CVMetalTexture` across threads. Returns `nil` if the pool is full
     /// or mapping fails so the preview pass falls back transparently to inline `previewSelectMotion`.
-    func precomputeMotionDetail(
-        previousLow: CVReadOnlyPixelBuffer, currentLow: CVReadOnlyPixelBuffer,
-        midpoint: CVReadOnlyPixelBuffer, phase: Float, motionField: MotionFields,
-        isHDR10PQ: Bool, sharpenStrength: Float? = nil, lowSize: VideoSize? = nil,
-        selectPreviousLow: CVReadOnlyPixelBuffer? = nil, selectCurrentLow: CVReadOnlyPixelBuffer? = nil,
-        selectLowSize: VideoSize? = nil,
-        previousFull: CVReadOnlyPixelBuffer? = nil, currentFull: CVReadOnlyPixelBuffer? = nil,
-        preVTHUDInpaintApplied: Bool = false
-    ) -> PrecomputedMotionDetail? {
-        guard detailMode.usesMotion else { return nil }
-        let activeLow = lowSize ?? low
-        let activeSelectLow = selectLowSize ?? activeLow
-        let selectPrevBuffer = selectPreviousLow ?? previousLow
-        let selectCurrBuffer = selectCurrentLow ?? currentLow
-        if motionDetailPool == nil {
-            motionDetailPool = MotionDetailSlotPool(device: device, selectSize: selectSize)
-        }
-        guard let pool = motionDetailPool else { return nil }
-        guard let lowA = try? planes(selectPrevBuffer, size: activeSelectLow),
-            let lowB = try? planes(selectCurrBuffer, size: activeSelectLow),
-            let lowMid = try? planes(midpoint, size: activeLow)
-        else { return nil }
-        var fullAView: CVMetalTexture?
-        var fullBView: CVMetalTexture?
-        let sampledMid = selectSize != activeLow
-        previousFull?.withUnsafeBuffer { pixel in
-            fullAView = try? texture(pixel, format: .r8Unorm, size: input, plane: 0)
-        }
-        currentFull?.withUnsafeBuffer { pixel in
-            fullBView = try? texture(pixel, format: .r8Unorm, size: input, plane: 0)
-        }
-        let fullATexture = fullAView.flatMap { CVMetalTextureGetTexture($0) } ?? lowA.luma
-        let fullBTexture = fullBView.flatMap { CVMetalTextureGetTexture($0) } ?? lowB.luma
-        var motionView: CVMetalTexture?
-        var forwardMotionView: CVMetalTexture?
-        motionField.backward.withUnsafeBuffer { pixel in
-            guard CVPixelBufferGetPixelFormatType(pixel) == kCVPixelFormatType_TwoComponent16Half else { return }
-            let size = VideoSize(width: CVPixelBufferGetWidth(pixel), height: CVPixelBufferGetHeight(pixel))
-            motionView = try? texture(pixel, format: .rg16Float, size: size)
-        }
-        if let forward = motionField.forward {
-            forward.withUnsafeBuffer { pixel in
-                guard CVPixelBufferGetPixelFormatType(pixel) == kCVPixelFormatType_TwoComponent16Half else { return }
-                let size = VideoSize(width: CVPixelBufferGetWidth(pixel), height: CVPixelBufferGetHeight(pixel))
-                forwardMotionView = try? texture(pixel, format: .rg16Float, size: size)
-            }
-        }
-        guard let motionTexture = motionView.flatMap({ CVMetalTextureGetTexture($0) }) else { return nil }
-        let forwardMotionTexture = forwardMotionView.flatMap { CVMetalTextureGetTexture($0) }
-        let resolvedReferencePQ =
-            hdr10ReferencePQOverride ?? PreviewImageRenderer.hdr10ReferencePQEnabled
-        let hdrBits =
-            isHDR10PQ
-            ? PreviewImageRenderer.hdr10ShaderModeBits(referencePQ: resolvedReferencePQ) : 0
-        let wantsAnchorMap =
-            activeSelectLow == selectSize
-            && selectSize.width == motionTexture.width * 16
-            && selectSize.height == motionTexture.height * 16
-        guard
-            let token = pool.acquire(
-                hasForward: forwardMotionTexture != nil, wantsAnchorMap: wantsAnchorMap,
-                anchorChromaContrast: true)
-        else { return nil }
-        guard let command = queue.makeCommandBuffer(), let select = command.makeComputeCommandEncoder() else {
-            return nil
-        }
-        lastPrecomputedHDRModeBits = hdrBits
-        let motionFlags = hdrBits | (preVTHUDInpaintApplied ? 32768 : 0)
-        var weights = SIMD4<Float>(
-            phase, restoresStaticPixels ? 1 : 0, sharpenStrength ?? detailMode.sharpenStrength,
-            Float(motionSize.width))
-        var motionParams = SIMD4<Float>(
-            1 / Float(motionSize.width), 1 / Float(motionSize.height),
-            Float(motionSize.width) / Float(forwardMotionSize.width),
-            Float(motionFlags))
-        guard
-            let selectRetained = try? encodeSelectMotionPass(
-                encoder: select,
-                lowA: (lowA.luma, lowA.chroma), lowB: (lowB.luma, lowB.chroma),
-                lowMidLuma: lowMid.luma, lowMidChroma: lowMid.chroma, motionTexture: motionTexture,
-                forwardMotionTexture: forwardMotionTexture,
-                fullALuma: fullATexture, fullBLuma: fullBTexture, detailOut: token.texture,
-                activeSelectLow: activeSelectLow, sampledMid: sampledMid,
-                motionFlags: motionFlags, anchorTarget: token.anchorTexture,
-                preVTHUDInpaintApplied: preVTHUDInpaintApplied,
-                selectPairIDs: (ObjectIdentifier(selectPrevBuffer), ObjectIdentifier(selectCurrBuffer)),
-                weights: &weights, motionParams: &motionParams)
-        else {
-            select.endEncoding()
-            return nil
-        }
-        select.endEncoding()
-        command.encodeSignalEvent(token.event, value: token.signalValue)
-        var retainedList: [Any] = [
-            token, selectPrevBuffer, selectCurrBuffer, midpoint, motionField.backward, lowA, lowB, lowMid,
-        ]
-        retainedList.append(contentsOf: selectRetained)
-        if let fullAView { retainedList.append(fullAView) }
-        if let fullBView { retainedList.append(fullBView) }
-        if let previousFull { retainedList.append(previousFull) }
-        if let currentFull { retainedList.append(currentFull) }
-        if let motionView { retainedList.append(motionView) }
-        if let forwardMotionView { retainedList.append(forwardMotionView) }
-        if let forward = motionField.forward { retainedList.append(forward) }
-        let retained = RetainedMotionInputs(retainedList)
-        command.addCompletedHandler { _ in withExtendedLifetime(retained) {} }
-        command.commit()
-        flushTextureCacheIfDue()
-        return token
-    }
-
-    /// Builds a read-only recipe so `PreviewImageRenderer` can execute `selectMotion` and midpoint merge
-    /// directly into the 10-bit preview drawable without an intermediate 4K 420v pass or CPU wait.
-    func makePreviewRecipe(
-        previous: VideoFrame, current: VideoFrame, previousLow: CVReadOnlyPixelBuffer,
-        currentLow: CVReadOnlyPixelBuffer, midpoint: CVReadOnlyPixelBuffer, phase: Float,
-        motionField: MotionFields? = nil, sharpenStrength: Float? = nil,
-        precomputeMotionDetail: Bool = true,
-        lowSize: VideoSize? = nil,
-        selectPreviousLow: CVReadOnlyPixelBuffer? = nil, selectCurrentLow: CVReadOnlyPixelBuffer? = nil,
-        selectLowSize: VideoSize? = nil, preVTHUDInpaintApplied: Bool = false
-    ) -> HybridPreviewRecipe? {
-        func isDirectNV12(_ buffer: CVReadOnlyPixelBuffer) -> (valid: Bool, hdr10: Bool) {
-            buffer.withUnsafeBuffer { pixel in
-                guard CVPixelBufferGetIOSurface(pixel) != nil,
-                    CVPixelBufferGetPixelFormatType(pixel) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-                    CVPixelBufferGetPlaneCount(pixel) == 2,
-                    CVPixelBufferGetWidthOfPlane(pixel, 0) == input.width,
-                    CVPixelBufferGetHeightOfPlane(pixel, 0) == input.height,
-                    input.width.isMultiple(of: 2), input.height.isMultiple(of: 2),
-                    CVPixelBufferGetWidthOfPlane(pixel, 1) == input.width / 2,
-                    CVPixelBufferGetHeightOfPlane(pixel, 1) == input.height / 2,
-                    ((CVBufferCopyAttachment(pixel, kCVImageBufferFieldCountKey, nil) as? NSNumber)?.intValue ?? 1)
-                        == 1,
-                    PixelConverter.chromaSitingOffset(of: pixel) != nil
-                else { return (false, false) }
-                let hdr10 = PixelConverter.isHDR10PQ(pixel)
-                let matrix = CVBufferCopyAttachment(pixel, kCVImageBufferYCbCrMatrixKey, nil) as? String
-                if hdr10 {
-                    let ok =
-                        matrix == nil
-                        || matrix == kCVImageBufferYCbCrMatrix_ITU_R_2020 as String
-                        || matrix == kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String
-                    return (ok, true)
-                }
-                guard let colorSpace = CVBufferCopyAttachment(pixel, kCVImageBufferCGColorSpaceKey, nil),
-                    CFEqual(colorSpace, PixelConverter.rec709),
-                    matrix == kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String
-                else { return (false, false) }
-                return (true, false)
-            }
-        }
-        func isDirectBGRA(_ buffer: CVReadOnlyPixelBuffer) -> (valid: Bool, hdr10: Bool, needsRec709: Bool) {
-            buffer.withUnsafeBuffer { pixel in
-                guard CVPixelBufferGetIOSurface(pixel) != nil,
-                    CVPixelBufferGetPixelFormatType(pixel) == kCVPixelFormatType_32BGRA,
-                    CVPixelBufferGetWidth(pixel) == input.width,
-                    CVPixelBufferGetHeight(pixel) == input.height,
-                    ((CVBufferCopyAttachment(pixel, kCVImageBufferFieldCountKey, nil) as? NSNumber)?.intValue ?? 1)
-                        == 1
-                else { return (false, false, false) }
-                let isHDR10 = PixelConverter.isHDR10PQ(pixel)
-                let needsRec709: Bool
-                if isHDR10 {
-                    needsRec709 = false
-                } else if let colorSpace = CVBufferCopyAttachment(pixel, kCVImageBufferCGColorSpaceKey, nil) {
-                    if CFEqual(colorSpace, PixelConverter.rec709) {
-                        needsRec709 = true
-                    } else if CFEqual(colorSpace, PixelConverter.sRGB) {
-                        needsRec709 = false
-                    } else {
-                        return (false, false, false)
-                    }
-                } else if let transfer = CVBufferCopyAttachment(pixel, kCVImageBufferTransferFunctionKey, nil)
-                    as? String
-                {
-                    if transfer == kCVImageBufferTransferFunction_ITU_R_709_2 as String {
-                        needsRec709 = true
-                    } else if transfer == kCVImageBufferTransferFunction_sRGB as String {
-                        needsRec709 = false
-                    } else {
-                        return (false, false, false)
-                    }
-                } else {
-                    needsRec709 = false
-                }
-                return (true, isHDR10, needsRec709)
-            }
-        }
-        let prevCheck = isDirectNV12(previous.pixelBuffer)
-        let currCheck = isDirectNV12(current.pixelBuffer)
-        let recipeHDR10: Bool
-        let recipeIsBGRA: Bool
-        if prevCheck.valid && currCheck.valid && prevCheck.hdr10 == currCheck.hdr10 {
-            recipeHDR10 = prevCheck.hdr10
-            recipeIsBGRA = false
-        } else {
-            let prevBGRA = isDirectBGRA(previous.pixelBuffer)
-            let currBGRA = isDirectBGRA(current.pixelBuffer)
-            guard prevBGRA.valid, currBGRA.valid, prevBGRA.hdr10 == currBGRA.hdr10,
-                prevBGRA.needsRec709 == currBGRA.needsRec709
-            else { return nil }
-            recipeHDR10 = prevBGRA.hdr10
-            recipeIsBGRA = true
-        }
-        let activeLow = lowSize ?? low
-        let resolvedSelectPrev =
-            selectPreviousLow
-            ?? (activeLow != selectSize && motionSize == selectSize
-                ? cachedMotionLow.first(where: { $0.source === previous.pixelBuffer })?.low : nil)
-        let resolvedSelectCurr =
-            selectCurrentLow
-            ?? (activeLow != selectSize && motionSize == selectSize
-                ? cachedMotionLow.first(where: { $0.source === current.pixelBuffer })?.low : nil)
-        let resolvedSelectLowSize: VideoSize? =
-            (resolvedSelectPrev != nil && resolvedSelectCurr != nil)
-            ? (selectLowSize ?? motionSize) : nil
-        let precomputed: PrecomputedMotionDetail?
-        if precomputeMotionDetail, !recipeIsBGRA, let motionField {
-            precomputed = self.precomputeMotionDetail(
-                previousLow: previousLow, currentLow: currentLow, midpoint: midpoint,
-                phase: phase, motionField: motionField, isHDR10PQ: recipeHDR10,
-                sharpenStrength: sharpenStrength, lowSize: activeLow,
-                selectPreviousLow: resolvedSelectPrev, selectCurrentLow: resolvedSelectCurr,
-                selectLowSize: resolvedSelectLowSize,
-                previousFull: previous.pixelBuffer, currentFull: current.pixelBuffer,
-                preVTHUDInpaintApplied: preVTHUDInpaintApplied)
-        } else {
-            precomputed = nil
-        }
-        return HybridPreviewRecipe(
-            previous: previous.pixelBuffer, current: current.pixelBuffer,
-            previousLow: previousLow, currentLow: currentLow, midpoint: midpoint,
-            motionBackward: recipeIsBGRA ? nil : motionField?.backward,
-            motionForward: recipeIsBGRA ? nil : motionField?.forward,
-            phase: phase, sharpenStrength: sharpenStrength ?? detailMode.sharpenStrength,
-            restoresStaticPixels: restoresStaticPixels,
-            inputSize: input, lowSize: activeLow, motionSize: motionSize, forwardMotionSize: forwardMotionSize,
-            selectSize: selectSize, isHDR10PQ: recipeHDR10, isBGRA: recipeIsBGRA,
-            precomputedMotionDetail: precomputed,
-            selectPreviousLow: resolvedSelectPrev, selectCurrentLow: resolvedSelectCurr,
-            selectLowSize: resolvedSelectLowSize, preVTHUDInpaintApplied: preVTHUDInpaintApplied)
-    }
-
-    /// Upscales VT's midpoint, restores unchanged source pixels, and optionally transfers native high-frequency
-    /// detail or applies overshoot-clamped adaptive sharpening.
-    func compose(
-        previous: VideoFrame, current: VideoFrame, previousLow: CVReadOnlyPixelBuffer,
-        currentLow: CVReadOnlyPixelBuffer, midpoint: CVReadOnlyPixelBuffer, phase: Float,
-        motionField: MotionFields? = nil, sharpenStrength: Float? = nil, stabilizesSpatialDetail: Bool = false,
-        lowSize: VideoSize? = nil,
-        selectPreviousLow: CVReadOnlyPixelBuffer? = nil, selectCurrentLow: CVReadOnlyPixelBuffer? = nil,
-        selectLowSize: VideoSize? = nil, preVTHUDInpaintApplied: Bool = false
-    ) throws -> CVReadOnlyPixelBuffer {
-        try autoreleasepool {
-            let activeLow = lowSize ?? low
-            guard let first = try reference(previous), let second = try reference(current) else {
-                throw PipelineError(AppText("混合插帧不支持此源格式", "Hybrid interpolation does not support this source format."))
-            }
-            let lowA = try planes(previousLow, size: activeLow)
-            let lowB = try planes(currentLow, size: activeLow)
-            let lowMid = try planes(midpoint, size: activeLow)
-            let resolvedSelectPrev =
-                selectPreviousLow
-                ?? (activeLow != selectSize && motionSize == selectSize
-                    ? cachedMotionLow.first(where: { $0.source === previous.pixelBuffer })?.low : nil)
-            let resolvedSelectCurr =
-                selectCurrentLow
-                ?? (activeLow != selectSize && motionSize == selectSize
-                    ? cachedMotionLow.first(where: { $0.source === current.pixelBuffer })?.low : nil)
-            let resolvedSelectSize = selectLowSize ?? motionSize
-            let selectLowA: Planes
-            let selectLowB: Planes
-            if let resolvedSelectPrev, let resolvedSelectCurr,
-                let mappedA = try? planes(resolvedSelectPrev, size: resolvedSelectSize),
-                let mappedB = try? planes(resolvedSelectCurr, size: resolvedSelectSize)
-            {
-                selectLowA = mappedA
-                selectLowB = mappedB
-            } else {
-                selectLowA = lowA
-                selectLowB = lowB
-            }
-            var motionView: CVMetalTexture?
-            var forwardMotionView: CVMetalTexture?
-            if let motionField {
-                try motionField.backward.withUnsafeBuffer { pixel in
-                    guard CVPixelBufferGetPixelFormatType(pixel) == kCVPixelFormatType_TwoComponent16Half else {
-                        return
-                    }
-                    let size = VideoSize(
-                        width: CVPixelBufferGetWidth(pixel), height: CVPixelBufferGetHeight(pixel))
-                    motionView = try texture(pixel, format: .rg16Float, size: size)
-                }
-                if let forward = motionField.forward {
-                    try forward.withUnsafeBuffer { pixel in
-                        guard CVPixelBufferGetPixelFormatType(pixel) == kCVPixelFormatType_TwoComponent16Half else {
-                            return
-                        }
-                        let size = VideoSize(
-                            width: CVPixelBufferGetWidth(pixel), height: CVPixelBufferGetHeight(pixel))
-                        forwardMotionView = try texture(pixel, format: .rg16Float, size: size)
-                    }
-                }
-            }
-            let motionTexture = motionView.flatMap { CVMetalTextureGetTexture($0) }
-            let forwardMotionTexture = forwardMotionView.flatMap { CVMetalTextureGetTexture($0) }
-            let emitNV12 =
-                first.chroma != nil && second.chroma != nil
-                && input.width.isMultiple(of: 2) && input.height.isMultiple(of: 2)
-            let isHDR10 = previous.pixelBuffer.withUnsafeBuffer { PixelConverter.isHDR10PQ($0) }
-            let isSourceSRGB =
-                !emitNV12 && !isHDR10 && previous.pixelBuffer.withUnsafeBuffer { PixelConverter.isSRGB($0) }
-            let output = try resolveOutputPool(nv12: emitNV12).makeMutable()
-            let motionDetail = motionTexture != nil ? resolveMotionDetailTexture() : nil
-            try output.withUnsafeBuffer { raw in
-                if isHDR10 {
-                    PixelConverter.attachHDR10PQ(to: raw)
-                } else if isSourceSRGB {
-                    PixelConverter.attachSRGB(to: raw)
-                } else {
-                    PixelConverter.attach709(to: raw)
-                }
-                guard let command = queue.makeCommandBuffer() else {
-                    throw PipelineError(AppText("无法编码混合插帧", "Could not encode hybrid interpolation."))
-                }
-                let sampledMid = selectSize != activeLow
-                let identityLow = input == activeLow
-                let resolvedReferencePQ =
-                    hdr10ReferencePQOverride ?? PreviewImageRenderer.hdr10ReferencePQEnabled
-                let hdrBits =
-                    isHDR10
-                    ? PreviewImageRenderer.hdr10ShaderModeBits(referencePQ: resolvedReferencePQ) : 0
-                let motionFlags = hdrBits | (preVTHUDInpaintApplied ? 32768 : 0)
-                let composeFlags =
-                    hdrBits | (stabilizesSpatialDetail ? 8 : 0) | (identityLow ? 64 : 0)
-                var weights = SIMD4<Float>(
-                    phase, restoresStaticPixels ? 1 : 0,
-                    sharpenStrength ?? detailMode.sharpenStrength,
-                    Float(composeFlags))
-                var motionParams = SIMD4<Float>(
-                    1 / Float(motionSize.width), 1 / Float(motionSize.height),
-                    Float(motionSize.width) / Float(forwardMotionSize.width),
-                    Float(motionFlags))
-                let useMotion = motionTexture != nil && motionDetail != nil
-                var selectRetained: [Any] = []
-                if useMotion, let motionTexture, let motionDetail {
-                    guard let select = command.makeComputeCommandEncoder() else {
-                        throw PipelineError(AppText("无法编码运动筛选", "Could not encode motion selection."))
-                    }
-                    selectRetained = try encodeSelectMotionPass(
-                        encoder: select,
-                        lowA: (selectLowA.luma, selectLowA.chroma), lowB: (selectLowB.luma, selectLowB.chroma),
-                        lowMidLuma: lowMid.luma, lowMidChroma: lowMid.chroma, motionTexture: motionTexture,
-                        forwardMotionTexture: forwardMotionTexture,
-                        fullALuma: first.chroma != nil ? first.image : selectLowA.luma,
-                        fullBLuma: second.chroma != nil ? second.image : selectLowB.luma,
-                        detailOut: motionDetail,
-                        activeSelectLow: selectLowSize ?? activeLow, sampledMid: sampledMid,
-                        motionFlags: motionFlags, preVTHUDInpaintApplied: preVTHUDInpaintApplied,
-                        selectPairIDs: (
-                            ObjectIdentifier(resolvedSelectPrev ?? previousLow),
-                            ObjectIdentifier(resolvedSelectCurr ?? currentLow)
-                        ),
-                        weights: &weights, motionParams: &motionParams)
-                    select.endEncoding()
-                }
-                guard let merge = command.makeComputeCommandEncoder() else {
-                    throw PipelineError(AppText("无法编码混合合成", "Could not encode hybrid composition."))
-                }
-                var retainedViews: [CVMetalTexture] = []
-                if emitNV12, let aChroma = first.chroma, let bChroma = second.chroma {
-                    let half = VideoSize(width: input.width / 2, height: input.height / 2)
-                    let outYView = try texture(raw, format: .r8Unorm, size: input, plane: 0, usage: .shaderWrite)
-                    let outUVView = try texture(raw, format: .rg8Unorm, size: half, plane: 1, usage: .shaderWrite)
-                    guard let outY = CVMetalTextureGetTexture(outYView),
-                        let outUV = CVMetalTextureGetTexture(outUVView)
-                    else { throw PipelineError(AppText("无法映射混合插帧 NV12 输出", "Could not map the hybrid NV12 output.")) }
-                    retainedViews = [outYView, outUVView]
-                    if input.width == activeLow.width * 2 && input.height == activeLow.height * 2 {
-                        merge.setComputePipelineState(useMotion ? mergeDetailNV12Out2x : mergeNV12Out2x)
-                    } else {
-                        merge.setComputePipelineState(useMotion ? mergeDetailNV12Out : mergeNV12Out)
-                    }
-                    merge.setTexture(first.image, index: 0)
-                    merge.setTexture(second.image, index: 1)
-                    merge.setTexture(aChroma, index: 2)
-                    merge.setTexture(bChroma, index: 3)
-                    merge.setTexture(lowA.luma, index: 4)
-                    merge.setTexture(lowA.chroma, index: 5)
-                    merge.setTexture(lowB.luma, index: 6)
-                    merge.setTexture(lowB.chroma, index: 7)
-                    merge.setTexture(lowMid.luma, index: 8)
-                    merge.setTexture(lowMid.chroma, index: 9)
-                    merge.setTexture(outY, index: 10)
-                    merge.setTexture(outUV, index: 11)
-                    if useMotion, let motionDetail { merge.setTexture(motionDetail, index: 12) }
-                    var offsets = SIMD4<Float>(first.offset.x, first.offset.y, second.offset.x, second.offset.y)
-                    merge.setBytes(&offsets, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                    merge.setBytes(&weights, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
-                    merge.dispatchThreads(
-                        MTLSize(width: half.width, height: half.height, depth: 1),
-                        threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
-                } else {
-                    let resultView = try texture(raw, format: .bgra8Unorm, size: input, usage: .shaderWrite)
-                    guard let result = CVMetalTextureGetTexture(resultView) else {
-                        throw PipelineError(AppText("无法编码混合插帧", "Could not encode hybrid interpolation."))
-                    }
-                    retainedViews = [resultView]
-                    if first.chroma == nil {
-                        merge.setComputePipelineState(useMotion ? mergeDetailBGRA : mergeBGRA)
-                    } else {
-                        merge.setComputePipelineState(useMotion ? mergeDetailNV12 : mergeNV12)
-                    }
-                    merge.setTexture(first.image, index: 0)
-                    merge.setTexture(second.image, index: 1)
-                    if let a = first.chroma, let b = second.chroma {
-                        merge.setTexture(a, index: 2)
-                        merge.setTexture(b, index: 3)
-                    }
-                    merge.setTexture(lowA.luma, index: 4)
-                    merge.setTexture(lowA.chroma, index: 5)
-                    merge.setTexture(lowB.luma, index: 6)
-                    merge.setTexture(lowB.chroma, index: 7)
-                    merge.setTexture(lowMid.luma, index: 8)
-                    merge.setTexture(lowMid.chroma, index: 9)
-                    merge.setTexture(result, index: 10)
-                    if useMotion, let motionDetail { merge.setTexture(motionDetail, index: 11) }
-                    var offsets = SIMD4<Float>(first.offset.x, first.offset.y, second.offset.x, second.offset.y)
-                    merge.setBytes(&offsets, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                    merge.setBytes(&weights, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
-                    merge.dispatchThreads(
-                        MTLSize(width: input.width, height: input.height, depth: 1),
-                        threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
-                }
-                merge.endEncoding()
-                withExtendedLifetime(
-                    (
-                        first, second, lowA, lowB, selectLowA, selectLowB, lowMid, motionView, forwardMotionView,
-                        retainedViews, selectRetained
-                    )
-                ) {
-                    command.commit()
-                    command.waitUntilCompleted()
-                }
-                flushTextureCacheIfDue()
-                if let error = command.error { throw error }
-                guard command.status == .completed else {
-                    throw PipelineError(AppText("混合插帧GPU没有完成", "GPU hybrid interpolation did not complete."))
-                }
-            }
-            return CVReadOnlyPixelBuffer(output)
-        }
-    }
-
-    private struct Source {
-        let image: any MTLTexture
-        let chroma: (any MTLTexture)?
-        let offset: SIMD2<Float>
-        let views: [CVMetalTexture]
-    }
-
-    private struct Planes {
-        let luma: any MTLTexture
-        let chroma: any MTLTexture
-        let views: [CVMetalTexture]
-    }
-
-    private func reference(_ frame: VideoFrame) throws -> Source? {
-        var source: Source?
-        try frame.pixelBuffer.withUnsafeBuffer { pixel in
-            let format = CVPixelBufferGetPixelFormatType(pixel)
-            if format == kCVPixelFormatType_32BGRA {
-                let view = try texture(pixel, format: .bgra8Unorm, size: input)
-                guard let image = CVMetalTextureGetTexture(view) else { return }
-                source = Source(image: image, chroma: nil, offset: .zero, views: [view])
-                return
-            }
-            guard format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, CVPixelBufferGetPlaneCount(pixel) == 2,
-                CVPixelBufferGetWidthOfPlane(pixel, 0) == input.width,
-                CVPixelBufferGetHeightOfPlane(pixel, 0) == input.height
-            else { return }
-            let siting = PixelConverter.chromaSitingOffset(of: pixel) ?? .zero
-            let luma = try texture(pixel, format: .r8Unorm, size: input)
-            let chroma = try texture(
-                pixel, format: .rg8Unorm, size: VideoSize(width: input.width / 2, height: input.height / 2), plane: 1)
-            guard let lumaTexture = CVMetalTextureGetTexture(luma), let chromaTexture = CVMetalTextureGetTexture(chroma)
-            else { return }
-            source = Source(
-                image: lumaTexture, chroma: chromaTexture,
-                offset: siting / SIMD2(Float(input.width), Float(input.height)), views: [luma, chroma])
-        }
-        return source
-    }
-
-    private func planes(_ buffer: CVReadOnlyPixelBuffer, size: VideoSize) throws -> Planes {
-        var result: Planes?
-        try buffer.withUnsafeBuffer { pixel in
-            let luma = try texture(pixel, format: .r8Unorm, size: size)
-            let chroma = try texture(
-                pixel, format: .rg8Unorm, size: VideoSize(width: size.width / 2, height: size.height / 2), plane: 1)
-            guard let lumaTexture = CVMetalTextureGetTexture(luma), let chromaTexture = CVMetalTextureGetTexture(chroma)
-            else { return }
-            result = Planes(luma: lumaTexture, chroma: chromaTexture, views: [luma, chroma])
-        }
-        guard let result else {
-            throw PipelineError(AppText("无法映射混合插帧的 420v 平面", "Could not map the hybrid 420v planes."))
-        }
-        return result
-    }
-
-    private func texture(
-        _ pixel: CVPixelBuffer, format: MTLPixelFormat, size: VideoSize, plane: Int = 0,
-        usage: MTLTextureUsage = .shaderRead
-    ) throws -> CVMetalTexture {
-        var result: CVMetalTexture?
-        let attributes = [kCVMetalTextureUsage as String: usage.rawValue] as CFDictionary
-        guard
-            CVMetalTextureCacheCreateTextureFromImage(
-                nil, cache, pixel, attributes, format, size.width, size.height, plane, &result) == kCVReturnSuccess,
-            let result, CVMetalTextureGetTexture(result) != nil
-        else { throw PipelineError(AppText("无法映射混合插帧纹理", "Could not map the hybrid interpolation textures.")) }
-        return result
-    }
-
-    private func flushTextureCacheIfDue() {
-        textureCacheFlushCounter &+= 1
-        if textureCacheFlushCounter >= 60 {
-            textureCacheFlushCounter = 0
-            CVMetalTextureCacheFlush(cache, 0)
-        }
-    }
-
-    /// Halves a 420v Rec.709 surface on the CPU using SIMD halving adds (ARM64 urhadd/uhadd), matching
-    /// `shrinkLuma`/`shrinkChroma` across all six supported chroma sitings without a GPU round trip.
-    static func shrinkNV12HalfOnCPU(
-        from source: CVReadOnlyPixelBuffer, sourceSize: VideoSize,
-        to destination: borrowing CVMutablePixelBuffer, targetSize: VideoSize
-    ) -> Bool {
-        source.withUnsafeBuffer { src in
-            guard CVPixelBufferGetPixelFormatType(src) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-                CVPixelBufferGetPlaneCount(src) == 2,
-                CVPixelBufferGetWidthOfPlane(src, 0) == sourceSize.width,
-                CVPixelBufferGetHeightOfPlane(src, 0) == sourceSize.height,
-                sourceSize.width == targetSize.width * 2, sourceSize.height == targetSize.height * 2,
-                targetSize.width % 16 == 0, targetSize.width > 0, targetSize.height > 0,
-                (targetSize.width / 2) * 2 % 16 == 0, targetSize.height % 2 == 0,
-                let siting = PixelConverter.chromaSitingOffset(of: src),
-                siting.x == 0 || siting.x == 0.5,
-                siting.y == 0 || siting.y == 0.5 || siting.y == -0.5
-            else { return false }
-            return destination.withUnsafeBuffer { dst in
-                guard CVPixelBufferLockBaseAddress(src, .readOnly) == kCVReturnSuccess else { return false }
-                defer { CVPixelBufferUnlockBaseAddress(src, .readOnly) }
-                guard CVPixelBufferLockBaseAddress(dst, []) == kCVReturnSuccess else { return false }
-                defer { CVPixelBufferUnlockBaseAddress(dst, []) }
-                guard let srcY = CVPixelBufferGetBaseAddressOfPlane(src, 0),
-                    let dstY = CVPixelBufferGetBaseAddressOfPlane(dst, 0),
-                    let srcUV = CVPixelBufferGetBaseAddressOfPlane(src, 1),
-                    let dstUV = CVPixelBufferGetBaseAddressOfPlane(dst, 1)
-                else { return false }
-                let srcYRow = CVPixelBufferGetBytesPerRowOfPlane(src, 0)
-                let dstYRow = CVPixelBufferGetBytesPerRowOfPlane(dst, 0)
-                let srcUVRow = CVPixelBufferGetBytesPerRowOfPlane(src, 1)
-                let dstUVRow = CVPixelBufferGetBytesPerRowOfPlane(dst, 1)
-                let lowChromaBytes = targetSize.width
-                let lowChromaHeight = targetSize.height / 2
-                let srcChromaHeight = sourceSize.height / 2
-                guard srcYRow >= sourceSize.width, dstYRow >= targetSize.width,
-                    srcUVRow >= sourceSize.width, dstUVRow >= lowChromaBytes
-                else { return false }
-
-                Self.shrinkLumaHalf(
-                    from: srcY, sourceRow: srcYRow, to: dstY, destinationRow: dstYRow,
-                    width: targetSize.width, height: targetSize.height)
-                Self.shrinkChromaHalf(
-                    from: srcUV, sourceRow: srcUVRow, sourceHeight: srcChromaHeight,
-                    to: dstUV, destinationRow: dstUVRow,
-                    rowBytes: lowChromaBytes, height: lowChromaHeight, siting: siting)
-                CVPixelBufferFillExtendedPixels(dst)
-                PixelConverter.attach709(to: dst)
-                return true
-            }
-        }
-    }
-
-    @inline(__always)
-    private static func urhadd(_ a: SIMD16<UInt8>, _ b: SIMD16<UInt8>) -> SIMD16<UInt8> {
-        (a | b) &- ((a ^ b) &>> 1)
-    }
-
-    @inline(__always)
-    private static func uhadd(_ a: SIMD16<UInt8>, _ b: SIMD16<UInt8>) -> SIMD16<UInt8> {
-        (a & b) &+ ((a ^ b) &>> 1)
-    }
-
-    /// (3*a + 4*b + c) / 8 without widening, matching the +0.25 texel shift of left/top siting.
-    @inline(__always)
-    private static func weighted341(_ a: SIMD16<UInt8>, _ b: SIMD16<UInt8>, _ c: SIMD16<UInt8>) -> SIMD16<UInt8> {
-        uhadd(b, urhadd(a, urhadd(a, c)))
-    }
-
-    private static func shrinkLumaRows(
-        from srcBase: UnsafeRawPointer, sourceRow: Int, to dstBase: UnsafeMutableRawPointer, destinationRow: Int,
-        width: Int, startY: Int, endY: Int
-    ) {
-        for y in startY..<endY {
-            let r0 = srcBase.advanced(by: (y * 2) * sourceRow)
-            let r1 = srcBase.advanced(by: (y * 2 + 1) * sourceRow)
-            let out = dstBase.advanced(by: y * destinationRow)
-            var x = 0
-            while x < width {
-                let sx = x * 2
-                let v0 = urhadd(
-                    r0.loadUnaligned(fromByteOffset: sx, as: SIMD16<UInt8>.self),
-                    r1.loadUnaligned(fromByteOffset: sx, as: SIMD16<UInt8>.self))
-                let v1 = urhadd(
-                    r0.loadUnaligned(fromByteOffset: sx + 16, as: SIMD16<UInt8>.self),
-                    r1.loadUnaligned(fromByteOffset: sx + 16, as: SIMD16<UInt8>.self))
-                let even = SIMD16<UInt8>(lowHalf: v0.evenHalf, highHalf: v1.evenHalf)
-                let odd = SIMD16<UInt8>(lowHalf: v0.oddHalf, highHalf: v1.oddHalf)
-                out.storeBytes(of: uhadd(even, odd), toByteOffset: x, as: SIMD16<UInt8>.self)
-                x += 16
-            }
-        }
-    }
-
-    private static func shrinkLumaHalf(
-        from src: UnsafeRawPointer, sourceRow: Int, to dst: UnsafeMutableRawPointer, destinationRow: Int,
-        width: Int, height: Int
-    ) {
-        let srcAddr = Int(bitPattern: src)
-        let dstAddr = Int(bitPattern: dst)
-        let strips = width * height >= 1_000_000 ? 4 : 1
-        let work: @Sendable (Int) -> Void = { strip in
-            let startY = strip * height / strips
-            let endY = (strip + 1) * height / strips
-            guard endY > startY,
-                let srcBase = UnsafeRawPointer(bitPattern: srcAddr),
-                let dstBase = UnsafeMutableRawPointer(bitPattern: dstAddr)
-            else { return }
-            Self.shrinkLumaRows(
-                from: srcBase, sourceRow: sourceRow, to: dstBase, destinationRow: destinationRow,
-                width: width, startY: startY, endY: endY)
-        }
-        if strips > 1 {
-            DispatchQueue.concurrentPerform(iterations: strips, execute: work)
-        } else {
-            work(0)
-        }
-    }
-
-    private static func shrinkChromaRows(
-        from srcBase: UnsafeRawPointer, sourceRow: Int, sourceHeight: Int,
-        to dstBase: UnsafeMutableRawPointer, destinationRow: Int,
-        rowBytes: Int, startY: Int, endY: Int, siting: SIMD2<Float>
-    ) {
-        let shiftRight = siting.x > 0
-        let shiftDown = siting.y > 0
-        let shiftUp = siting.y < 0
-        for y in startY..<endY {
-            let y0 = y * 2
-            let y1 = y0 + 1
-            let r0 = srcBase.advanced(by: y0 * sourceRow)
-            let r1 = srcBase.advanced(by: y1 * sourceRow)
-            let rExtra: UnsafeRawPointer?
-            if shiftDown {
-                rExtra = srcBase.advanced(by: min(y0 + 2, sourceHeight - 1) * sourceRow)
-            } else if shiftUp {
-                rExtra = srcBase.advanced(by: max(y0 - 1, 0) * sourceRow)
-            } else {
-                rExtra = nil
-            }
-            let out = dstBase.advanced(by: y * destinationRow)
-            @inline(__always)
-            func vertical(_ byteOffset: Int) -> SIMD16<UInt8> {
-                let a = r0.loadUnaligned(fromByteOffset: byteOffset, as: SIMD16<UInt8>.self)
-                let b = r1.loadUnaligned(fromByteOffset: byteOffset, as: SIMD16<UInt8>.self)
-                guard let rExtra else { return urhadd(a, b) }
-                let extra = rExtra.loadUnaligned(fromByteOffset: byteOffset, as: SIMD16<UInt8>.self)
-                return shiftDown ? weighted341(a, b, extra) : weighted341(b, a, extra)
-            }
-            @inline(__always)
-            func verticalPair(_ byteOffset: Int) -> UInt16 {
-                let a = r0.loadUnaligned(fromByteOffset: byteOffset, as: SIMD2<UInt8>.self)
-                let b = r1.loadUnaligned(fromByteOffset: byteOffset, as: SIMD2<UInt8>.self)
-                let result: SIMD2<UInt8>
-                if let rExtra {
-                    let extra = rExtra.loadUnaligned(fromByteOffset: byteOffset, as: SIMD2<UInt8>.self)
-                    let p0 = shiftDown ? a : b
-                    let p1 = shiftDown ? b : a
-                    let avg02 = (p0 | extra) &- ((p0 ^ extra) &>> 1)
-                    let avg0 = (p0 | avg02) &- ((p0 ^ avg02) &>> 1)
-                    result = (p1 & avg0) &+ ((p1 ^ avg0) &>> 1)
-                } else {
-                    result = (a | b) &- ((a ^ b) &>> 1)
-                }
-                return unsafeBitCast(result, to: UInt16.self)
-            }
-            var x = 0
-            while x < rowBytes {
-                let sx = x * 2
-                let u0 = unsafeBitCast(vertical(sx), to: SIMD8<UInt16>.self)
-                let u1 = unsafeBitCast(vertical(sx + 16), to: SIMD8<UInt16>.self)
-                let p0Pairs = SIMD8<UInt16>(lowHalf: u0.evenHalf, highHalf: u1.evenHalf)
-                let p1Pairs = SIMD8<UInt16>(lowHalf: u0.oddHalf, highHalf: u1.oddHalf)
-                let p0 = unsafeBitCast(p0Pairs, to: SIMD16<UInt8>.self)
-                let p1 = unsafeBitCast(p1Pairs, to: SIMD16<UInt8>.self)
-                if !shiftRight {
-                    out.storeBytes(of: uhadd(p0, p1), toByteOffset: x, as: SIMD16<UInt8>.self)
-                } else {
-                    let nextPair = x + 16 < rowBytes ? verticalPair(sx + 32) : p1Pairs[7]
-                    let p2Pairs = SIMD8<UInt16>(
-                        p0Pairs[1], p0Pairs[2], p0Pairs[3], p0Pairs[4],
-                        p0Pairs[5], p0Pairs[6], p0Pairs[7], nextPair)
-                    let p2 = unsafeBitCast(p2Pairs, to: SIMD16<UInt8>.self)
-                    out.storeBytes(of: weighted341(p0, p1, p2), toByteOffset: x, as: SIMD16<UInt8>.self)
-                }
-                x += 16
-            }
-        }
-    }
-
-    private static func shrinkChromaHalf(
-        from src: UnsafeRawPointer, sourceRow: Int, sourceHeight: Int,
-        to dst: UnsafeMutableRawPointer, destinationRow: Int,
-        rowBytes: Int, height: Int, siting: SIMD2<Float>
-    ) {
-        let srcAddr = Int(bitPattern: src)
-        let dstAddr = Int(bitPattern: dst)
-        let strips = rowBytes * height >= 500_000 ? 4 : 1
-        let work: @Sendable (Int) -> Void = { strip in
-            let startY = strip * height / strips
-            let endY = (strip + 1) * height / strips
-            guard endY > startY,
-                let srcBase = UnsafeRawPointer(bitPattern: srcAddr),
-                let dstBase = UnsafeMutableRawPointer(bitPattern: dstAddr)
-            else { return }
-            Self.shrinkChromaRows(
-                from: srcBase, sourceRow: sourceRow, sourceHeight: sourceHeight,
-                to: dstBase, destinationRow: destinationRow,
-                rowBytes: rowBytes, startY: startY, endY: endY, siting: siting)
-        }
-        if strips > 1 {
-            DispatchQueue.concurrentPerform(iterations: strips, execute: work)
-        } else {
-            work(0)
-        }
-    }
 }

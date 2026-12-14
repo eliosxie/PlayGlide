@@ -24,6 +24,10 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Lint Swift sources
+        run: xcrun swift-format lint --strict --recursive src/PlayGlide Tests Package.swift
+      - name: Run core unit tests
+        run: swift test
       - name: Build and package PlayGlide
         shell: bash
         run: |
@@ -58,6 +62,8 @@ jobs:
           xcrun vtool -show-build "$app/Contents/MacOS/PlayGlide" | grep -q 'minos 26.0'
           test -f "$app/Contents/Resources/zh-Hans.lproj/InfoPlist.strings"
           test -f "$app/Contents/Resources/AppIcon.icns"
+          test -f "$app/Contents/Resources/Shaders/HybridCommon.h"
+          test -f "$app/Contents/Resources/Shaders/HybridSelectMotion.h"
           if xcrun --sdk macosx metal --version >/dev/null 2>&1; then
             test -f "$app/Contents/Resources/default.metallib"
           fi
