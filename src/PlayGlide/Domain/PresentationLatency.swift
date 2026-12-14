@@ -389,19 +389,24 @@ struct CaptureClock: Sendable {
     private static let transportJitterFloor = 0.011
     private let tracksLowerEnvelope: Bool
     private let filtersOutlierJitter: Bool
+    private let guardSawtoothConsistent: Bool
     private var offset: Double?
     private var drift = 0.0
     private var outside = 0.0
+    private var outsideStreak = 0
+    private var outsideErrorSum = 0.0
     private var previousPTS: Double?
     private var lockedSamples = 0
     private(set) var jitter = 0.0
 
     init(
         tracksLowerEnvelope: Bool = CaptureClock.lowerEnvelopeEnabled,
-        filtersOutlierJitter: Bool = DrawableSelectionBudget.budgetSpikeCapEnabled
+        filtersOutlierJitter: Bool = DrawableSelectionBudget.budgetSpikeCapEnabled,
+        guardSawtoothConsistent: Bool = ContentCadence.cadenceSlipGuardEnabled
     ) {
         self.tracksLowerEnvelope = tracksLowerEnvelope
         self.filtersOutlierJitter = filtersOutlierJitter
+        self.guardSawtoothConsistent = guardSawtoothConsistent
     }
 
     /// Applies the conjugate coordinate shift `-deltaPTS` to `offset` when `ContentCadence` expires a
@@ -409,8 +414,18 @@ struct CaptureClock: Sendable {
     /// keeping `anchor = pacedPTS + offset`, `lockedSamples`, `drift`, and learned `jitter` continuous.
     mutating func rebase(ptsShift deltaPTS: Double) {
         guard deltaPTS.isFinite, deltaPTS != 0, let currentOffset = offset else { return }
+        if guardSawtoothConsistent, outside * deltaPTS > 0 {
+            // Clock was already diverged in the direction that the returning PTS shift corrects;
+            // shifting offset further would double the error instead of letting it self-heal.
+            outside = 0
+            outsideStreak = 0
+            outsideErrorSum = 0
+            return
+        }
         offset = currentOffset - deltaPTS
         outside = 0
+        outsideStreak = 0
+        outsideErrorSum = 0
     }
 
     mutating func anchor(pts: Double, arrival: Double, interval: Double) -> Double {
@@ -422,6 +437,8 @@ struct CaptureClock: Sendable {
             self.offset = measured
             drift = 0
             outside = 0
+            outsideStreak = 0
+            outsideErrorSum = 0
             lockedSamples = 0
             jitter = 0
             return arrival
@@ -433,20 +450,44 @@ struct CaptureClock: Sendable {
         let outlierThreshold =
             Self.decoupleTransportFloor ? Self.transportJitterFloor : min(Self.transportJitterFloor, interval / 3)
         if abs(error) > outlierThreshold {
-            let consistent = error * outside > 0 && abs(error - outside) <= max(0.002, interval / 10)
-            if consistent || abs(error) > 0.25 {
-                self.offset = measured
+            if error * outside > 0 {
+                outsideStreak += 1
+                outsideErrorSum += error
+            } else {
+                outsideStreak = 1
+                outsideErrorSum = error
+            }
+            let baseConsistent = error * outside > 0 && abs(error - outside) <= max(0.002, interval / 10)
+            let flatStep =
+                guardSawtoothConsistent
+                ? (baseConsistent && abs(error) >= abs(outside) - 0.0015 && abs(error) >= 0.017)
+                : baseConsistent
+            let sustainedShift = guardSawtoothConsistent && outsideStreak >= 6
+            if flatStep || sustainedShift || abs(error) > 0.25 {
+                let reanchored: Double
+                if sustainedShift && !flatStep && abs(error) <= 0.25 {
+                    let centeredOffset = offset + outsideErrorSum / Double(outsideStreak)
+                    self.offset = centeredOffset
+                    reanchored = pts + centeredOffset
+                } else {
+                    self.offset = measured
+                    reanchored = arrival
+                }
                 drift = 0
                 outside = 0
+                outsideStreak = 0
+                outsideErrorSum = 0
                 lockedSamples = 0
                 if filtersOutlierJitter {
                     jitter = 0
                 }
-                return arrival
+                return reanchored
             }
             outside = error
         } else {
             outside = 0
+            outsideStreak = 0
+            outsideErrorSum = 0
             if filtersOutlierJitter {
                 jitter += 0.05 * (abs(error) - jitter)
             }
@@ -686,6 +727,12 @@ struct LivePresentationController: Sendable {
     static let decoupledPlayoutBoundEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_DECOUPLED_PLAYOUT_BOUND"] != "0"
 
+    /// Limit steady-state upward `selectedDelay` growth to `min(outputInterval / 8, 2.0 ms)` per pair
+    /// so single-frame capture jitter spikes or backoff steps cannot push already-ready frames across a
+    /// `33.33 ms` slot boundary (`PLAYGLIDE_SMOOTH_DELAY_GROWTH=0` opts out for A/B rollback).
+    static let smoothDelayGrowthEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_SMOOTH_DELAY_GROWTH"] != "0"
+
     private var samples: [Sample] = []
     private var arrivalSamples: [Sample] = []
     private var computeSamples: [Sample] = []
@@ -713,6 +760,7 @@ struct LivePresentationController: Sendable {
     private let adaptiveShrinkCooldown: Bool
     private let adaptiveDelayFloor: Bool
     private let decoupledPlayoutBound: Bool
+    private let smoothDelayGrowth: Bool
     private let preservesLongPassthroughHold: Bool
     private var overrunEndedAt: Double?
     private var previousInterval = 0.0
@@ -735,12 +783,14 @@ struct LivePresentationController: Sendable {
         adaptiveShrinkCooldown: Bool = LivePresentationController.adaptiveShrinkCooldownEnabled,
         preservesLongPassthroughHold: Bool = ContentCadence.highRefresh120HzHysteresisEnabled,
         adaptiveDelayFloor: Bool = LivePresentationController.adaptiveDelayFloorEnabled,
-        decoupledPlayoutBound: Bool = LivePresentationController.decoupledPlayoutBoundEnabled
+        decoupledPlayoutBound: Bool = LivePresentationController.decoupledPlayoutBoundEnabled,
+        smoothDelayGrowth: Bool = LivePresentationController.smoothDelayGrowthEnabled
     ) {
         self.adaptiveShrinkCooldown = adaptiveShrinkCooldown
         self.preservesLongPassthroughHold = preservesLongPassthroughHold
         self.adaptiveDelayFloor = adaptiveDelayFloor
         self.decoupledPlayoutBound = decoupledPlayoutBound
+        self.smoothDelayGrowth = smoothDelayGrowth
     }
 
     mutating func resetTiming(retainingReadinessAt now: Double? = nil, preservingClock: Bool = false) {
@@ -976,6 +1026,9 @@ struct LivePresentationController: Sendable {
                     recurringReexpansions = 1
                 }
                 lastReexpansionAt = now
+                if smoothDelayGrowth {
+                    self.lastShrinkAt = nil
+                }
                 if recurringReexpansions >= 2 {
                     shrinkCooldownSeconds = min(4.0, max(2.5, shrinkCooldownSeconds * 2))
                 }
@@ -986,7 +1039,14 @@ struct LivePresentationController: Sendable {
                 // Current elevated delay was actively needed again; renew cooldown so recurring waves stay smooth.
                 shrinkNotBefore = max(shrinkNotBefore, now + shrinkCooldownSeconds)
             }
-            selectedDelay = target
+            if smoothDelayGrowth, !settlingAfterBootstrap, !needsResumeSeed,
+                samples.count >= Self.minimumReadinessSamples
+            {
+                let maxGrowth = min(outputInterval / 8, 0.002)
+                selectedDelay = min(target, selectedDelay + maxGrowth)
+            } else {
+                selectedDelay = target
+            }
             settlingAfterBootstrap = false
         } else {
             selectedDelay = min(interval * 2, selectedDelay)

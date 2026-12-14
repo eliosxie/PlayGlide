@@ -170,6 +170,12 @@ struct ContentCadence: Sendable {
     /// `PLAYGLIDE_SYMMETRIC_BURST_SLIP=0` restores legacy `slipOffset >= 0` gating for A/B rollback.
     static let symmetricBurstSlipEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_SYMMETRIC_BURST_SLIP"] != "0"
+    /// Guard burst-slip entry against unbatched or uncompressed 3-tick console drops, rebase `CaptureClock`
+    /// on clamped slip displacement, absorb isolated 5-tick console-drop + double-burst frames without
+    /// `cadenceChanged` history resets, and recover sustained `CaptureClock` offsets under fast UVC sawtooth
+    /// (`PLAYGLIDE_CADENCE_SLIP_GUARD=0` opts out for A/B rollback).
+    static let cadenceSlipGuardEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_CADENCE_SLIP_GUARD"] != "0"
 
     private static let maximumInterpolatableGapTicks = 2.6
     private static let sixtyToThirtyConfirmationThreshold = 8
@@ -254,6 +260,7 @@ struct ContentCadence: Sendable {
     private var previousTransportTime: CMTime?
     private var previousTransportArrival: Double?
     private var burstDuplicateSequence: Int64?
+    private var burstDuplicatesInCurrentGap = 0
     private var recentContentTickGaps: [Int] = []
     private var previousContentArrival: Double?
     private var windowCadence: WindowCadence?
@@ -268,6 +275,7 @@ struct ContentCadence: Sendable {
     private let highRefresh120Hz: Bool
     private let highRefresh120HzHysteresis: Bool
     private let symmetricBurstSlip: Bool
+    private let cadenceSlipGuard: Bool
     private var nominalPeriod: CMTime?
     private var pendingHitchGap: Double?
     private var pendingHitchRemaining = 0
@@ -306,7 +314,8 @@ struct ContentCadence: Sendable {
         slipAwareThirtyReturn: Bool = ContentCadence.slipAwareThirtyReturnEnabled,
         highRefresh120Hz: Bool = false,
         highRefresh120HzHysteresis: Bool = ContentCadence.highRefresh120HzHysteresisEnabled,
-        symmetricBurstSlip: Bool = ContentCadence.symmetricBurstSlipEnabled
+        symmetricBurstSlip: Bool = ContentCadence.symmetricBurstSlipEnabled,
+        cadenceSlipGuard: Bool = ContentCadence.cadenceSlipGuardEnabled
     ) {
         windowCadence = toleratingWindowJitter ? WindowCadence() : nil
         self.preservingRepeatedTransport = preservingRepeatedTransport
@@ -317,6 +326,7 @@ struct ContentCadence: Sendable {
         self.highRefresh120Hz = highRefresh120Hz
         self.highRefresh120HzHysteresis = highRefresh120HzHysteresis
         self.symmetricBurstSlip = symmetricBurstSlip
+        self.cadenceSlipGuard = cadenceSlipGuard
     }
 
     mutating func accept(
@@ -345,11 +355,13 @@ struct ContentCadence: Sendable {
         previousTransportArrival = arrival
         if discontinuity || missed || sceneCut {
             burstDuplicateSequence = nil
+            burstDuplicatesInCurrentGap = 0
             recentContentTickGaps.removeAll(keepingCapacity: true)
         } else if duplicate, let transportArrivalGap, transportArrivalGap >= 0,
             transportArrivalGap < duration.seconds * 0.25
         {
             burstDuplicateSequence = sequence
+            burstDuplicatesInCurrentGap += 1
         }
         if discontinuity || reversed {
             resetReason = transportGap == nil ? .startup : .timelineDiscontinuity
@@ -379,6 +391,8 @@ struct ContentCadence: Sendable {
             }
             return .duplicate
         }
+        let currentBurstDuplicates = burstDuplicatesInCurrentGap
+        burstDuplicatesInCurrentGap = 0
         guard let gap else { return .invalid }
         let gapSeconds = gap.seconds
         let inputSkipped =
@@ -451,13 +465,46 @@ struct ContentCadence: Sendable {
             let nominal = nominalGap, let nominalPeriod
         {
             let tolerance = max(0.002, nominal * 0.15)
+            let contentArrivalGap = arrival.flatMap { now in previousContentArrival.map { now - $0 } }
+            if cadenceSlipGuard, abs(nominal - 2 * tick) <= tolerance, cadenceChanged,
+                Self.isWholeTransportTicks(gapSeconds, tick: tick, count: 5),
+                currentBurstDuplicates >= 2,
+                let contentArrivalGap, contentArrivalGap > 0,
+                gapSeconds - contentArrivalGap >= tick * 0.45
+            {
+                // Isolated 30 fps console drop + immediate UVC double-burst (5 raw ticks delivered in ~4 real ticks):
+                // absorb only wall-clock-verified burst compression into slipOffset instead of resetting history.
+                let compressedTicks = max(1, Int(((gapSeconds - contentArrivalGap) / tick).rounded()))
+                let burstTicks = min(currentBurstDuplicates, compressedTicks)
+                let targetSlip = CMTimeAdd(slipOffset, CMTimeMultiply(duration, multiplier: Int32(burstTicks)))
+                let resolved = CMTimeMinimum(targetSlip, nominalPeriod)
+                if CMTimeCompare(targetSlip, resolved) > 0 {
+                    expiredPhaseSlipOffset = CMTimeSubtract(targetSlip, resolved)
+                }
+                slipOffset = resolved
+                phaseSlipOffset = resolved
+                slipFramesRemaining = CMTimeCompare(resolved, .zero) == 0 ? 0 : Self.maximumSlipSpan
+                hitchPeriod = nominalPeriod
+                pendingHitchGap = nil
+                pendingHitchRemaining = 0
+                previousTime = time
+                previousContentArrival = arrival
+                interval = nominalPeriod
+                return .keep(reset: false, interval: nominalPeriod)
+            }
             // A duplicate delivered back-to-back is direct evidence of transport batching.
             // At 30 over 60 the card can deliver 4,1,1 and 1,(2)*,4,1 as well as 3,1. Carry the
             // outstanding timestamp displacement until the early copies pay it back; genuine
             // 30 -> 60 entry (slipOffset = -1 tick, gap = 1 tick -> displacement = -2 ticks)
             // still fails `displacement > -tolerance` and transitions immediately below.
+            let isThreeTickGap = Self.isWholeTransportTicks(gapSeconds, tick: tick, count: 3)
+            let arrivalCompressed = contentArrivalGap.map { gapSeconds - $0 >= tick * 0.45 } ?? true
+            let allowsBurstSlipExpansion =
+                !cadenceSlipGuard || gapSeconds < nominal
+                || (currentBurstDuplicates > 0 && (!isThreeTickGap || arrivalCompressed))
             if !recentContentTickGaps.isEmpty, abs(nominal - 2 * tick) <= tolerance,
-                cadenceChanged, symmetricBurstSlip || slipOffset.seconds >= 0
+                cadenceChanged, symmetricBurstSlip || slipOffset.seconds >= 0,
+                allowsBurstSlipExpansion
             {
                 let displacement = CMTimeAdd(slipOffset, CMTimeSubtract(gap, nominalPeriod))
                 if displacement.seconds > -tolerance {
@@ -466,6 +513,9 @@ struct ContentCadence: Sendable {
                     let resolved =
                         abs(displacement.seconds) <= tolerance
                         ? CMTime.zero : CMTimeMinimum(displacement, nominalPeriod)
+                    if cadenceSlipGuard, CMTimeCompare(displacement, resolved) > 0 {
+                        expiredPhaseSlipOffset = CMTimeSubtract(displacement, resolved)
+                    }
                     slipOffset = resolved
                     phaseSlipOffset = resolved
                     slipFramesRemaining = CMTimeCompare(resolved, .zero) == 0 ? 0 : Self.maximumSlipSpan
@@ -487,6 +537,8 @@ struct ContentCadence: Sendable {
                     slipOffset = .zero
                     slipFramesRemaining = 0
                     phaseSlipOffset = .zero
+                    pendingHitchGap = nil
+                    pendingHitchRemaining = 0
                     hitchPeriod = nominalPeriod
                     previousTime = time
                     previousContentArrival = arrival
@@ -494,6 +546,10 @@ struct ContentCadence: Sendable {
                     return .keep(reset: false, interval: nominalPeriod)
                 }
                 if !cadenceChanged {
+                    if pendingHitchRemaining > 0 {
+                        pendingHitchRemaining -= 1
+                        if pendingHitchRemaining == 0 { pendingHitchGap = nil }
+                    }
                     slipFramesRemaining -= 1
                     if slipFramesRemaining > 0 {
                         phaseSlipOffset = slipOffset
@@ -530,6 +586,22 @@ struct ContentCadence: Sendable {
                     interval = gap
                     lastAcceptedGap = gapSeconds
                     self.nominalPeriod = gap
+                    return .keep(reset: false, interval: gap)
+                }
+                let arrivalNotCompressed = contentArrivalGap.map { gapSeconds - $0 < tick * 0.45 } ?? true
+                if cadenceSlipGuard, abs(nominal - 2 * tick) <= tolerance,
+                    Self.isWholeTransportTicks(gapSeconds, tick: tick, count: 3),
+                    pendingHitchGap == nil, arrivalNotCompressed
+                {
+                    // Genuine 3-refresh console drop while carrying an earlier transport slip: absorb as a single
+                    // content hitch and keep slipOffset intact so the later make-up frame closes cleanly.
+                    pendingHitchGap = gapSeconds
+                    pendingHitchRemaining = Self.maximumHitchPairSpan
+                    hitchPeriod = nominalPeriod
+                    phaseSlipOffset = slipOffset
+                    previousTime = time
+                    previousContentArrival = arrival
+                    interval = gap
                     return .keep(reset: false, interval: gap)
                 }
                 // A second unexpected deviation while slipped falls through to a genuine cadence change.
@@ -787,7 +859,7 @@ struct ContentCadence: Sendable {
             toleratingContentHitches: toleratingContentHitches, adaptiveHarmonicRate: adaptiveHarmonicRate,
             interactiveSixtyGuard: interactiveSixtyGuard, slipAwareThirtyReturn: slipAwareThirtyReturn,
             highRefresh120Hz: highRefresh120Hz, highRefresh120HzHysteresis: highRefresh120HzHysteresis,
-            symmetricBurstSlip: symmetricBurstSlip)
+            symmetricBurstSlip: symmetricBurstSlip, cadenceSlipGuard: cadenceSlipGuard)
     }
 }
 
