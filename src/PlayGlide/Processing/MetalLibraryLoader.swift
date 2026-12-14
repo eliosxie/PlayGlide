@@ -15,6 +15,9 @@ enum MetalLibraryLoader {
     }
 
     private static let cachedDefaultLibraries = Mutex<[UInt64: LibraryBox]>([:])
+    #if DEBUG || PLAYGLIDE_DEVELOPMENT
+        static let testMetallibOverrideURL = Mutex<URL?>(nil)
+    #endif
 
     static func loadLibrary(
         device: any MTLDevice,
@@ -36,8 +39,92 @@ enum MetalLibraryLoader {
     }
 
     static func loadShaderSource(named fileName: String, bundle: Bundle = .main) throws -> String {
-        let url = try resolveShaderFileURL(named: fileName, bundle: bundle)
-        return try String(contentsOf: url, encoding: .utf8)
+        var onceIncluded: Set<String> = []
+        return try loadExpandedSource(
+            named: fileName, activeStack: [], onceIncluded: &onceIncluded
+        ) { target in
+            let url = try resolveShaderFileURL(named: target, bundle: bundle)
+            return try String(contentsOf: url, encoding: .utf8)
+        }
+    }
+
+    /// Expands local `#include "..."` directives recursively for `MTLDevice.makeLibrary(source:options:)`,
+    /// which lacks a header search-path option on `MTLCompileOptions`. Honors `#pragma once` and rejects cycles.
+    static func expandShaderIncludes(
+        in source: String,
+        fileName: String,
+        resolve: (String) throws -> String
+    ) throws -> String {
+        var onceIncluded: Set<String> = []
+        return try expandLines(
+            of: source, fileName: fileName, activeStack: [fileName],
+            onceIncluded: &onceIncluded, resolve: resolve)
+    }
+
+    private static func loadExpandedSource(
+        named fileName: String,
+        activeStack: [String],
+        onceIncluded: inout Set<String>,
+        resolve: (String) throws -> String
+    ) throws -> String {
+        if onceIncluded.contains(fileName) {
+            return ""
+        }
+        guard activeStack.count < 16, !activeStack.contains(fileName) else {
+            throw PipelineError(
+                AppText(
+                    "Metal 着色器头文件循环引用：\(fileName)",
+                    "Circular Metal shader include detected: \(fileName)"))
+        }
+        let raw = try resolve(fileName)
+        return try expandLines(
+            of: raw, fileName: fileName, activeStack: activeStack + [fileName],
+            onceIncluded: &onceIncluded, resolve: resolve)
+    }
+
+    private static func expandLines(
+        of source: String,
+        fileName: String,
+        activeStack: [String],
+        onceIncluded: inout Set<String>,
+        resolve: (String) throws -> String
+    ) throws -> String {
+        var output: [String] = []
+        let lines = source.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        output.reserveCapacity(lines.count)
+        for rawLine in lines {
+            let line = String(rawLine)
+            let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
+            if trimmed == "#pragma once" || trimmed.hasPrefix("#pragma once ") || trimmed.hasPrefix("#pragma once\t")
+                || trimmed.hasPrefix("#pragma once//")
+            {
+                onceIncluded.insert(fileName)
+                continue
+            }
+            if let includeName = parseLocalInclude(trimmed) {
+                let expanded = try loadExpandedSource(
+                    named: includeName, activeStack: activeStack,
+                    onceIncluded: &onceIncluded, resolve: resolve)
+                if !expanded.isEmpty {
+                    output.append("// BEGIN INCLUDE: \(includeName)")
+                    output.append(expanded)
+                    output.append("// END INCLUDE: \(includeName)")
+                }
+                continue
+            }
+            output.append(line)
+        }
+        return output.joined(separator: "\n")
+    }
+
+    private static func parseLocalInclude(_ trimmedLine: Substring) -> String? {
+        guard trimmedLine.hasPrefix("#include") else { return nil }
+        let rest = trimmedLine.dropFirst("#include".count).drop(while: { $0 == " " || $0 == "\t" })
+        guard rest.first == "\"" else { return nil }
+        let afterOpen = rest.dropFirst()
+        guard let closeIndex = afterOpen.firstIndex(of: "\"") else { return nil }
+        let name = String(afterOpen[..<closeIndex])
+        return name.isEmpty ? nil : name
     }
 
     private static func resolveShaderFileURL(named fileName: String, bundle: Bundle) throws -> URL {
@@ -79,6 +166,11 @@ enum MetalLibraryLoader {
         if let metallibURL {
             return try? device.makeLibrary(URL: metallibURL)
         }
+        #if DEBUG || PLAYGLIDE_DEVELOPMENT
+            if let overrideURL = testMetallibOverrideURL.withLock({ $0 }) {
+                return try? device.makeLibrary(URL: overrideURL)
+            }
+        #endif
         if bundle === Bundle.main,
             let cached = cachedDefaultLibraries.withLock({ $0[device.registryID] })
         {

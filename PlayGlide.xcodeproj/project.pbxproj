@@ -340,6 +340,8 @@
 			);
 			inputPaths = (
 				"$(SRCROOT)/src/PlayGlide/Shaders/FlowShaders.metal",
+				"$(SRCROOT)/src/PlayGlide/Shaders/HybridCommon.h",
+				"$(SRCROOT)/src/PlayGlide/Shaders/HybridSelectMotion.h",
 				"$(SRCROOT)/src/PlayGlide/Shaders/HybridShaders.metal",
 				"$(SRCROOT)/src/PlayGlide/Shaders/PreviewShaders.metal",
 			);
@@ -351,7 +353,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "set -euo pipefail\nout=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/default.metallib\"\nmkdir -p \"$(dirname \"$out\")\"\nif /usr/bin/xcrun --sdk macosx metal --version >/dev/null 2>&1; then\n  /usr/bin/xcrun --sdk macosx metal -std=metal3.1 -mmacosx-version-min=15.0 -O2 \\\n    -o \"$out\" \\\n    \"${SRCROOT}/src/PlayGlide/Shaders/FlowShaders.metal\" \\\n    \"${SRCROOT}/src/PlayGlide/Shaders/HybridShaders.metal\" \\\n    \"${SRCROOT}/src/PlayGlide/Shaders/PreviewShaders.metal\"\nelse\n  rm -f \"$out\"\n  echo \"note: Metal Toolchain not installed; using bundled .metal runtime shader fallback.\"\nfi\n";
+			shellScript = "set -euo pipefail\nout=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/default.metallib\"\nmkdir -p \"$(dirname \"$out\")\"\nif /usr/bin/xcrun --sdk macosx metal --version >/dev/null 2>&1; then\n  /usr/bin/xcrun --sdk macosx metal -std=metal3.1 -mmacosx-version-min=15.0 -O2 \\\n    -I \"${SRCROOT}/src/PlayGlide/Shaders\" \\\n    -o \"$out\" \\\n    \"${SRCROOT}/src/PlayGlide/Shaders/FlowShaders.metal\" \\\n    \"${SRCROOT}/src/PlayGlide/Shaders/HybridShaders.metal\" \\\n    \"${SRCROOT}/src/PlayGlide/Shaders/PreviewShaders.metal\"\nelse\n  rm -f \"$out\"\n  echo \"note: Metal Toolchain not installed; using bundled .metal runtime shader fallback.\"\nfi\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 

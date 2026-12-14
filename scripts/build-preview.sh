@@ -53,7 +53,7 @@ fi
 # Bundle runtime .metal shader sources so MetalLibraryLoader always has a single-source-of-truth fallback
 # when Metal Toolchain is absent or PLAYGLIDE_PRECOMPILED_METALLIB=0 is set.
 mkdir -p "$preview_app/Contents/Resources/Shaders"
-cp "$repo_root/src/PlayGlide/Shaders"/*.metal "$preview_app/Contents/Resources/Shaders/"
+cp "$repo_root/src/PlayGlide/Shaders"/*.metal "$repo_root/src/PlayGlide/Shaders"/*.h "$preview_app/Contents/Resources/Shaders/"
 
 # Precompile Metal shaders into default.metallib when the Metal Toolchain component is installed.
 if /usr/bin/xcrun --sdk macosx metal --version >/dev/null 2>&1; then
@@ -63,6 +63,7 @@ if /usr/bin/xcrun --sdk macosx metal --version >/dev/null 2>&1; then
     done < <(/usr/bin/find "$repo_root/src/PlayGlide/Shaders" -type f -name '*.metal' -print0)
     if [[ ${#metal_sources[@]} -gt 0 ]]; then
         /usr/bin/xcrun --sdk macosx metal -std=metal3.1 -mmacosx-version-min=15.0 -O2 \
+            -I "$repo_root/src/PlayGlide/Shaders" \
             -o "$preview_app/Contents/Resources/default.metallib" "${metal_sources[@]}"
     fi
 else

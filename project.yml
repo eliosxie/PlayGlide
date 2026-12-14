@@ -29,6 +29,8 @@ targets:
         basedOnDependencyAnalysis: true
         inputFiles:
           - $(SRCROOT)/src/PlayGlide/Shaders/FlowShaders.metal
+          - $(SRCROOT)/src/PlayGlide/Shaders/HybridCommon.h
+          - $(SRCROOT)/src/PlayGlide/Shaders/HybridSelectMotion.h
           - $(SRCROOT)/src/PlayGlide/Shaders/HybridShaders.metal
           - $(SRCROOT)/src/PlayGlide/Shaders/PreviewShaders.metal
         outputFiles:
@@ -39,6 +41,7 @@ targets:
           mkdir -p "$(dirname "$out")"
           if /usr/bin/xcrun --sdk macosx metal --version >/dev/null 2>&1; then
             /usr/bin/xcrun --sdk macosx metal -std=metal3.1 -mmacosx-version-min=15.0 -O2 \
+              -I "${SRCROOT}/src/PlayGlide/Shaders" \
               -o "$out" \
               "${SRCROOT}/src/PlayGlide/Shaders/FlowShaders.metal" \
               "${SRCROOT}/src/PlayGlide/Shaders/HybridShaders.metal" \
