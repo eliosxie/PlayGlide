@@ -1547,11 +1547,17 @@ kernel void dilateMask2DTG(
 
 // Pass 6: Zone-gated fused 2D separable binary mask dilation in threadgroup SRAM (radius in [0..3],
 // uniform 16x16 tg). Inspects the covering `opqZoneFinal` tile box first so ~93% of non-HUD threadgroups
-// skip all `maskRaw` reads and eliminate the full-res `maskH` intermediate write+read bit-exact.
+// skip all `maskRaw` reads. Keeps r=1 dilation unconditional (AA stroke edge + 4:2:0 chroma halo), while
+// guarding outer d=2..r dilation against actively moving high-contrast/chromatic objects (e.g. moving
+// minimap border icons sliding past a static clock or frame edge) so Pre-VT does not erase adjacent icons.
 kernel void dilateMask2DSparseTG(
     texture2d<half, access::read> srcMask [[texture(0)]],
     texture2d<half, access::read> opqZone [[texture(1)]],
     texture2d<half, access::write> dstMask [[texture(2)]],
+    texture2d<half, access::read> lowALuma [[texture(3)]],
+    texture2d<half, access::sample> lowAChroma [[texture(4)]],
+    texture2d<half, access::read> lowBLuma [[texture(5)]],
+    texture2d<half, access::sample> lowBChroma [[texture(6)]],
     constant int &radius [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]],
     uint2 tid [[thread_position_in_threadgroup]],
@@ -1617,6 +1623,34 @@ kernel void dilateMask2DSparseTG(
     if (!inBounds) return;
     uint8_t acc = 0u;
     for (int k = 0; k <= 2 * r; ++k) acc |= mHoriz[tid.y + uint(k)][tid.x];
+    if (acc != 0u && r >= 2) {
+        // Check whether this pixel is inside the unconditional r=1 core (3x3 around srcMask == 1).
+        uint cy = tid.y + uint(r);
+        uint cx = tid.x + uint(r);
+        uint8_t core1 = mTile[cy - 1u][cx - 1u] | mTile[cy - 1u][cx] | mTile[cy - 1u][cx + 1u]
+                      | mTile[cy][cx - 1u]      | mTile[cy][cx]      | mTile[cy][cx + 1u]
+                      | mTile[cy + 1u][cx - 1u] | mTile[cy + 1u][cx] | mTile[cy + 1u][cx + 1u];
+        if (core1 == 0u) {
+            half yA = saturate(nv12Luma(lowALuma.read(gid).r));
+            half yB = saturate(nv12Luma(lowBLuma.read(gid).r));
+            half dY = abs(yA - yB);
+            if (dY >= half(0.08)) {
+                acc = 0u;
+            } else {
+                float2 uv = (float2(gid) + 0.5f) / float2(w, h);
+                half2 cA = lowAChroma.sample(linearSampler, uv).rg;
+                half2 cB = lowBChroma.sample(linearSampler, uv).rg;
+                half2 neutral = half2(half(128.0 / 255.0));
+                half maxSat = max(
+                    max(abs(cA.x - neutral.x), abs(cA.y - neutral.y)),
+                    max(abs(cB.x - neutral.x), abs(cB.y - neutral.y))) * half(255.0 / 224.0);
+                half dC = max(abs(cA.x - cB.x), abs(cA.y - cB.y)) * half(255.0 / 224.0);
+                if (maxSat >= half(0.045) && (dY >= half(0.025) || dC >= half(0.025))) {
+                    acc = 0u;
+                }
+            }
+        }
+    }
     dstMask.write(half4(acc != 0u ? half(1.0) : half(0.0), half(0.0), half(0.0), half(0.0)), gid);
 }
 

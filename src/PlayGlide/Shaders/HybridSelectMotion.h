@@ -743,11 +743,12 @@
         float minFastCenterMag = 7.5f * scaleFactor;
         float centerMag = centerFinite ? length(centerV) : 0.0f;
         half midY = saturate(nv12Luma(m0));
-        bool useChroma = PG_SELECT_CHROMATIC_RESCUE;
-        half2 midC = half2(0.0h);
+        bool chromaEnabled = PG_SELECT_CHROMATIC_RESCUE;
+        bool useChroma = chromaEnabled;
+        half2 midC = half2(128.0h / 255.0h);
+        bool midCSampled = false;
         if (useChroma) {
-            // Keep the baseline search on darkening or contradictory matches.
-            // If the center vector belongs to a fast background, test overlap in place.
+            // Fast pre-check using centerV (preserving static self-overlap detection).
             float2 delta = centerFinite && centerMag <= maxRescueMag ? centerV * motionScale.xy : float2(0.0f);
             float2 a = uv + t * delta, b = uv - (1.0f - t) * delta;
             half ya = saturate(nv12Luma(lowA.sample(linearSampler, a).r));
@@ -756,6 +757,7 @@
             useChroma = loss > half(0.0);
             if (useChroma) {
                 midC = lowMidChroma.sample(linearSampler, uv).rg;
+                midCSampled = true;
                 half2 ca = lowAChroma.sample(linearSampler, a).rg;
                 half2 cb = lowBChroma.sample(linearSampler, b).rg;
                 half2 neutral = half2(128.0h / 255.0h);
@@ -792,16 +794,23 @@
             }
         }
         bool allowStaticSelfOverlap = false;
+        bool allowMovingOverFlat = false;
         if (lowStatic && (useChroma || (centerFinite && centerMag >= 1.5f * scaleFactor && centerMag <= maxRescueMag))) {
             half la0 = saturate(nv12Luma(lowA.sample(linearSampler, uv).r));
             half2 ca0 = lowAChroma.sample(linearSampler, uv).rg;
+            if (chromaEnabled && !midCSampled) {
+                midC = lowMidChroma.sample(linearSampler, uv).rg;
+                midCSampled = true;
+            }
             half cCollapse = max(abs(ca0.x - midC.x), abs(ca0.y - midC.y)) * half(255.0 / 224.0);
             half aSat = max(abs(ca0.x - half(128.0 / 255.0)), abs(ca0.y - half(128.0 / 255.0))) * half(255.0 / 224.0);
-            bool lumaCollapsed = (centerFinite && centerMag >= 1.5f * scaleFactor && centerMag <= maxRescueMag)
-                && (abs(la0 - midY) >= half(0.06));
+            bool hasMovingCenter = centerFinite && centerMag >= 1.5f * scaleFactor && centerMag <= maxRescueMag;
+            bool lumaCollapsed = hasMovingCenter && (abs(la0 - midY) >= half(0.06));
             bool chromaCollapsed = (aSat >= half(0.032))
                 && ((cCollapse >= half(0.026)) || (abs(la0 - midY) >= half(0.07)));
-            allowStaticSelfOverlap = lumaCollapsed || (useChroma && chromaCollapsed);
+            allowMovingOverFlat = hasMovingCenter
+                && (!PG_SELECT_USE_ANCHOR_MAP || (PG_READ_ANCHOR_BITS(gid) & 8u) == 0u);
+            allowStaticSelfOverlap = lumaCollapsed || (useChroma && chromaCollapsed) || allowMovingOverFlat;
         }
         if (!lowStatic || allowStaticSelfOverlap) {
         bool centerFwdFinite = PG_SELECT_HAS_FORWARD && isFiniteMotion(centerFwdRaw, centerFwdV, safeFinite);
@@ -810,8 +819,8 @@
         // straddling a 32x32 forward block does not suppress rescue on a genuinely slow foreground icon.
         bool fastBwdCenter = centerMag > fastCenterThresh;
         bool fastCenter = fastBwdCenter || (cfwdMag > fastCenterThresh);
-        bool rejectSlow = useChroma ? fastBwdCenter : fastCenter;
-        bool relaxStatic = useChroma && allowStaticSelfOverlap;
+        bool rejectSlow = fastBwdCenter;
+        bool relaxStatic = (useChroma || allowMovingOverFlat) && allowStaticSelfOverlap;
         float2 localCands[7];
         int localCount = 0;
         bool hasSlowCenter = centerMag < 0.5f;
@@ -821,8 +830,8 @@
             float2(0.0f, -1.0f), float2(0.0f, 1.0f),
             float2(sx, sy), float2(-sx, sy)
         };
-        for (int p = 0; p < (useChroma ? 7 : 6); ++p) {
-            half2 rV = (p == 0) ? centerRaw : motion.sample(nearestSampler, mvUV + (useChroma ? cardOffsets[p] : probeOffsets[p]) * gridStep).rg;
+        for (int p = 0; p < 7; ++p) {
+            half2 rV = (p == 0) ? centerRaw : motion.sample(nearestSampler, mvUV + cardOffsets[p] * gridStep).rg;
             float2 fv = (p == 0) ? centerV : float2(rV);
             if (!isFiniteMotion(rV, fv, safeFinite)) continue;
             float m = length(fv);
@@ -851,7 +860,7 @@
                 uint aBits = PG_READ_ANCHOR_BITS(gid);
                 // Persistent HUD (bit 3) always stays locked; transient 1-pair static anchor (bit 0) yields
                 // only when a slow-moving self-overlapping icon collapsed in vtMid (allowStaticSelfOverlap).
-                onStaticHUDStroke = (useChroma && (aBits & 8u) != 0u) || (((aBits & 1u) != 0u) && !relaxStatic);
+                onStaticHUDStroke = ((aBits & 8u) != 0u) || (((aBits & 1u) != 0u) && !relaxStatic);
             } else {
                 half cAY = saturate(nv12Luma(lowA.sample(linearSampler, uv).r));
                 half cBY = saturate(nv12Luma(lowB.sample(linearSampler, uv).r));
@@ -867,23 +876,32 @@
                     statErr, statBiY, statBiC, statCon, statLap);
             }
             // A stationary HUD edge can share the background motion vector.
-            // Only a flat, colored fill justifies overriding a matching static patch.
+            // Only a flat fill (no local static stroke) justifies overriding a matching static patch.
+            bool flatStaticFill = statCon < half(0.018) && statLap < half(0.022);
             bool keepStatic = relaxStatic
-                ? (statCon >= half(0.014) || rescueChromaDistance(statBiC, half2(128.0h / 255.0h)) < half(0.030))
+                ? (!flatStaticFill || (!allowMovingOverFlat && rescueChromaDistance(statBiC, half2(128.0h / 255.0h)) < half(0.030)))
                 : hasSlowCenter;
             bool strictlyStatic = onStaticHUDStroke || (statErr < half(0.012) && keepStatic);
             if (!strictlyStatic) {
+                if (chromaEnabled && !midCSampled) {
+                    midC = lowMidChroma.sample(linearSampler, uv).rg;
+                    midCSampled = true;
+                }
                 half statMidErr = abs(statBiY - midY);
                 if (useChroma) statMidErr = max(statMidErr,
                     max(abs(statBiC.x - midC.x), abs(statBiC.y - midC.y)) * half(255.0 / 224.0));
-                // Share the four taps across coarse search, refinement and blending.
+                // Lazily fetch 20px-radius lowMidChroma neighbors only when a candidate shows bright
+                // chromatic collapse, so non-chromatic pixels pay zero extra fetches while moving icons
+                // whose centerV was polluted by background still get bounded chromatic rescue.
                 half2 neighbors[4];
+                bool neighborsLoaded = false;
                 if (useChroma) {
                     float2 r = 20.0f * lowStep;
                     neighbors[0] = lowMidChroma.sample(linearSampler, uv + float2(r.x, 0.0f)).rg;
                     neighbors[1] = lowMidChroma.sample(linearSampler, uv - float2(r.x, 0.0f)).rg;
                     neighbors[2] = lowMidChroma.sample(linearSampler, uv + float2(0.0f, r.y)).rg;
                     neighbors[3] = lowMidChroma.sample(linearSampler, uv - float2(0.0f, r.y)).rg;
+                    neighborsLoaded = true;
                 }
                 half2 bestBiC = midC;
                 half bestBiScore = half(1e4);
@@ -893,6 +911,7 @@
                 half bestBiMidErr = half(0.0);
                 half bestBiMidChromaErr = half(0.0);
                 half bestBiSat = half(0.0);
+                bool bestBiChromaOK = false;
                 float2 bestBiV = float2(0.0f);
                 bool hasBiCand = false;
                 for (int p = 0; p < localCount; ++p) {
@@ -908,15 +927,35 @@
                     float2 dUV = fv * motionScale.xy;
                     float2 uvB = uv - (1.0f - t) * dUV;
                     if (motionOOBGuard && !uvInBounds(uvB)) continue;
-                    half2 rawB = motion.sample(nearestSampler, uvB * mvUVScale).rg;
+                    float2 mvUVB = uvB * mvUVScale;
+                    half2 rawB = motion.sample(nearestSampler, mvUVB).rg;
                     float2 vAtB = float2(rawB);
                     float consistencyTol = max(5.0f * scaleFactor, 0.35f * m);
-                    if (!isFiniteMotion(rawB, vAtB, safeFinite)
-                        || length(vAtB - fv) > consistencyTol) {
-                        continue;
+                    bool vAtBDirect = isFiniteMotion(rawB, vAtB, safeFinite)
+                        && length(vAtB - fv) <= consistencyTol;
+                    bool vAtBStraddle = false;
+                    if (!vAtBDirect) {
+                        // A small icon straddling a 16x16 macroblock boundary in frame B can land on the
+                        // minority-coverage side whose block MV is background. Probe adjacent cardinal
+                        // macroblocks around uvB and enforce tight bilateral structural/chromatic match.
+                        const float2 straddleOffs[4] = {
+                            float2(-1.0f, 0.0f), float2(1.0f, 0.0f), float2(0.0f, -1.0f), float2(0.0f, 1.0f)
+                        };
+                        for (int si = 0; si < 4; ++si) {
+                            half2 rBs = motion.sample(nearestSampler, mvUVB + straddleOffs[si] * gridStep).rg;
+                            float2 vBs = float2(rBs);
+                            if (isFiniteMotion(rBs, vBs, safeFinite) && length(vBs - fv) <= consistencyTol) {
+                                vAtBStraddle = true;
+                                break;
+                            }
+                        }
+                        if (!vAtBStraddle) continue;
                     }
-                    // Global forward-backward consistency (Sundaram ECCV 2010 / Meister AAAI 2018):
-                    // rejects contradictory occlusion macroblocks even against flat untextured skies.
+                    // Scale-consistent forward-backward verification (Sundaram ECCV 2010; Meister AAAI 2018):
+                    // 540p fwd uses 64x64@4K blocks (4x area of 1056p bwd), so small moving icons (<45px) often
+                    // drop to ~0 or slow road flow in fwd. Keep strict veto on contradicting fast fwd flow;
+                    // when fwd is small/zero, require tight 1056p bilateral match + structural/chromatic feature.
+                    bool fwdMissedSmall = false;
                     if (centerFwdFinite && cfwdMag <= fastCenterThresh) {
                         float fbCenterTol = max(6.0f * scaleFactor, 0.45f * m);
                         if (length(fv - centerFwdV) > fbCenterTol) {
@@ -925,10 +964,15 @@
                             half2 rawFA = forwardMotion.sample(nearestSampler, uvA * fwdMVUVScale).rg;
                             float2 vFA = -float2(rawFA) * fwdScale;
                             float fbATol = max(5.0f * scaleFactor, 0.35f * m);
-                            if (!isFiniteMotion(rawFA, vFA, safeFinite)
+                            bool vFAValid = isFiniteMotion(rawFA, vFA, safeFinite);
+                            if (!vFAValid
                                 || length(vFA) > fastCenterThresh
                                 || length(fv - vFA) > fbATol) {
-                                continue;
+                                if ((!vFAValid || length(vFA) < 10.0f * scaleFactor) && cfwdMag < 12.0f * scaleFactor) {
+                                    fwdMissedSmall = true;
+                                } else {
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -939,14 +983,44 @@
                         pErr, biY, biC, pCon, pLap)) {
                         continue;
                     }
-                    if (useChroma && biY <= midY) continue;
                     half biMidYErr = abs(biY - midY);
                     half biMidCErr = max(abs(biC.x - midC.x), abs(biC.y - midC.y)) * half(255.0 / 224.0);
                     half biSat = max(abs(biC.x - half(128.0 / 255.0)), abs(biC.y - half(128.0 / 255.0)))
                         * half(255.0 / 224.0);
-                    bool strongChromaCollapse = useChroma && (biSat >= half(0.032)) && (pErr < half(0.012))
-                        && ((biMidCErr >= half(0.024)) || (biMidYErr >= half(0.070)))
-                        && surfaceChromaGap(biC, neighbors) >= half(0.030);
+                    bool candChromaOK = false;
+                    if (chromaEnabled && (biY > midY) && (biSat >= half(0.032)) && (pErr < half(0.014))
+                        && ((biMidCErr >= half(0.022)) || (biMidYErr >= half(0.065)))) {
+                        if (!neighborsLoaded) {
+                            float2 r = 20.0f * lowStep;
+                            neighbors[0] = lowMidChroma.sample(linearSampler, uv + float2(r.x, 0.0f)).rg;
+                            neighbors[1] = lowMidChroma.sample(linearSampler, uv - float2(r.x, 0.0f)).rg;
+                            neighbors[2] = lowMidChroma.sample(linearSampler, uv + float2(0.0f, r.y)).rg;
+                            neighbors[3] = lowMidChroma.sample(linearSampler, uv - float2(0.0f, r.y)).rg;
+                            neighborsLoaded = true;
+                        }
+                        if (surfaceChromaGap(biC, neighbors) >= half(0.030)) {
+                            // Verify bounded small icon (reject large continuous vehicle surfaces in A/B).
+                            float2 aPt = uv + t * dUV, bPt = uv - (1.0f - t) * dUV;
+                            const float2 cOff[4] = {float2(1, 0), float2(-1, 0), float2(0, 1), float2(0, -1)};
+                            bool bounded = true;
+                            for (int ci = 0; ci < 4; ++ci) {
+                                float2 co = cOff[ci] * (20.0f * lowStep);
+                                half2 eA = lowAChroma.sample(linearSampler, aPt + co).rg;
+                                half2 eB = lowBChroma.sample(linearSampler, bPt + co).rg;
+                                if (min(rescueChromaDistance(biC, eA), rescueChromaDistance(biC, eB)) < half(0.030)) {
+                                    bounded = false;
+                                    break;
+                                }
+                            }
+                            candChromaOK = bounded;
+                        }
+                    }
+                    bool strongChromaCollapse = candChromaOK && (pErr < half(0.012))
+                        && ((biMidCErr >= half(0.024)) || (biMidYErr >= half(0.070)));
+                    if ((fwdMissedSmall || vAtBStraddle)
+                        && !(pErr < half(0.015) && (pCon >= half(0.14) || pLap >= half(0.045) || strongChromaCollapse))) {
+                        continue;
+                    }
                     if (fastCenter && pCon < half(0.18) && !strongChromaCollapse) continue;
                     if (m > 18.0f * scaleFactor && pCon < half(0.14) && !strongChromaCollapse) {
                         float2 uvA = uv + t * dUV;
@@ -958,9 +1032,11 @@
                             continue;
                         }
                     }
-                    bool preferStatic = useChroma ? statMidErr < half(0.055)
+                    bool movingStrokeOverFlat = allowMovingOverFlat && flatStaticFill && pErr < half(0.014)
+                        && (pCon >= half(0.14) || pLap >= half(0.045));
+                    bool preferStatic = (useChroma || candChromaOK) ? statMidErr < half(0.055)
                         : !(biMidYErr + half(0.06) < statMidErr);
-                    if (preferStatic && statErr < half(0.015) && statErr < pErr + half(0.005)) {
+                    if (!movingStrokeOverFlat && preferStatic && statErr < half(0.015) && statErr < pErr + half(0.005)) {
                         continue;
                     }
                     half sc = pErr + half(0.12) * biMidYErr;
@@ -972,6 +1048,7 @@
                         bestBiMidErr = biMidYErr;
                         bestBiMidChromaErr = biMidCErr;
                         bestBiSat = biSat;
+                        bestBiChromaOK = candChromaOK;
                         bestBiC = biC;
                         bestBiV = fv;
                         hasBiCand = true;
@@ -998,18 +1075,20 @@
                                 pErr, biY, biC, pCon, pLap)) {
                                 continue;
                             }
-                            if (useChroma && biY <= midY) continue;
                             half biMidYErr = abs(biY - midY);
                             half biMidCErr = max(abs(biC.x - midC.x), abs(biC.y - midC.y)) * half(255.0 / 224.0);
                             half biSat = max(abs(biC.x - half(128.0 / 255.0)), abs(biC.y - half(128.0 / 255.0)))
                                 * half(255.0 / 224.0);
-                            bool strongC = useChroma && (biSat >= half(0.032)) && (pErr < half(0.012))
+                            bool strongC = bestBiChromaOK && neighborsLoaded && (biY > midY)
+                                && (biSat >= half(0.032)) && (pErr < half(0.012))
                                 && ((biMidCErr >= half(0.024)) || (biMidYErr >= half(0.070)))
                                 && surfaceChromaGap(biC, neighbors) >= half(0.030);
                             if (fastCenter && pCon < half(0.18) && !strongC) continue;
-                            bool preferStatic = useChroma ? statMidErr < half(0.055)
+                            bool movOverFlat = allowMovingOverFlat && flatStaticFill && pErr < half(0.014)
+                                && (pCon >= half(0.14) || pLap >= half(0.045));
+                            bool preferStatic = (useChroma || bestBiChromaOK) ? statMidErr < half(0.055)
                                 : !(biMidYErr + half(0.06) < statMidErr);
-                            if (preferStatic && statErr < half(0.015) && statErr < pErr + half(0.005)) {
+                            if (!movOverFlat && preferStatic && statErr < half(0.015) && statErr < pErr + half(0.005)) {
                                 continue;
                             }
                             half sc = pErr + half(0.08) * biMidYErr;
@@ -1040,16 +1119,17 @@
                         : smoothstep(half(0.06), half(0.12), bestBiMidErr)
                             * reverseSmoothstep(half(0.025), half(0.010), midCon)
                             * reverseSmoothstep(half(0.012), half(0.005), bestBiErr);
-                    half chromaTrig = max(
-                        smoothstep(half(0.022), half(0.044), bestBiMidChromaErr),
-                        smoothstep(half(0.065), half(0.125), bestBiMidErr));
-                    half wChroma = chromaTrig
-                        * smoothstep(half(0.030), half(0.044), bestBiSat)
-                        * reverseSmoothstep(half(0.014), half(0.005), bestBiErr);
-                    if (useChroma) {
-                        wChroma *= smoothstep(half(0.018), half(0.036), surfaceChromaGap(bestBiC, neighbors));
+                    half wChroma = half(0.0);
+                    if (bestBiChromaOK && neighborsLoaded) {
+                        half chromaTrig = max(
+                            smoothstep(half(0.022), half(0.044), bestBiMidChromaErr),
+                            smoothstep(half(0.065), half(0.125), bestBiMidErr));
+                        wChroma = chromaTrig
+                            * smoothstep(half(0.030), half(0.044), bestBiSat)
+                            * reverseSmoothstep(half(0.014), half(0.005), bestBiErr)
+                            * smoothstep(half(0.018), half(0.036), surfaceChromaGap(bestBiC, neighbors));
                     }
-                    half wCollapse = max(max(wLap, wCon), useChroma ? max(wInt, wChroma) : wInt);
+                    half wCollapse = max(max(wLap, wCon), max(wInt, wChroma));
                     half rescueW = reverseSmoothstep(half(0.036), half(0.014), bestBiErr) * wCollapse;
                     if (rescueW > half(0.05)) {
                         bilateralRescued = true;

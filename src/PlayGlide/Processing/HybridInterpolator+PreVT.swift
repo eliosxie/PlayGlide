@@ -163,6 +163,10 @@ extension HybridInterpolator {
         encoder.setTexture(pyramid.maskRaw, index: 0)
         encoder.setTexture(pyramid.opqZoneFinal, index: 1)
         encoder.setTexture(pyramid.maskDil, index: 2)
+        encoder.setTexture(lowALuma, index: 3)
+        encoder.setTexture(lowAChroma, index: 4)
+        encoder.setTexture(lowBLuma, index: 5)
+        encoder.setTexture(lowBChroma, index: 6)
         encoder.setBytes(&maskRadius, length: MemoryLayout<Int32>.stride, index: 0)
         encoder.dispatchThreadgroups(fullGroups, threadsPerThreadgroup: tg)
 

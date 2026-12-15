@@ -179,13 +179,14 @@ struct FastPanGuard: Sendable {
     }
 }
 
-/// Seamless Flow-Scale controller (`1080p ↔ 720p` VT) for 4K `hd1080` interpolation: keeps 100% interpolated
-/// 60 fps cadence while shifting VT into 720p during medium/fast camera pans so large displacements stay
-/// inside Apple's low-latency receptive field (cutting VT latency from ~11.6 ms to ~3.6 ms and avoiding
-/// skull melting / 120 px silhouette smears).
+/// Seamless Flow-Scale controller (`1080p ↔ 720p` VT) for 4K `hd1080` interpolation: keeps normal-to-brisk
+/// camera rotations (`p80 < 0.068`, empirically inside Apple `VTLowLatency` `1920×1056` receptive field across
+/// 9 real 4K captures) at full `1056p` VT so minimap icons and character heads stay crisp without 30 Hz blur
+/// flicker, while shifting extreme whip-pans (`p80 >= 0.068`, still below `FastPanGuardPolicy = 0.075`) into
+/// `720p` VT to prevent out-of-receptive-field sky arcs and silhouette smears.
 struct AdaptiveFlowScaleController: Sendable {
-    static let enterPanRatio: Float = 0.032
-    static let exitPanRatio: Float = 0.022
+    static let enterPanRatio: Float = 0.068
+    static let exitPanRatio: Float = 0.050
     static let minimumCoherence: Float = 0.45
     static let exitHoldPairs = 2
 
