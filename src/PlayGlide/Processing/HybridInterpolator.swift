@@ -71,6 +71,13 @@ final class HybridInterpolator {
     /// Exposes `.value` for full completion and `wait(budget:)` for bounded presentation-deadline waiting
     /// that gracefully degrades to an already-ready backward field or pure VT midpoint (`nil`) on timeout.
     final class MotionEstimationHandle: Sendable {
+        /// Snapshot the fields and the wait outcome together. The worker may finish before
+        /// the caller resumes, so reading isFinished afterwards loses the timeout.
+        struct WaitResult: Sendable {
+            let fields: MotionFields?
+            let timedOut: Bool
+        }
+
         private struct State: Sendable {
             var startedAt: Double?
             var backward: CVReadOnlyPixelBuffer?
@@ -79,7 +86,7 @@ final class HybridInterpolator {
             var forwardFinishedAt: Double?
             var finished = false
             typealias Waiter = (
-                continuation: CheckedContinuation<MotionFields?, Never>, timeout: Task<Void, Never>?
+                continuation: CheckedContinuation<WaitResult, Never>, timeout: Task<Void, Never>?
             )
             var waiters: [UUID: Waiter] = [:]
 
@@ -135,7 +142,7 @@ final class HybridInterpolator {
             let (result, waiters) = state.withLock {
                 state -> (
                     MotionFields?,
-                    [(continuation: CheckedContinuation<MotionFields?, Never>, timeout: Task<Void, Never>?)]
+                    [State.Waiter]
                 ) in
                 state.finished = true
                 let result = state.currentBest
@@ -146,7 +153,7 @@ final class HybridInterpolator {
             taskBox.withLock { $0 = nil }
             for waiter in waiters {
                 waiter.timeout?.cancel()
-                waiter.continuation.resume(returning: result)
+                waiter.continuation.resume(returning: WaitResult(fields: result, timedOut: false))
             }
             return result
         }
@@ -164,10 +171,12 @@ final class HybridInterpolator {
 
         /// Waits up to `budget` seconds for full motion estimation to finish; if the deadline expires first,
         /// immediately returns the best available partial field (`backward`-only or `nil`) without blocking.
-        func wait(budget seconds: Double) async -> MotionFields? {
-            let immediate: (done: Bool, best: MotionFields?) = state.withLock { ($0.finished, $0.currentBest) }
-            if immediate.done || !seconds.isFinite || seconds <= 0 {
-                return immediate.best
+        func wait(budget seconds: Double) async -> WaitResult {
+            if let immediate = state.withLock({ state -> WaitResult? in
+                guard state.finished || !seconds.isFinite || seconds <= 0 else { return nil }
+                return WaitResult(fields: state.currentBest, timedOut: !state.finished)
+            }) {
+                return immediate
             }
             let waiterID = UUID()
             let timeoutNanos = UInt64(min(seconds, 1.0) * 1_000_000_000)
@@ -178,19 +187,19 @@ final class HybridInterpolator {
                     return (false, nil)
                 }
                 if registered.finished {
-                    continuation.resume(returning: registered.best)
+                    continuation.resume(returning: WaitResult(fields: registered.best, timedOut: false))
                     return
                 }
                 let timeoutTask = Task { [self] in
                     try? await Task.sleep(nanoseconds: timeoutNanos)
                     guard !Task.isCancelled else { return }
                     let timedOut = self.state.withLock {
-                        state -> (CheckedContinuation<MotionFields?, Never>, MotionFields?)? in
+                        state -> (CheckedContinuation<WaitResult, Never>, MotionFields?)? in
                         guard let pending = state.waiters.removeValue(forKey: waiterID) else { return nil }
                         return (pending.continuation, state.currentBest)
                     }
                     if let (pending, best) = timedOut {
-                        pending.resume(returning: best)
+                        pending.resume(returning: WaitResult(fields: best, timedOut: true))
                     }
                 }
                 let alreadyFinished = state.withLock { state -> Bool in

@@ -1158,8 +1158,9 @@ actor FrameProcessor: VideoProcessingStage {
                                 pair: activePair, midpointPTS: next.timeStamp.seconds,
                                 now: entry.vtReadyAt, deferredCompose: true,
                                 audioDelayFloor: audioFloor)
-                            resolvedMotion = await motionHandle?.wait(budget: budget)
-                            motionTimedOut = motionHandle.map { !$0.isFinished } ?? false
+                            let result = await motionHandle?.wait(budget: budget)
+                            resolvedMotion = result?.fields
+                            motionTimedOut = result?.timedOut ?? false
                         } else {
                             resolvedMotion = await motionHandle?.value
                         }
@@ -1171,10 +1172,10 @@ actor FrameProcessor: VideoProcessingStage {
                     }
                     let interpolated = mediaHostTime()
                     let motionOutcome: String
-                    if motionTimedOut {
-                        motionOutcome = resolvedMotion?.backward != nil ? "timeout_bwd" : "timeout_none"
-                    } else if resolvedMotion?.forward != nil && resolvedMotion?.backward != nil {
+                    if resolvedMotion?.forward != nil {
                         motionOutcome = "both"
+                    } else if motionTimedOut {
+                        motionOutcome = resolvedMotion?.backward != nil ? "timeout_bwd" : "timeout_none"
                     } else if resolvedMotion?.backward != nil {
                         motionOutcome = "backward"
                     } else {
