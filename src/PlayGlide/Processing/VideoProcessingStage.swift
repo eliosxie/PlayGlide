@@ -591,7 +591,9 @@ actor FrameProcessor: VideoProcessingStage {
         if !didReset,
             expiredPhaseSlipOffset.isNumeric, CMTimeCompare(expiredPhaseSlipOffset, .zero) != 0
         {
-            presentation.rebaseCaptureClock(ptsShift: expiredPhaseSlipOffset.seconds)
+            presentation.rebaseCaptureClock(
+                ptsShift: expiredPhaseSlipOffset.seconds, pts: frame.presentationTime.seconds,
+                arrival: frame.arrivalTime)
         }
         let period = schedulingInterval?.seconds
         let anchor = presentation.anchor(

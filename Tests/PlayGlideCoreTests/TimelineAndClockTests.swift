@@ -139,4 +139,131 @@ struct TimelineAndClockTests {
             if tick > 10 { #expect(abs(selected - now) < 0.001) }
         }
     }
+
+    @Test func unpaidTwoTickBurstSlipDecaysStepwiseWithoutClockSnapOrFiftyMsFreeze() {
+        let tick = CMTime(value: 500, timescale: 30_000)
+        var cadence = ContentCadence(
+            preservingRepeatedTransport: true, toleratingContentHitches: true, adaptiveHarmonicRate: true,
+            interactiveSixtyGuard: true, slipAwareThirtyReturn: true, symmetricBurstSlip: true,
+            cadenceSlipGuard: true)
+        var clock = CaptureClock(filtersOutlierJitter: true, guardSawtoothConsistent: true)
+        var sequence: Int64 = 0
+        var arrival = 100.0
+        var previousPaced: CMTime?
+        var previousAnchor: Double?
+        var maxPacedStepTicks = 0.0
+        var resets = 0
+        var maxAnchorJump = 0.0
+        var steppedExpirations = 0
+
+        func feed(_ duplicate: Bool, _ dt: Double, record: Bool) {
+            let pts = CMTimeMultiply(tick, multiplier: Int32(sequence))
+            arrival += dt
+            let decision = cadence.accept(
+                time: pts, duration: tick, sequence: sequence, duplicate: duplicate, arrival: arrival)
+            sequence += 1
+            guard case .keep(let reset, let interval) = decision else { return }
+            let paced = CMTimeSubtract(pts, cadence.phaseSlipOffset)
+            let expired = cadence.expiredPhaseSlipOffset
+            if !reset, CMTimeCompare(expired, .zero) != 0 {
+                if record, abs(expired.seconds - tick.seconds) < 0.001 {
+                    steppedExpirations += 1
+                }
+                clock.rebase(ptsShift: expired.seconds, pts: paced.seconds, arrival: arrival)
+            }
+            let anchor = clock.anchor(
+                pts: paced.seconds, arrival: arrival,
+                interval: (cadence.schedulingInterval ?? interval).seconds)
+            if record {
+                if reset { resets += 1 }
+                if let previousPaced {
+                    let step = CMTimeSubtract(paced, previousPaced)
+                    maxPacedStepTicks = max(maxPacedStepTicks, step.seconds / tick.seconds)
+                    if let previousAnchor {
+                        let jump = abs((anchor - previousAnchor) - step.seconds)
+                        maxAnchorJump = max(maxAnchorJump, jump)
+                    }
+                }
+            }
+            previousPaced = paced
+            previousAnchor = anchor
+        }
+
+        // Warm up steady 30-over-60 sawtooth cadence (~40 pairs).
+        feed(false, 0.0180, record: false)
+        for _ in 0..<40 {
+            feed(true, 0.0185, record: false)
+            feed(false, 0.0148, record: false)
+        }
+        // Replay 3 consecutive 10-frame upstream-drop cycles: CDDDC + DCDCD (4 content frames / 166.7 ms).
+        for _ in 0..<3 {
+            feed(true, 0.0185, record: true)
+            feed(true, 0.0004, record: true)
+            feed(true, 0.0003, record: true)
+            feed(false, 0.0360, record: true)
+            feed(true, 0.0185, record: true)
+            feed(false, 0.0185, record: true)
+            feed(true, 0.0185, record: true)
+            feed(false, 0.0185, record: true)
+            feed(true, 0.0185, record: true)
+            feed(false, 0.0185, record: true)
+        }
+
+        #expect(resets == 0)
+        #expect(steppedExpirations == 6)
+        #expect(maxPacedStepTicks <= 3.05)
+        #expect(maxAnchorJump < 0.005)
+        #expect(CMTimeCompare(cadence.phaseSlipOffset, .zero) == 0)
+    }
+
+    @Test func recoveredFourOneOneBurstPreservesZeroMissingSlots() {
+        let tick = CMTime(value: 500, timescale: 30_000)
+        var cadence = ContentCadence(
+            preservingRepeatedTransport: true, toleratingContentHitches: true, adaptiveHarmonicRate: true,
+            interactiveSixtyGuard: true, slipAwareThirtyReturn: true, symmetricBurstSlip: true,
+            cadenceSlipGuard: true)
+        var sequence: Int64 = 0
+        var arrival = 100.0
+        var previousPaced: CMTime?
+        var maxPacedStepTicks = 0.0
+        var totalExpired = 0.0
+
+        func feed(_ duplicate: Bool, _ dt: Double, record: Bool) {
+            let pts = CMTimeMultiply(tick, multiplier: Int32(sequence))
+            arrival += dt
+            let decision = cadence.accept(
+                time: pts, duration: tick, sequence: sequence, duplicate: duplicate, arrival: arrival)
+            sequence += 1
+            guard case .keep(let reset, _) = decision else { return }
+            let paced = CMTimeSubtract(pts, cadence.phaseSlipOffset)
+            if record {
+                #expect(!reset)
+                totalExpired += abs(cadence.expiredPhaseSlipOffset.seconds)
+                if let previousPaced {
+                    let step = CMTimeSubtract(paced, previousPaced)
+                    maxPacedStepTicks = max(maxPacedStepTicks, step.seconds / tick.seconds)
+                }
+            }
+            previousPaced = paced
+        }
+
+        feed(false, 0.0180, record: false)
+        for _ in 0..<12 {
+            feed(true, 0.0180, record: false)
+            feed(false, 0.0153, record: false)
+        }
+        // Genuine FIFO-buffered 4,1,1 burst: 2 immediate 1-tick make-up frames pay back +2t cleanly.
+        feed(true, 0.0185, record: true)
+        feed(true, 0.0004, record: true)
+        feed(true, 0.0004, record: true)
+        feed(false, 0.0360, record: true)
+        feed(false, 0.0185, record: true)
+        feed(false, 0.0185, record: true)
+        feed(true, 0.0180, record: true)
+        feed(false, 0.0180, record: true)
+
+        #expect(maxPacedStepTicks <= 2.05)
+        #expect(totalExpired < 1e-9)
+        #expect(CMTimeCompare(cadence.phaseSlipOffset, .zero) == 0)
+    }
 }

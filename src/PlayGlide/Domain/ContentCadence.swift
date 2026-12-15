@@ -265,6 +265,10 @@ struct ContentCadence: Sendable {
     private var harmonicSixtyOffset: CMTime = .zero
     private var slipOffset: CMTime = .zero
     private var slipFramesRemaining = 0
+    /// Counts down stepped 1-tick/frame decay when a full 2-tick (`nominalPeriod`) burst slip receives
+    /// uncompensated 2-tick pairs instead of an immediate 1-tick make-up, avoiding sustained +33 ms
+    /// clock divergence, late-frame cascades, and 50 ms freezes on upstream single-frame drops.
+    private var twoTickSlipDecayRemaining = 0
     /// Rational phase shift subtracted from raw capture PTS while compensating a burst-shifted transport slip.
     private(set) var phaseSlipOffset: CMTime = .zero
     /// Synthetic PTS shift (`+expiredSlip`) introduced on this frame when an unclosed `slipOffset` expires
@@ -358,6 +362,7 @@ struct ContentCadence: Sendable {
             harmonicSixtyOffset = .zero
             slipOffset = .zero
             slipFramesRemaining = 0
+            twoTickSlipDecayRemaining = 0
             phaseSlipOffset = .zero
             lastRepeatedSequence = nil
             if windowCadence != nil { windowCadence = WindowCadence() }
@@ -413,6 +418,7 @@ struct ContentCadence: Sendable {
             harmonicSixtyOffset = .zero
             slipOffset = .zero
             slipFramesRemaining = 0
+            twoTickSlipDecayRemaining = 0
             phaseSlipOffset = .zero
             recentContentTickGaps.removeAll(keepingCapacity: true)
             windowCadence?.clearCandidate()
@@ -421,6 +427,7 @@ struct ContentCadence: Sendable {
         if sceneCut {
             slipOffset = .zero
             slipFramesRemaining = 0
+            twoTickSlipDecayRemaining = 0
             harmonicSixtyOffset = .zero
             phaseSlipOffset = .zero
             pendingHitchGap = nil
@@ -465,6 +472,7 @@ struct ContentCadence: Sendable {
                 slipOffset = resolved
                 phaseSlipOffset = resolved
                 slipFramesRemaining = CMTimeCompare(resolved, .zero) == 0 ? 0 : Self.maximumSlipSpan
+                twoTickSlipDecayRemaining = abs(resolved.seconds - nominal) <= tolerance ? 2 : 0
                 hitchPeriod = nominalPeriod
                 pendingHitchGap = nil
                 pendingHitchRemaining = 0
@@ -500,6 +508,8 @@ struct ContentCadence: Sendable {
                     slipOffset = resolved
                     phaseSlipOffset = resolved
                     slipFramesRemaining = CMTimeCompare(resolved, .zero) == 0 ? 0 : Self.maximumSlipSpan
+                    twoTickSlipDecayRemaining =
+                        (gapSeconds > nominal + tolerance && abs(resolved.seconds - nominal) <= tolerance) ? 2 : 0
                     hitchPeriod = nominalPeriod
                     pendingHitchGap = nil
                     pendingHitchRemaining = 0
@@ -517,6 +527,7 @@ struct ContentCadence: Sendable {
                     // The compensating short copy closes the burst-shifted 3-2-...-1 slip on the 30 fps grid.
                     slipOffset = .zero
                     slipFramesRemaining = 0
+                    twoTickSlipDecayRemaining = 0
                     phaseSlipOffset = .zero
                     pendingHitchGap = nil
                     pendingHitchRemaining = 0
@@ -530,6 +541,24 @@ struct ContentCadence: Sendable {
                     if pendingHitchRemaining > 0 {
                         pendingHitchRemaining -= 1
                         if pendingHitchRemaining == 0 { pendingHitchGap = nil }
+                    }
+                    if cadenceSlipGuard, twoTickSlipDecayRemaining > 0, CMTimeCompare(slipOffset, .zero) > 0 {
+                        // A 2-tick (+33.3 ms) burst slip without an immediate 1-tick make-up indicates an
+                        // upstream lost frame rather than a buffered FIFO burst. Step back 1 tick per pair
+                        // (+2t -> +1t -> 0) so the missing frame pays out as two 33.3 ms intervals instead
+                        // of stalling healthy frames or forcing a 50 ms clock snap.
+                        let stepBack = CMTimeMinimum(slipOffset, duration)
+                        slipOffset = CMTimeSubtract(slipOffset, stepBack)
+                        expiredPhaseSlipOffset = stepBack
+                        phaseSlipOffset = slipOffset
+                        hitchPeriod = nominalPeriod
+                        twoTickSlipDecayRemaining =
+                            CMTimeCompare(slipOffset, .zero) == 0 ? 0 : (twoTickSlipDecayRemaining - 1)
+                        slipFramesRemaining = CMTimeCompare(slipOffset, .zero) == 0 ? 0 : 1
+                        previousTime = time
+                        previousContentArrival = arrival
+                        interval = gap
+                        return .keep(reset: false, interval: gap)
                     }
                     slipFramesRemaining -= 1
                     if slipFramesRemaining > 0 {
@@ -560,6 +589,7 @@ struct ContentCadence: Sendable {
                     phaseSlipOffset = slipOffset
                     slipOffset = .zero
                     slipFramesRemaining = 0
+                    twoTickSlipDecayRemaining = 0
                     pendingHitchGap = nil
                     pendingHitchRemaining = 0
                     previousTime = time
@@ -588,6 +618,7 @@ struct ContentCadence: Sendable {
                 // A second unexpected deviation while slipped falls through to a genuine cadence change.
                 slipOffset = .zero
                 slipFramesRemaining = 0
+                twoTickSlipDecayRemaining = 0
                 harmonicSixtyOffset = .zero
                 phaseSlipOffset = .zero
             } else if adaptiveHarmonicRate, Self.isSixtyHzTransport(tick), nominal < tick * 1.5,
@@ -667,6 +698,7 @@ struct ContentCadence: Sendable {
                     let shift = CMTimeSubtract(gap, nominalPeriod)
                     slipOffset = shift
                     slipFramesRemaining = Self.maximumSlipSpan
+                    twoTickSlipDecayRemaining = 0
                     harmonicSixtyOffset = .zero
                     phaseSlipOffset = shift
                     hitchPeriod = nominalPeriod
@@ -769,6 +801,7 @@ struct ContentCadence: Sendable {
             harmonicSixtyOffset = .zero
             slipOffset = .zero
             slipFramesRemaining = 0
+            twoTickSlipDecayRemaining = 0
         }
         if interactiveSixtyGuard, adaptiveHarmonicRate, windowCadence == nil, !inputSkipped, !sceneCut,
             nominalGap == nil, Self.isSixtyHzTransport(tick),

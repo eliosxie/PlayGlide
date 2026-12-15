@@ -399,9 +399,20 @@ struct CaptureClock: Sendable {
     /// Applies the conjugate coordinate shift `-deltaPTS` to `offset` when `ContentCadence` expires a
     /// synthetic `phaseSlipOffset` (`pacedPTS += deltaPTS`) without a wall-clock arrival discontinuity,
     /// keeping `anchor = pacedPTS + offset`, `lockedSamples`, `drift`, and learned `jitter` continuous.
-    mutating func rebase(ptsShift deltaPTS: Double) {
+    /// When the incoming `(pts, arrival)` pair is supplied, skips shifting `offset` if `currentOffset`
+    /// already matches the returning coordinate frame closer than `currentOffset - deltaPTS` (e.g. when
+    /// a brief 2-tick slip decayed before `CaptureClock` absorbed it).
+    mutating func rebase(ptsShift deltaPTS: Double, pts: Double? = nil, arrival: Double? = nil) {
         guard deltaPTS.isFinite, deltaPTS != 0, let currentOffset = offset else { return }
-        if guardSawtoothConsistent, outside * deltaPTS > 0 {
+        if guardSawtoothConsistent, let pts, let arrival, pts.isFinite, arrival.isFinite {
+            let measured = arrival - pts
+            if abs(measured - currentOffset) <= abs(measured - (currentOffset - deltaPTS)) {
+                outside = 0
+                outsideStreak = 0
+                outsideErrorSum = 0
+                return
+            }
+        } else if guardSawtoothConsistent, outside * deltaPTS > 0 {
             // Clock was already diverged in the direction that the returning PTS shift corrects;
             // shifting offset further would double the error instead of letting it self-heal.
             outside = 0
@@ -757,8 +768,8 @@ struct LivePresentationController: Sendable {
         hasWorkInCurrentTiming = false
     }
 
-    mutating func rebaseCaptureClock(ptsShift deltaPTS: Double) {
-        clock.rebase(ptsShift: deltaPTS)
+    mutating func rebaseCaptureClock(ptsShift deltaPTS: Double, pts: Double? = nil, arrival: Double? = nil) {
+        clock.rebase(ptsShift: deltaPTS, pts: pts, arrival: arrival)
     }
 
     mutating func anchor(pts: Double, arrival: Double, interval: Double) -> Double {
