@@ -54,11 +54,17 @@
     float2 centerV = float2(centerRaw);
     bool centerFinite = isFiniteMotion(centerRaw, centerV, safeFinite);
     bool centerSmall = !centerFinite || (abs(centerV.x) < 0.25f && abs(centerV.y) < 0.25f);
+    half2 centerFwdRaw = PG_SELECT_HAS_FORWARD
+        ? forwardMotion.sample(nearestSampler, fwdMVUV).rg : half2(half(0.0));
+    float2 centerFwdV = PG_SELECT_HAS_FORWARD ? -float2(centerFwdRaw) * fwdScale : float2(0.0f);
     float2 gridFrac = fract(mvUV * gridSize);
     float sx = gridFrac.x < 0.5f ? -1.0f : 1.0f;
     float sy = gridFrac.y < 0.5f ? -1.0f : 1.0f;
     if (staticContourGuard && lowStatic) {
         float maxLocalMV = centerFinite ? length(centerV) : 0.0f;
+        if (PG_SELECT_HAS_FORWARD && isFiniteMotion(centerFwdRaw, centerFwdV, safeFinite)) {
+            maxLocalMV = max(maxLocalMV, length(centerFwdV));
+        }
         const float2 localMVOffsets[4] = {
             float2(sx, 0.0f), float2(0.0f, sy), float2(-sx, 0.0f), float2(0.0f, -sy)
         };
@@ -77,6 +83,7 @@
         // 4 neighbor gradient fetches) so smooth low-texture moving clouds/skies (MV=0 aperture
         // problem, midDiff 0.009..0.023 in BT.2100 PQ) never false-lock as blocky static islands.
         bool needsAnchorCheck = (PG_SELECT_USE_ANCHOR_MAP && (PG_SELECT_SAMPLE_MID || preVTActive))
+            || maxLocalMV >= 2.0f
             || midDiff >= half(0.024);
         if (!needsAnchorCheck && maxLocalMV >= 1.25f) {
             if (midDiff >= half(0.010)) {
@@ -105,6 +112,15 @@
                 lowStatic = anchorKind != 0u;
                 chromaAnchorHit = anchorKind == 2u;
             }
+        }
+        if (preVTActive && lowStatic && !persistentHUD && !chromaAnchorHit && midDiff >= half(0.035)
+            && (PG_SELECT_SAMPLE_MID || maxLocalMV >= 2.5f)) {
+            // Once Pre-VT HUD persistence is active, reject single-pair achromatic accidental
+            // coincidences on panning scenes (e.g. a moving dark shadow or textured background
+            // temporarily matching frame A/B at uv while VT midpoint strongly disagrees): real
+            // persistent HUD (bit 3) and chromatic HUD (bit 2) remain locked, eliminating jagged
+            // static false-latch blotches without eroding un-warmed HUD digits before Pre-VT.
+            lowStatic = false;
         }
         if (persistentHUD) {
             // Exact UI/world conservation law: pixels stripped by Pre-VT inpainting (bit 3) are
@@ -144,9 +160,6 @@
         detailOut.write(half4(half(0.0), half(0.0), zOut, half(0.0)), gid);
         return;
     }
-    half2 centerFwdRaw = PG_SELECT_HAS_FORWARD
-        ? forwardMotion.sample(nearestSampler, fwdMVUV).rg : half2(half(0.0));
-    float2 centerFwdV = PG_SELECT_HAS_FORWARD ? -float2(centerFwdRaw) * fwdScale : float2(0.0f);
     float t = weights.x;
     half m0, m1, m2, m3, m4;
     if (PG_SELECT_SAMPLE_MID) {
@@ -739,6 +752,7 @@
         float motionWidth = 1.0f / max(motionScale.x, 1e-6f);
         float scaleFactor = motionWidth / 1920.0f;
         float maxRescueMag = 36.0f * scaleFactor;
+        float maxFastRescueMag = 96.0f * scaleFactor;
         float fastCenterThresh = 48.0f * scaleFactor;
         float minFastCenterMag = 7.5f * scaleFactor;
         float centerMag = centerFinite ? length(centerV) : 0.0f;
@@ -835,7 +849,10 @@
             float2 fv = (p == 0) ? centerV : float2(rV);
             if (!isFiniteMotion(rV, fv, safeFinite)) continue;
             float m = length(fv);
-            if (m < 0.5f || m > maxRescueMag) continue;
+            if (m < 0.5f || m > maxFastRescueMag) continue;
+            if (m > maxRescueMag) {
+                if (!centerFwdFinite || length(fv - centerFwdV) > max(6.0f * scaleFactor, 0.25f * m)) continue;
+            }
             bool dup = false;
             for (int q = 0; q < localCount; ++q) {
                 if (abs(fv.x - localCands[q].x) < 0.25f && abs(fv.y - localCands[q].y) < 0.25f) {
@@ -934,7 +951,9 @@
                     bool vAtBDirect = isFiniteMotion(rawB, vAtB, safeFinite)
                         && length(vAtB - fv) <= consistencyTol;
                     bool vAtBStraddle = false;
+                    bool fastBand = m > maxRescueMag;
                     if (!vAtBDirect) {
+                        if (fastBand) continue;
                         // A small icon straddling a 16x16 macroblock boundary in frame B can land on the
                         // minority-coverage side whose block MV is background. Probe adjacent cardinal
                         // macroblocks around uvB and enforce tight bilateral structural/chromatic match.
@@ -1021,7 +1040,10 @@
                         && !(pErr < half(0.015) && (pCon >= half(0.14) || pLap >= half(0.045) || strongChromaCollapse))) {
                         continue;
                     }
-                    if (fastCenter && pCon < half(0.18) && !strongChromaCollapse) continue;
+                    if (fastBand) {
+                        if (pErr >= half(0.018) || (pCon < half(0.14) && pLap < half(0.045))) continue;
+                    }
+                    if (fastCenter && pCon < half(0.18) && !strongChromaCollapse && !fastBand) continue;
                     if (m > 18.0f * scaleFactor && pCon < half(0.14) && !strongChromaCollapse) {
                         float2 uvA = uv + t * dUV;
                         if (motionOOBGuard && !uvInBounds(uvA)) continue;
@@ -1065,7 +1087,8 @@
                         for (int d = 0; d < 4; ++d) {
                             float2 tv = baseV + diamondDirs[d] * stepPx;
                             float tm = length(tv);
-                            if (tm < 0.25f * scaleFactor || tm > maxRescueMag) continue;
+                            float curMaxMag = length(bestBiV) > maxRescueMag ? maxFastRescueMag : maxRescueMag;
+                            if (tm < 0.25f * scaleFactor || tm > curMaxMag) continue;
                             if (rejectSlow && tm < minFastCenterMag) continue;
                             float2 dUV = tv * motionScale.xy;
                             half pErr = half(1.0), biY = half(0.0), pCon = half(0.0), pLap = half(0.0);
@@ -1083,7 +1106,8 @@
                                 && (biSat >= half(0.032)) && (pErr < half(0.012))
                                 && ((biMidCErr >= half(0.024)) || (biMidYErr >= half(0.070)))
                                 && surfaceChromaGap(biC, neighbors) >= half(0.030);
-                            if (fastCenter && pCon < half(0.18) && !strongC) continue;
+                            if (fastCenter && pCon < half(0.18) && !strongC && tm <= maxRescueMag) continue;
+                            if (tm > maxRescueMag && (pErr >= half(0.018) || (pCon < half(0.14) && pLap < half(0.045)))) continue;
                             bool movOverFlat = allowMovingOverFlat && flatStaticFill && pErr < half(0.014)
                                 && (pCon >= half(0.14) || pLap >= half(0.045));
                             bool preferStatic = (useChroma || bestBiChromaOK) ? statMidErr < half(0.055)

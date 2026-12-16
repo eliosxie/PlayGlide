@@ -875,8 +875,7 @@ fragment half4 previewHybridFragment(
             bool verifiedHUDDisocc = false;
             if (hudDehalo) {
                 if (wB > half(0.70) && wA < half(0.05)) {
-                    half haloGate = half(1.0) - smoothstep(half(0.04), half(0.12), abs(midY - baseBY));
-                    half pull = wB * haloGate * half(0.45);
+                    half pull = half(0.0);
                     if (staticContourGuard && inBoundsA) {
                         half occA = abs(lowATex.sample(previewSampler, uvA).r - lowBTex.sample(previewSampler, uvA).r)
                             * half(255.0 / 219.0);
@@ -950,8 +949,7 @@ fragment half4 previewHybridFragment(
                     }
                     baseY = mix(midY, baseBY, pull);
                 } else if (wA > half(0.70) && wB < half(0.05)) {
-                    half haloGate = half(1.0) - smoothstep(half(0.04), half(0.12), abs(midY - baseAY));
-                    half pull = wA * haloGate * half(0.45);
+                    half pull = half(0.0);
                     if (staticContourGuard && inBoundsB) {
                         half occB = abs(lowATex.sample(previewSampler, uvB).r - lowBTex.sample(previewSampler, uvB).r)
                             * half(255.0 / 219.0);
@@ -1026,10 +1024,11 @@ fragment half4 previewHybridFragment(
             if ((needsA || needsB) && !rejectUncontaminatedDisocc) {
                 half detailY = (hiAY * wa + hiBY * wb) * invWAB;
                 half lumaDetailGain = half(1.0);
-                if (singleSideBilateral < half(0.999)) {
+                if (haloSuppress && !verifiedHUDDisocc && min(wA, wB) < half(0.12)) {
+                    half biRamp = smoothstep(half(0.02), half(0.12), min(wA, wB));
                     half singleBaseY = wb > wa ? baseBY : baseAY;
-                    half singleAgree = half(1.0) - smoothstep(half(0.04), half(0.10), abs(midY - singleBaseY));
-                    lumaDetailGain = mix(singleAgree, half(1.0), singleSideBilateral);
+                    half tightSingleAgree = reverseSmoothstep(half(0.028), half(0.008), abs(midY - singleBaseY)) * half(0.65);
+                    lumaDetailGain = mix(tightSingleAgree, half(1.0), biRamp);
                 }
                 half envMinY = min(midY, min(wA > half(0.1) ? srcAY : midY, wB > half(0.1) ? srcBY : midY));
                 half envMaxY = max(midY, max(wA > half(0.1) ? srcAY : midY, wB > half(0.1) ? srcBY : midY));
@@ -1205,6 +1204,7 @@ fragment half4 previewHybridFragment(
         }
     }
     half haloSuppressW = half(0.0);
+    half unverifiedMotionCASDamp = half(0.0);
     // When Pre-VT inpainting already removed persistent HUD before VT, midY is HUD-free so
     // Karis/Salvi temporal-spatial box clamping must stand down to avoid clamping true moving walls.
     bool hudDehaloV2Post = !preVTApplied;
@@ -1213,9 +1213,12 @@ fragment half4 previewHybridFragment(
         half lowBY = saturate(nv12Luma(lowBTex.sample(previewSampler, uv).r));
         half frameDiff = abs(lowAY - lowBY);
         half midEscape = max(half(0.0), max(min(lowAY, lowBY) - midY, midY - max(lowAY, lowBY)));
-        haloSuppressW = (half(1.0) - smoothstep(half(0.05), half(0.35), motionConf))
+        half lowConf = half(1.0) - smoothstep(half(0.05), half(0.35), motionConf);
+        haloSuppressW = lowConf
             * smoothstep(half(0.045), half(0.14), frameDiff)
             * smoothstep(half(0.025), half(0.075), midEscape);
+        bool failedMovingMV = abs(md.x) >= half(1e-4) || abs(md.y) >= half(1e-4);
+        unverifiedMotionCASDamp = lowConf * (failedMovingMV ? half(1.0) : smoothstep(half(0.040), half(0.095), frameDiff));
     }
     // Static-HUD non-static temporal-spatial color-box dehalo (Karis SIGGRAPH 2014 / Salvi GDC 2016):
     // Strict !lowStatic && staticW < 0.5 guard keeps static minimap icons/HUD strokes 100% untouched.
@@ -1361,7 +1364,7 @@ fragment half4 previewHybridFragment(
         }
     }
     half casGain = adaptiveCAS ? half(1.45) * (half(1.0) - half(0.65) * motionConf) : half(1.0);
-    casGain *= (half(1.0) - half(0.88) * haloSuppressW) * (half(1.0) - vtBorderCorruptW);
+    casGain *= (half(1.0) - max(half(0.88) * haloSuppressW, half(0.55) * unverifiedMotionCASDamp)) * (half(1.0) - vtBorderCorruptW);
     half casStrength = half(u.weights.z) * casGain * detailScale;
     if (casStrength > half(0.001)) {
         float2 casStep = 0.75f / float2(lowMidTex.get_width(), lowMidTex.get_height());
