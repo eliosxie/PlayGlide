@@ -594,11 +594,10 @@ final class HybridInterpolator {
         let upgradedLowMotion = low.height < 1024 && size.width == 3840 && size.height == 2160
         let motionSize = upgradedLowMotion ? VideoSize(width: size.width / 2, height: size.height / 2) : low
         let selectSize = upgradedLowMotion ? motionSize : low
-        let halfForward =
-            motionSize.width >= 1280 && motionSize.height >= 720
-            && motionSize.width.isMultiple(of: 32) && motionSize.height.isMultiple(of: 4)
-        let forwardMotionSize =
-            halfForward ? VideoSize(width: motionSize.width / 2, height: motionSize.height / 2) : motionSize
+        // Keep forward ME at full motionSize (`1920×1056 @ 16×16` = `120×66` on 4K) to match backward ME
+        // 1:1 without half-res 64×64@4K block bleed or CPU 2:1 downscaling; Apple ME executes both passes
+        // inside VT's parallel shadow (~3.8–4.9 ms total vs ~11.3 ms 1056p VT) with 0 ms added latency.
+        let forwardMotionSize = motionSize
         self.motionSize = motionSize
         self.forwardMotionSize = forwardMotionSize
         self.selectSize = selectSize
@@ -633,10 +632,13 @@ final class HybridInterpolator {
         guard VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &transfer) == noErr, let transfer
         else { throw PipelineError(AppText("无法创建缩图会话", "Could not create the downscaling session.")) }
         self.transfer = transfer
+        let motionRequirements = Self.mergePixelBufferRequirements(
+            motionSession?.sourcePixelBufferAttributes ?? [:],
+            with: forwardMotionSession?.sourcePixelBufferAttributes)
         let sourceRequirements =
             motionSize == low
             ? Self.mergePixelBufferRequirements(
-                configuration.sourcePixelBufferAttributes, with: motionSession?.sourcePixelBufferAttributes)
+                configuration.sourcePixelBufferAttributes, with: motionRequirements)
             : configuration.sourcePixelBufferAttributes
         requiredSourceRowAlignment = Self.rowAlignmentRequirement(in: sourceRequirements)
         self.sourceFormat = format
@@ -647,7 +649,7 @@ final class HybridInterpolator {
         motionSourcePool =
             upgradedLowMotion && motionEnabled
             ? try PixelBufferPool(
-                size: motionSize, format: format, requirements: motionSession?.sourcePixelBufferAttributes ?? [:])
+                size: motionSize, format: format, requirements: motionRequirements)
             : nil
         forwardSourcePool =
             forwardMotionSession != nil && forwardMotionSize != motionSize

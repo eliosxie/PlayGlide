@@ -78,11 +78,16 @@
         half lmY = PG_SELECT_SAMPLE_MID ? lowMid.sample(linearSampler, uv).r : lowMid.read(gid).r;
         half laY = lowA.sample(linearSampler, uv).r;
         half midDiff = abs(lmY - laY) * half(255.0 / 219.0);
-        // On actively panning frames (720p fast-pan or Pre-VT panning), require precomputed
-        // static-contrast anchor verification on all lowStatic candidates (1 L1 read, skipping
-        // 4 neighbor gradient fetches) so smooth low-texture moving clouds/skies (MV=0 aperture
-        // problem, midDiff 0.009..0.023 in BT.2100 PQ) never false-lock as blocky static islands.
-        bool needsAnchorCheck = (PG_SELECT_USE_ANCHOR_MAP && (PG_SELECT_SAMPLE_MID || preVTActive))
+        if (PG_SELECT_CHROMATIC_RESCUE) {
+            half2 lmC = lowMidChroma.sample(linearSampler, uv).rg;
+            half2 laC = lowAChroma.sample(linearSampler, uv).rg;
+            midDiff = max(midDiff, max(abs(lmC.x - laC.x), abs(lmC.y - laC.y)) * half(255.0 / 224.0));
+        }
+        // On actively panning frames (720p fast-pan or Pre-VT panning), enforce static-contrast
+        // anchor verification on BOTH precomputed and inline selectMotion paths so flat skies with
+        // MV=0 aperture ambiguity (including isoluminant moving poles/masts under finer 1056p fwd ME)
+        // never false-lock as blocky 32x32 static islands on inline fallback.
+        bool needsAnchorCheck = PG_SELECT_SAMPLE_MID || preVTActive
             || maxLocalMV >= 2.0f
             || midDiff >= half(0.024);
         if (!needsAnchorCheck && maxLocalMV >= 1.25f) {
