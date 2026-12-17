@@ -1244,6 +1244,8 @@ actor FrameProcessor: VideoProcessingStage {
                                 previous: previous, current: current, previousLow: activePreviousLow,
                                 currentLow: activeCurrentLow, midpoint: next.frame, phase: phases[nextIndex],
                                 motionField: resolvedMotion,
+                                sharpenStrength: (plan.spatial && PreviewImageRenderer.spatialSymmetricSharpenEnabled)
+                                    ? 0 : nil,
                                 stabilizesSpatialDetail: plan.spatial && multiplier == 2
                                     && plan.input == InputPreset.qhd1440.size,
                                 lowSize: activeLowSize,

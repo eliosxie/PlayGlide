@@ -21,4 +21,11 @@ struct MotionWaitTests {
         #expect(!completed.timedOut)
         #expect(completed.fields == nil)
     }
+
+    @Test func spatialSymmetricSharpenSuppressesPreMetalFXCASOnlyWhenEnabled() {
+        #expect(PreviewImageRenderer.effectiveHybridSharpenStrength(recipeSharpen: 0.10, suppressCAS: true) == 0)
+        #expect(PreviewImageRenderer.effectiveHybridSharpenStrength(recipeSharpen: 0.14, suppressCAS: true) == 0)
+        #expect(PreviewImageRenderer.effectiveHybridSharpenStrength(recipeSharpen: 0.10, suppressCAS: false) == 0.10)
+        #expect(PreviewImageRenderer.effectiveHybridSharpenStrength(recipeSharpen: 0.0, suppressCAS: false) == 0)
+    }
 }

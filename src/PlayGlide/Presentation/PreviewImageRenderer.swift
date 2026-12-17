@@ -155,6 +155,15 @@ final class PreviewImageRenderer {
         else { return 0 }
         return min(1, value)
     }()
+    /// Suppresses pre-MetalFX hybrid CAS (`u.weights.z`) when MetalFX Spatial upscaling is active so
+    /// interpolated midpoints and original frames undergo symmetric single-stage post-upscale sharpening
+    /// (`PLAYGLIDE_SPATIAL_SYMMETRIC_SHARPEN=0` restores legacy pre-MetalFX CAS for single-binary ABBA).
+    static let spatialSymmetricSharpenEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_SPATIAL_SYMMETRIC_SHARPEN"] != "0"
+
+    static func effectiveHybridSharpenStrength(recipeSharpen: Float, suppressCAS: Bool) -> Float {
+        suppressCAS ? 0 : recipeSharpen
+    }
 
     private let device: any MTLDevice
     private let context: CIContext
@@ -198,6 +207,7 @@ final class PreviewImageRenderer {
     /// Optional overrides for deterministic GPU tests without mutating process environment variables.
     var globalRCASOverride: Float?
     var hdr10ReferencePQOverride: Bool?
+    var spatialSymmetricSharpenOverride: Bool?
     private var resolvedReferencePQ: Bool { hdr10ReferencePQOverride ?? Self.hdr10ReferencePQEnabled }
     /// The frame whose MetalFX output is still in the upscaler's output texture.
     private var spatialKey: Key?
@@ -870,11 +880,13 @@ final class PreviewImageRenderer {
         var spatialInputViews: [CVMetalTexture] = []
         if !reusedSpatialOutput {
             spatialKey = nil
+            let suppressCAS = spatialSymmetricSharpenOverride ?? Self.spatialSymmetricSharpenEnabled
             guard
                 try encodeDeferredHybrid(
                     frame, recipe: recipe, compare: false, pqOutput: recipe.isHDR10PQ, to: resources.input,
                     size: recipe.inputSize, ignoreContentRect: true, suppressDither: spatialPrecision != .unorm8,
-                    suppressRCAS: true, suppressDeband: false, command: command, retainedViews: &spatialInputViews)
+                    suppressRCAS: true, suppressCAS: suppressCAS, suppressDeband: false,
+                    command: command, retainedViews: &spatialInputViews)
             else { return false }
             resources.scaler.encode(commandBuffer: command)
             spatialKey = spatialNext
@@ -911,7 +923,8 @@ final class PreviewImageRenderer {
         _ frame: PresentationFrame, recipe: HybridPreviewRecipe, compare: Bool, pqOutput: Bool,
         linearEDROutput: Bool = false,
         to destination: any MTLTexture, size: VideoSize, ignoreContentRect: Bool = false,
-        suppressDither: Bool = false, suppressRCAS: Bool = false, suppressDeband: Bool = false,
+        suppressDither: Bool = false, suppressRCAS: Bool = false, suppressCAS: Bool = false,
+        suppressDeband: Bool = false,
         command: any MTLCommandBuffer,
         retainedViews: inout [CVMetalTexture]
     ) throws -> Bool {
@@ -1137,13 +1150,15 @@ final class PreviewImageRenderer {
         let qualityFlags =
             (stabilizesSpatialDetail ? 8 : 0) | (identityLow ? 64 : 0) | (effectiveVTBorderGuard ? 8192 : 0)
             | (recipe.preVTHUDInpaintApplied ? 65536 : 0)
+        let effectiveSharpenStrength = Self.effectiveHybridSharpenStrength(
+            recipeSharpen: recipe.sharpenStrength, suppressCAS: suppressCAS)
         var uniforms = HybridPreviewUniforms(
             primary: primaryUniforms,
             split: SIMD4<Float>(
                 compare ? 1 : 0, floor(Float(destination.width) * 0.5), ditherScale, 1),
             offsets: SIMD4<Float>(srcA.chromaOffset.x, srcA.chromaOffset.y, srcB.chromaOffset.x, srcB.chromaOffset.y),
             weights: SIMD4<Float>(
-                recipe.phase, recipe.restoresStaticPixels ? 1 : 0, recipe.sharpenStrength,
+                recipe.phase, recipe.restoresStaticPixels ? 1 : 0, effectiveSharpenStrength,
                 Float(qualityFlags)),
             post: SIMD4<Float>(rcasStrength, postFlags, 0, 0))
         encoder.setRenderPipelineState(pipeline)
