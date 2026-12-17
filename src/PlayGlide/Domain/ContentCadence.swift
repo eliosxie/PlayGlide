@@ -1120,9 +1120,16 @@ struct FrameTimeline: Sendable {
         return first.time <= time + tolerance
     }
 
+    func effectiveHeadID(at time: Double, refreshInterval: Double? = nil) -> UUID? {
+        let refresh = refreshInterval.flatMap { $0.isFinite && $0 > 0 && $0 <= 0.1 ? $0 : nil }
+        guard let headIndex = effectiveHeadIndex(at: time, refresh: refresh) else { return nil }
+        return items[headIndex].id
+    }
+
     mutating func take(
         now: Double, refreshInterval: Double? = nil, traceTimeouts: Bool = false,
-        preferCurrent: () -> Bool = { false }
+        preferCurrent: () -> Bool = { false },
+        shouldDeferCandidate: (UUID, Bool, Double) -> Bool = { _, _, _ in false }
     ) -> (selected: UUID?, skipped: [UUID], timedOut: [UUID]) {
         let refresh = refreshInterval.flatMap { $0.isFinite && $0 > 0 && $0 <= 0.1 ? $0 : nil }
         var skipped: [UUID] = []
@@ -1182,6 +1189,9 @@ struct FrameTimeline: Sendable {
         if let refresh, first.live, first.time > now, refresh <= first.latenessAllowance / 2 + 0.000001,
             preferCurrent()
         {
+            return (nil, skipped, timedOut)
+        }
+        if shouldDeferCandidate(first.id, first.generated, first.expires) {
             return (nil, skipped, timedOut)
         }
         if first.live {

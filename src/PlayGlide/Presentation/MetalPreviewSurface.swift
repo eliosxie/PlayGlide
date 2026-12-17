@@ -757,6 +757,8 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
             displayClock = DisplayClock()
             return
         }
+        let unsignaledGuardSlack =
+            lateSelection ? selectionBudget.unsignaledEventGuardSlack(refreshInterval: refresh) : 0
         let selection: (sourceTime: Double, generation: UUID?)?
         if lateSelection {
             let submissionDeadline = displayUpdate.targetTimestamp
@@ -768,7 +770,8 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
             if wakesOnFrameReadiness {
                 guard
                     let generation = mailbox.waitForReadyPreviewFrame(
-                        at: sourceTime, refreshInterval: refresh, until: .now() + remaining)
+                        at: sourceTime, refreshInterval: refresh, until: .now() + remaining,
+                        submissionDeadline: submissionDeadline, unsignaledGuardSlack: unsignaledGuardSlack)
                 else {
                     logCB("inactiveWait")
                     return
@@ -797,7 +800,9 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
         switch mailbox.acquireAndSelectPreviewFrame(
             at: callbackTime, target: targetTime, now: sourceTime,
             refreshInterval: refresh, displayLead: max(0, targetTime - clockSample),
-            allowRedundantRedraw: allowRedundantRedraw, generation: selection?.generation)
+            allowRedundantRedraw: allowRedundantRedraw, generation: selection?.generation,
+            submissionDeadline: lateSelection ? displayUpdate.targetTimestamp : nil,
+            unsignaledGuardSlack: unsignaledGuardSlack)
         {
         case .gpuBusy:
             logCB("gpuBusy")

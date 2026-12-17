@@ -509,6 +509,13 @@ struct DrawableSelectionBudget {
     private static let maximumBudget = 0.0065
     private static let maximumDelay = 0.006
     private static let safetyMargin = 0.0005
+    /// Empirically calibrated minimum slack before `CAMetalDisplayLink.Update.targetTimestamp` required to
+    /// commit a midpoint whose background `selectMotion` `MTLSharedEvent` has not yet signaled (1,059 live
+    /// 4K/1440p frames: 0/386 misses when signaled; 0/361 misses unsignaled at slack >= 6.5 ms; 26-67% misses
+    /// unsignaled below 5.5 ms). `PLAYGLIDE_LATE_SEL_EVENT_GUARD=0` restores legacy unguarded selection for ABBA.
+    static let lateSelectionEventGuardEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_LATE_SEL_EVENT_GUARD"] != "0"
+    static let defaultUnsignaledEventGuardSlack = 0.0055
     private var encodingBudget = minimumBudget
     private let capsSpikes: Bool
 
@@ -517,6 +524,16 @@ struct DrawableSelectionBudget {
     }
 
     var effectiveBudget: Double { encodingBudget }
+
+    func unsignaledEventGuardSlack(
+        refreshInterval: Double?, enabled: Bool = Self.lateSelectionEventGuardEnabled
+    ) -> Double {
+        guard enabled else { return 0 }
+        if let refreshInterval, refreshInterval.isFinite, refreshInterval > 0 {
+            return min(Self.defaultUnsignaledEventGuardSlack, refreshInterval * 0.66)
+        }
+        return Self.defaultUnsignaledEventGuardSlack
+    }
 
     func selectionDelay(now: Double, deadline: Double, refreshInterval: Double? = nil) -> Double {
         guard deadline.isFinite, now.isFinite else { return 0 }
@@ -651,6 +668,12 @@ struct LivePresentationController: Sendable {
     /// `33.33 ms` slot boundary (`PLAYGLIDE_SMOOTH_DELAY_GROWTH=0` opts out for A/B rollback).
     static let smoothDelayGrowthEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_SMOOTH_DELAY_GROWTH"] != "0"
+
+    /// Incorporate live-measured asynchronous `precomputeMotionDetail` GPU completion time into `readinessMargin`
+    /// and closed-loop backoff ceiling so low-jitter capture modes (`1440p`/`1080p` or calm 4K) do not pin
+    /// midpoint deadlines below actual GPU readiness (`PLAYGLIDE_ASYNC_PRECOMPUTE_HEADROOM=0` opts out for ABBA).
+    static let asyncPrecomputeHeadroomEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_ASYNC_PRECOMPUTE_HEADROOM"] != "0"
 
     private var samples: [Sample] = []
     private var arrivalSamples: [Sample] = []
@@ -804,7 +827,8 @@ struct LivePresentationController: Sendable {
     mutating func beginPair(
         sequence: Int64, pts: Double, anchor: Double, interval: Double,
         multiplier: Int, bufferedFrames: Double, now: Double, learnsCaptureBursts: Bool = false,
-        targetPresentationMissCount: Int = 0, lastTargetPresentationMissAt: Double = 0
+        targetPresentationMissCount: Int = 0, lastTargetPresentationMissAt: Double = 0,
+        precomputeGPUHeadroom: Double = 0
     ) -> LivePairTiming {
         if previousInterval > 0, abs(interval - previousInterval) > max(0.002, previousInterval * 0.3) {
             clearReadiness()
@@ -863,8 +887,14 @@ struct LivePresentationController: Sendable {
         } else {
             recoveringFromOverrun = false
         }
-        // Leave up to one high-refresh scanout of headroom when UVC delivery wanders.
-        let readinessMargin = learnsCaptureBursts ? min(outputInterval / 2, max(0.001, 2 * clock.jitter)) : 0.001
+        let clampedPrecomputeHeadroom =
+            (precomputeGPUHeadroom.isFinite && precomputeGPUHeadroom > 0)
+            ? min(outputInterval / 2, precomputeGPUHeadroom) : 0
+        // Leave up to one high-refresh scanout of headroom when UVC delivery wanders or async GPU precompute runs.
+        let readinessMargin =
+            learnsCaptureBursts
+            ? min(outputInterval / 2, max(0.001, 2 * clock.jitter, clampedPrecomputeHeadroom))
+            : max(0.001, clampedPrecomputeHeadroom)
         let baselineTarget = p95 + readinessMargin
         let targetBase: Double
         if decoupledPlayoutBound, learnsCaptureBursts,
@@ -879,10 +909,12 @@ struct LivePresentationController: Sendable {
             let computeHigh =
                 sortedCompute[min(sortedCompute.count - 1, Int(ceil(Double(sortedCompute.count) * 0.98)) - 1)]
             let decoupledTarget = max(
-                p95 + Self.decoupledSafetyMargin,
+                p95 + max(Self.decoupledSafetyMargin, clampedPrecomputeHeadroom),
                 arrivalHigh + computeHigh + Self.decoupledSafetyMargin)
             let decoupledBase = min(baselineTarget, decoupledTarget)
-            targetBase = decoupledBase + (baselineTarget - decoupledBase) * decoupledBackoffFraction
+            let backoffCeiling =
+                clampedPrecomputeHeadroom > 0 ? max(baselineTarget, p95 + outputInterval / 2) : baselineTarget
+            targetBase = decoupledBase + (backoffCeiling - decoupledBase) * decoupledBackoffFraction
         } else {
             targetBase = baselineTarget
         }

@@ -110,7 +110,12 @@ extension HybridInterpolator {
         if let forwardMotionView { retainedList.append(forwardMotionView) }
         if let forward = motionField.forward { retainedList.append(forward) }
         let retained = RetainedMotionInputs(retainedList)
-        command.addCompletedHandler { _ in withExtendedLifetime(retained) {} }
+        let submittedAt = mediaHostTime()
+        let latencyTracker = precomputeLatencyTracker
+        command.addCompletedHandler { _ in
+            latencyTracker.record(seconds: mediaHostTime() - submittedAt)
+            withExtendedLifetime(retained) {}
+        }
         command.commit()
         flushTextureCacheIfDue()
         return token

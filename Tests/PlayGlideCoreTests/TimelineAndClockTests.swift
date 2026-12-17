@@ -266,4 +266,94 @@ struct TimelineAndClockTests {
         #expect(totalExpired < 1e-9)
         #expect(CMTimeCompare(cadence.phaseSlipOffset, .zero) == 0)
     }
+
+    @Test func lateSelectionEventGuardSlackRespectsToggleAndRefreshBudget() {
+        let budget = DrawableSelectionBudget()
+        #expect(budget.unsignaledEventGuardSlack(refreshInterval: 1.0 / 120.0, enabled: false) == 0)
+        #expect(
+            abs(
+                budget.unsignaledEventGuardSlack(refreshInterval: 1.0 / 120.0, enabled: true)
+                    - DrawableSelectionBudget.defaultUnsignaledEventGuardSlack) < 1e-6)
+        #expect(
+            abs(
+                budget.unsignaledEventGuardSlack(refreshInterval: 1.0 / 60.0, enabled: true)
+                    - DrawableSelectionBudget.defaultUnsignaledEventGuardSlack) < 1e-6)
+        // High refresh (240 Hz, 4.17 ms) caps slack at 66% of refresh interval so normal_sel is never blocked.
+        let slack240 = budget.unsignaledEventGuardSlack(refreshInterval: 1.0 / 240.0, enabled: true)
+        #expect(slack240 > 0.002 && slack240 <= (1.0 / 240.0) * 0.66 + 1e-9)
+    }
+
+    @Test func asyncPrecomputeHeadroomCoversLowJitterModesWithoutAddingFourKLatency() {
+        let interval = 1001.0 / 30_000.0
+        let outputInterval = interval / 2.0
+
+        func runSteady(
+            jitterAmp: Double, computeBurst: Double = 0, precomputeHeadroom: Double,
+            triggerMissAtPair: Int? = nil
+        ) -> Double {
+            var controller = LivePresentationController(decoupledPlayoutBound: true, smoothDelayGrowth: false)
+            var lastDelay = 0.0
+            var missCount = 0
+            var lastMissAt = 0.0
+            for idx in 1...24 {
+                let pts = Double(idx) * interval
+                let jitter = (idx % 2 == 0 ? 1.0 : -1.0) * jitterAmp
+                let arrival = 10.0 + pts + jitter
+                let anchor = controller.anchor(pts: pts, arrival: arrival, interval: interval)
+                if triggerMissAtPair == idx {
+                    missCount += 1
+                    lastMissAt = arrival
+                }
+                var pair = controller.beginPair(
+                    sequence: Int64(idx), pts: pts, anchor: anchor, interval: interval,
+                    multiplier: 2, bufferedFrames: 1, now: arrival, learnsCaptureBursts: true,
+                    targetPresentationMissCount: missCount, lastTargetPresentationMissAt: lastMissAt,
+                    precomputeGPUHeadroom: precomputeHeadroom)
+                // Uncorrelated VT compute spike on odd index so arrivalHigh + computeHigh models real 4K UVC.
+                let compute = 0.0175 + ((idx % 7 == 1) ? computeBurst : 0)
+                let ready = arrival + compute
+                _ = pair.frame(pts: pts - outputInterval, ready: ready, bufferedFrames: 1)
+                _ = pair.frame(pts: pts, ready: ready, bufferedFrames: 1)
+                controller.complete(
+                    pair, requiredDelay: pair.requiredDelay, execution: compute, now: ready,
+                    inputArrival: arrival)
+                lastDelay = pair.delay
+            }
+            return lastDelay
+        }
+
+        // Low-jitter 1440p/1080p capture: OFF pins at reqP95 + 1 ms; ON covers 5 ms async GPU precompute.
+        let lowJitterOff = runSteady(jitterAmp: 0.0002, precomputeHeadroom: 0)
+        let lowJitterOn = runSteady(jitterAmp: 0.0002, precomputeHeadroom: 0.005)
+        #expect(lowJitterOn - lowJitterOff >= 0.0035 && lowJitterOn - lowJitterOff <= 0.0045)
+
+        // Low-jitter backoff after targetPresentationMiss: OFF is stuck (0 ms headroom); ON backs off toward +8.33 ms.
+        let lowJitterMissOff = runSteady(jitterAmp: 0.0002, precomputeHeadroom: 0, triggerMissAtPair: 20)
+        let lowJitterMissOn = runSteady(jitterAmp: 0.0002, precomputeHeadroom: 0.005, triggerMissAtPair: 20)
+        #expect(abs(lowJitterMissOff - lowJitterOff) < 1e-6)
+        #expect(lowJitterMissOn > lowJitterOn + 0.002)
+
+        // High-jitter 4K capture (uncorrelated UVC jitter + VT variance): ON matches OFF within 0.000 ms.
+        let highJitterOff = runSteady(jitterAmp: 0.005, computeBurst: 0.006, precomputeHeadroom: 0)
+        let highJitterOn = runSteady(jitterAmp: 0.005, computeBurst: 0.006, precomputeHeadroom: 0.005)
+        #expect(abs(highJitterOn - highJitterOff) < 1e-9)
+    }
+
+    @Test func precomputeLatencyTrackerComputesBoundedP75AndResetsCleanly() {
+        let tracker = HybridInterpolator.PrecomputeLatencyTracker()
+        #expect(tracker.headroomSeconds == 0)
+        tracker.record(seconds: 0.003)
+        tracker.record(seconds: 0.004)
+        tracker.record(seconds: 0.005)
+        #expect(tracker.headroomSeconds == 0)  // Needs >= 4 samples.
+        tracker.record(seconds: 0.006)
+        #expect(abs(tracker.headroomSeconds - 0.005) < 1e-6)
+        // Outliers >= 50 ms or NaN are ignored; valid values > 8 ms clamp to 8 ms.
+        tracker.record(seconds: .nan)
+        tracker.record(seconds: 0.12)
+        for _ in 0..<32 { tracker.record(seconds: 0.015) }
+        #expect(abs(tracker.headroomSeconds - 0.008) < 1e-6)
+        tracker.reset()
+        #expect(tracker.headroomSeconds == 0)
+    }
 }

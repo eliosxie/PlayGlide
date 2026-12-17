@@ -430,6 +430,48 @@ final class HybridInterpolator {
     var hdr10ReferencePQOverride: Bool?
     var preVTHUDInpaintOverride: Bool?
     var hudPersistMinAgeOverride: UInt32?
+    /// Lock-free-friendly rolling tracker for asynchronous `precomputeMotionDetail` GPU completion lag
+    /// (`commit -> completedHandler`), feeding `LivePresentationController` without blocking the producer.
+    final class PrecomputeLatencyTracker: Sendable {
+        private struct State: Sendable {
+            var samples: [Double] = []
+            var nextIndex = 0
+        }
+        private let state = Mutex(State())
+        private let capacity = 32
+
+        func record(seconds: Double) {
+            guard seconds.isFinite, seconds > 0, seconds < 0.05 else { return }
+            state.withLock { s in
+                if s.samples.count < capacity {
+                    s.samples.append(seconds)
+                } else {
+                    s.samples[s.nextIndex] = seconds
+                    s.nextIndex = (s.nextIndex + 1) % capacity
+                }
+            }
+        }
+
+        func reset() {
+            state.withLock {
+                $0.samples.removeAll(keepingCapacity: true)
+                $0.nextIndex = 0
+            }
+        }
+
+        /// Returns rolling P75 completion time (clamped to `[0, 8 ms]`) once at least 4 samples are observed.
+        var headroomSeconds: Double {
+            state.withLock { s in
+                guard s.samples.count >= 4 else { return 0 }
+                let sorted = s.samples.sorted()
+                let idx = min(sorted.count - 1, Int(ceil(Double(sorted.count) * 0.75)) - 1)
+                return min(0.008, max(0, sorted[idx]))
+            }
+        }
+    }
+
+    let precomputeLatencyTracker = PrecomputeLatencyTracker()
+    var precomputeGPUHeadroomSeconds: Double { precomputeLatencyTracker.headroomSeconds }
 
     /// Queries VideoToolbox low-latency interpolation dimension limits on macOS 27+, falling back to macOS 26's
     /// 1080p / 360p bounds when running on macOS 26 or compiling with the Xcode 26 SDK.
@@ -1075,6 +1117,7 @@ final class HybridInterpolator {
         lastHUDPersistPairIDs = nil
         lastPreVTCleanPair = nil
         motionDetailPool?.invalidateAll()
+        precomputeLatencyTracker.reset()
         CVMetalTextureCacheFlush(cache, 0)
     }
 

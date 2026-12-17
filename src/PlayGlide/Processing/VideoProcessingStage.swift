@@ -1407,13 +1407,17 @@ actor FrameProcessor: VideoProcessingStage {
         let presentationMiss =
             (presentation.usesDecoupledPlayoutBound && learnsCaptureBursts)
             ? mailbox.latestTargetPresentationMiss(for: generation) : nil
+        let precomputeHeadroom =
+            (LivePresentationController.asyncPrecomputeHeadroomEnabled && plan.multiplier > 1)
+            ? (hybrid?.precomputeGPUHeadroomSeconds ?? 0) : 0
         activePair = presentation.beginPair(
             sequence: frame.sequence, pts: frame.presentationTime.seconds, anchor: anchor,
             interval: interval, multiplier: plan.multiplier,
             bufferedFrames: settings.presentationMode.bufferedFrames, now: now,
             learnsCaptureBursts: learnsCaptureBursts,
             targetPresentationMissCount: presentationMiss?.count ?? 0,
-            lastTargetPresentationMissAt: presentationMiss?.at ?? 0)
+            lastTargetPresentationMissAt: presentationMiss?.at ?? 0,
+            precomputeGPUHeadroom: precomputeHeadroom)
         let effectiveMultiplier = (activePair?.evaluate == false || activePair?.probe == true) ? 1 : plan.multiplier
         mailbox.mutate(generation) {
             if $0.activeEffectiveMultiplier != effectiveMultiplier {

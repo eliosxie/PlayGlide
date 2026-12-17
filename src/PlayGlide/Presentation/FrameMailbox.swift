@@ -1,6 +1,7 @@
 import CoreMedia
 import Dispatch
 import Foundation
+import Metal
 import Synchronization
 
 enum CaptureDropReason: String, Sendable, CaseIterable {
@@ -534,6 +535,7 @@ struct PipelineStatistics: Sendable {
     var previewCacheHits = 0
     var deferredHybridFallbacks = 0
     var deferredHybridFallbackFailures = 0
+    var unsignaledPrecomputeDeferrals = 0
     var displayInterval: Double = 0
     var displayLead: Double = 0
     var historyResetReasons: [HistoryResetReason: Int] = [:]
@@ -775,9 +777,13 @@ final class FrameMailbox: Sendable {
         }
     }
 
+    private static let sharedEventListener = MTLSharedEventListener()
+
     private struct PreviewWait: Sendable {
         let time: Double
         let refreshInterval: Double?
+        let submissionDeadline: Double?
+        let unsignaledGuardSlack: Double
         let semaphore = DispatchSemaphore(value: 0)
     }
 
@@ -1239,10 +1245,10 @@ final class FrameMailbox: Sendable {
         state.withLock { $0.generation == generation ? $0.statistics.ingressDropped : 0 }
     }
     func enqueue(_ frame: PresentationFrame, countGenerated: Bool = false) {
-        state.withLock {
-            guard $0.generation == frame.generation, $0.accepting else { return }
+        let pendingEventWake: (wait: PreviewWait, precomputed: PrecomputedMotionDetail)? = state.withLock {
+            guard $0.generation == frame.generation, $0.accepting else { return nil }
             if countGenerated && frame.generated { $0.statistics.generated += 1 }
-            guard frame.video.sequence >= $0.minimumSourceSequence else { return }
+            guard frame.video.sequence >= $0.minimumSourceSequence else { return nil }
             if frame.generated && !$0.hasInterpolated {
                 // Record the first genuine interpolation boundary. Only flush legacy untimed warmup
                 // frames; absolute-deadline originals scheduled before this midpoint stay intact.
@@ -1267,7 +1273,7 @@ final class FrameMailbox: Sendable {
                 let pair = timing.pair
                 guard timing.deadline.isFinite, pair.outputInterval.isFinite, pair.outputInterval > 0 else {
                     $0.statistics.presentationDropped += 1
-                    return
+                    return nil
                 }
                 removed = $0.timeline.enqueue(
                     id: frame.id, deadline: timing.deadline, generated: frame.generated,
@@ -1329,27 +1335,89 @@ final class FrameMailbox: Sendable {
                     : $0.timeline.hasStableDueFrame(
                         at: previewWait.time, refreshInterval: previewWait.refreshInterval)
                 if shouldWake {
+                    if let headID = $0.timeline.effectiveHeadID(
+                        at: previewWait.time, refreshInterval: previewWait.refreshInterval),
+                        let pending = Self.pendingUnsignaledPrecompute(
+                            for: headID, in: $0, nowHost: enqueuedAt,
+                            submissionDeadline: previewWait.submissionDeadline,
+                            unsignaledGuardSlack: previewWait.unsignaledGuardSlack)
+                    {
+                        return (previewWait, pending)
+                    }
                     $0.wakePreview()
                 }
+            }
+            return nil
+        }
+        if let pendingEventWake {
+            let wait = pendingEventWake.wait
+            let precomputed = pendingEventWake.precomputed
+            precomputed.event.notify(Self.sharedEventListener, atValue: precomputed.signalValue) { [weak self] _, _ in
+                self?.wakePreviewIfMatching(wait)
+            }
+        }
+    }
+
+    private static func pendingUnsignaledPrecompute(
+        for frameID: UUID, in state: State, nowHost: Double,
+        submissionDeadline: Double?, unsignaledGuardSlack: Double
+    ) -> PrecomputedMotionDetail? {
+        guard unsignaledGuardSlack > 0,
+            let submissionDeadline, submissionDeadline.isFinite,
+            submissionDeadline - nowHost < unsignaledGuardSlack,
+            let frame = state.frames[frameID],
+            frame.generated,
+            let precomputed = frame.hybridRecipe?.precomputedMotionDetail,
+            !precomputed.isGPUReady
+        else { return nil }
+        return precomputed
+    }
+
+    private func wakePreviewIfMatching(_ wait: PreviewWait) {
+        state.withLock {
+            if $0.previewWait?.semaphore === wait.semaphore {
+                $0.wakePreview()
             }
         }
     }
 
     /// Both checking the queue and registering the wait use the enqueue lock, so readiness cannot be missed.
     func waitForReadyPreviewFrame(
-        at time: Double, refreshInterval: Double? = nil, until deadline: DispatchTime
+        at time: Double, refreshInterval: Double? = nil, until deadline: DispatchTime,
+        submissionDeadline: Double? = nil, unsignaledGuardSlack: Double = 0
     ) -> UUID? {
-        let (generation, wait) = state.withLock { (state) -> (UUID?, PreviewWait?) in
-            guard state.accepting else { return (nil, nil) }
-            if !state.timeline.shouldWaitForReadyFrame(
+        let nowHost = unsignaledGuardSlack > 0 ? mediaHostTime() : 0
+        let (generation, wait, pendingPrecompute) = state.withLock {
+            (state) -> (UUID?, PreviewWait?, PrecomputedMotionDetail?) in
+            guard state.accepting else { return (nil, nil, nil) }
+            let timelineReady = !state.timeline.shouldWaitForReadyFrame(
                 at: time, refreshInterval: refreshInterval, wakeHalfSlot: wakeHalfSlot)
+            let pending: PrecomputedMotionDetail?
+            if timelineReady,
+                let headID = state.timeline.effectiveHeadID(at: time, refreshInterval: refreshInterval)
+            {
+                pending = Self.pendingUnsignaledPrecompute(
+                    for: headID, in: state, nowHost: nowHost,
+                    submissionDeadline: submissionDeadline, unsignaledGuardSlack: unsignaledGuardSlack)
+            } else {
+                pending = nil
+            }
+            if (timelineReady && pending == nil)
                 || state.previewWait != nil || DispatchTime.now() >= deadline
             {
-                return (state.generation, nil)
+                return (state.generation, nil, nil)
             }
-            let wait = PreviewWait(time: time, refreshInterval: refreshInterval)
+            let wait = PreviewWait(
+                time: time, refreshInterval: refreshInterval,
+                submissionDeadline: submissionDeadline, unsignaledGuardSlack: unsignaledGuardSlack)
             state.previewWait = wait
-            return (state.generation, wait)
+            return (state.generation, wait, pending)
+        }
+        if let wait, let pendingPrecompute {
+            pendingPrecompute.event.notify(Self.sharedEventListener, atValue: pendingPrecompute.signalValue) {
+                [weak self] _, _ in
+                self?.wakePreviewIfMatching(wait)
+            }
         }
         if let wait, wait.semaphore.wait(timeout: deadline) == .timedOut {
             state.withLock {
@@ -1440,7 +1508,8 @@ final class FrameMailbox: Sendable {
     func acquireAndSelectPreviewFrame(
         at callbackTime: Double, target: Double, now: Double,
         refreshInterval: Double?, displayLead: Double,
-        allowRedundantRedraw: Bool, generation: UUID? = nil
+        allowRedundantRedraw: Bool, generation: UUID? = nil,
+        submissionDeadline: Double? = nil, unsignaledGuardSlack: Double = 0
     ) -> PreviewSelectionResult {
         state.withLock {
             guard $0.accepting, generation == nil || $0.generation == generation else { return .gpuBusy }
@@ -1460,11 +1529,34 @@ final class FrameMailbox: Sendable {
             $0.trace?.append(FrameTraceEvent(.refresh, at: callbackTime, target: target, schedulerTime: now))
             let current = $0.current
             let traceTimeouts = $0.trace != nil
-            let result = $0.timeline.take(now: now, refreshInterval: refreshInterval, traceTimeouts: traceTimeouts) {
-                guard let current, let timing = current.timing, let refreshInterval,
-                    now - timing.deadline <= timing.pair.outputInterval + refreshInterval
-                else { return false }
-                return current.presentation.canPrioritizeRedraw
+            let pendingDeferID: UUID?
+            if let refreshInterval, refreshInterval.isFinite, refreshInterval > 0,
+                let headID = $0.timeline.effectiveHeadID(at: now, refreshInterval: refreshInterval),
+                Self.pendingUnsignaledPrecompute(
+                    for: headID, in: $0, nowHost: callbackTime,
+                    submissionDeadline: submissionDeadline, unsignaledGuardSlack: unsignaledGuardSlack) != nil
+            {
+                pendingDeferID = headID
+            } else {
+                pendingDeferID = nil
+            }
+            var deferredUnsignaled = false
+            let result = $0.timeline.take(
+                now: now, refreshInterval: refreshInterval, traceTimeouts: traceTimeouts,
+                preferCurrent: {
+                    guard let current, let timing = current.timing, let refreshInterval,
+                        now - timing.deadline <= timing.pair.outputInterval + refreshInterval
+                    else { return false }
+                    return current.presentation.canPrioritizeRedraw
+                },
+                shouldDeferCandidate: { id, generated, expires in
+                    guard generated, id == pendingDeferID, let refreshInterval, now + refreshInterval <= expires
+                    else { return false }
+                    deferredUnsignaled = true
+                    return true
+                })
+            if deferredUnsignaled {
+                $0.statistics.unsignaledPrecomputeDeferrals += 1
             }
             $0.statistics.generatedExpired += $0.timeline.expiredGenerated
             $0.statistics.generatedTimedOut += $0.timeline.generatedTimedOut
@@ -1493,7 +1585,9 @@ final class FrameMailbox: Sendable {
             } else {
                 $0.statistics.noDueUpdates += 1
                 if let current = $0.current {
-                    if !allowRedundantRedraw && !current.presentation.canPrioritizeRedraw {
+                    if deferredUnsignaled && !current.presentation.canPrioritizeRedraw {
+                        chosen = nil
+                    } else if !allowRedundantRedraw && !current.presentation.canPrioritizeRedraw {
                         chosen = nil
                     } else if $0.needsScanoutDrain && !current.presentation.canPrioritizeRedraw {
                         $0.needsScanoutDrain = false

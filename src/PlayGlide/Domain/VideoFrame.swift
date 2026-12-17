@@ -172,6 +172,11 @@ final class PrecomputedMotionDetail: @unchecked Sendable {
     func isValid(forDevice registryID: UInt64) -> Bool {
         deviceRegistryID == registryID && pool.isValid(epoch: epoch)
     }
+
+    /// Lock-free atomic check (`MTLEvent.h:64`) of whether background `selectMotion` GPU work has completed.
+    var isGPUReady: Bool {
+        event.signaledValue >= signalValue
+    }
 }
 
 /// Immutable inputs for fusing hybrid midpoint composition directly into the Metal preview pass.
