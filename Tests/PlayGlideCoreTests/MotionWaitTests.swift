@@ -22,6 +22,96 @@ struct MotionWaitTests {
         #expect(completed.fields == nil)
     }
 
+    @Test func adaptiveFlowScaleSupports16By9HD1080InputsOnly() {
+        let low1056 = HybridInterpolator.alignedHD1080Size
+        let low1080 = InputPreset.hd1080.size
+        let low720 = HybridInterpolator.adaptiveFlowScaleSize
+
+        // 4K, 1440p, and 1080p in 2x hd1080 with hardware ME all qualify (both macOS 27 1056p and macOS 26 1080p).
+        #expect(
+            HybridInterpolator.supportsAdaptiveFlowScale(
+                input: InputPreset.uhd4K.size, low: low1056, multiplier: 2, motionEnabled: true))
+        #expect(
+            HybridInterpolator.supportsAdaptiveFlowScale(
+                input: InputPreset.qhd1440.size, low: low1056, multiplier: 2, motionEnabled: true))
+        #expect(
+            HybridInterpolator.supportsAdaptiveFlowScale(
+                input: InputPreset.qhd1440.size, low: low1080, multiplier: 2, motionEnabled: true))
+        #expect(
+            HybridInterpolator.supportsAdaptiveFlowScale(
+                input: InputPreset.hd1080.size, low: low1080, multiplier: 2, motionEnabled: true))
+
+        // Excluded: fast720, 720p input, 3x/4x, window ME disabled, and non-16:9 aspect ratios.
+        #expect(
+            !HybridInterpolator.supportsAdaptiveFlowScale(
+                input: InputPreset.qhd1440.size, low: low720, multiplier: 2, motionEnabled: true))
+        #expect(
+            !HybridInterpolator.supportsAdaptiveFlowScale(
+                input: low720, low: low720, multiplier: 2, motionEnabled: true))
+        #expect(
+            !HybridInterpolator.supportsAdaptiveFlowScale(
+                input: InputPreset.qhd1440.size, low: low1056, multiplier: 4, motionEnabled: true))
+        #expect(
+            !HybridInterpolator.supportsAdaptiveFlowScale(
+                input: InputPreset.hd1080.size, low: low1080, multiplier: 2, motionEnabled: false))
+        #expect(
+            !HybridInterpolator.supportsAdaptiveFlowScale(
+                input: VideoSize(width: 2560, height: 1600), low: VideoSize(width: 1822, height: 1138),
+                multiplier: 2, motionEnabled: true))
+        #expect(
+            !HybridInterpolator.supportsAdaptiveFlowScale(
+                input: VideoSize(width: 2560, height: 1080), low: VideoSize(width: 1920, height: 810),
+                multiplier: 2, motionEnabled: true))
+
+        // ABBA switch OFF (`PLAYGLIDE_ADAPTIVE_SCALE_HD=0`) restores exact legacy 4K-only gating.
+        #expect(
+            HybridInterpolator.supportsAdaptiveFlowScale(
+                input: InputPreset.uhd4K.size, low: low1056, multiplier: 2, motionEnabled: true,
+                hdEnabled: false))
+        #expect(
+            !HybridInterpolator.supportsAdaptiveFlowScale(
+                input: InputPreset.qhd1440.size, low: low1056, multiplier: 2, motionEnabled: true,
+                hdEnabled: false))
+        #expect(
+            !HybridInterpolator.supportsAdaptiveFlowScale(
+                input: InputPreset.hd1080.size, low: low1080, multiplier: 2, motionEnabled: true,
+                hdEnabled: false))
+    }
+
+    @Test func anchorMapSupportsCeil16MacroblockGridsIncluding1080p() {
+        let s1056 = HybridInterpolator.alignedHD1080Size
+        let s1080 = InputPreset.hd1080.size
+        let s720 = HybridInterpolator.adaptiveFlowScaleSize
+
+        #expect(
+            HybridInterpolator.supportsAnchorMap(
+                activeSelectLow: s1056, selectSize: s1056, motionGridSize: VideoSize(width: 120, height: 66)))
+        #expect(
+            HybridInterpolator.supportsAnchorMap(
+                activeSelectLow: s1080, selectSize: s1080, motionGridSize: VideoSize(width: 120, height: 68)))
+        #expect(
+            HybridInterpolator.supportsAnchorMap(
+                activeSelectLow: s720, selectSize: s720, motionGridSize: VideoSize(width: 80, height: 45)))
+
+        // Rejects mismatched select low size or non-16x16 (e.g. 4x4) grids.
+        #expect(
+            !HybridInterpolator.supportsAnchorMap(
+                activeSelectLow: s720, selectSize: s1080, motionGridSize: VideoSize(width: 120, height: 68)))
+        #expect(
+            !HybridInterpolator.supportsAnchorMap(
+                activeSelectLow: s1056, selectSize: s1056, motionGridSize: VideoSize(width: 480, height: 264)))
+
+        // ABBA switch OFF (`PLAYGLIDE_ADAPTIVE_SCALE_HD=0`) restores exact legacy `selectSize == motion * 16` gating.
+        #expect(
+            HybridInterpolator.supportsAnchorMap(
+                activeSelectLow: s1056, selectSize: s1056, motionGridSize: VideoSize(width: 120, height: 66),
+                hdEnabled: false))
+        #expect(
+            !HybridInterpolator.supportsAnchorMap(
+                activeSelectLow: s1080, selectSize: s1080, motionGridSize: VideoSize(width: 120, height: 68),
+                hdEnabled: false))
+    }
+
     @Test func spatialSymmetricSharpenSuppressesPreMetalFXCASOnlyWhenEnabled() {
         #expect(PreviewImageRenderer.effectiveHybridSharpenStrength(recipeSharpen: 0.10, suppressCAS: true) == 0)
         #expect(PreviewImageRenderer.effectiveHybridSharpenStrength(recipeSharpen: 0.14, suppressCAS: true) == 0)

@@ -59,10 +59,10 @@ extension HybridInterpolator {
         let hdrBits =
             isHDR10PQ
             ? PreviewImageRenderer.hdr10ShaderModeBits(referencePQ: resolvedReferencePQ) : 0
-        let wantsAnchorMap =
-            activeSelectLow == selectSize
-            && selectSize.width == motionTexture.width * 16
-            && selectSize.height == motionTexture.height * 16
+        let wantsAnchorMap = Self.supportsAnchorMap(
+            activeSelectLow: activeSelectLow, selectSize: selectSize,
+            motionGridSize: VideoSize(width: motionTexture.width, height: motionTexture.height),
+            hdEnabled: adaptiveScaleHDEnabled)
         guard
             let token = pool.acquire(
                 hasForward: forwardMotionTexture != nil, wantsAnchorMap: wantsAnchorMap,

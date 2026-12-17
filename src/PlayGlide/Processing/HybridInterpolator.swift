@@ -472,6 +472,7 @@ final class HybridInterpolator {
 
     let precomputeLatencyTracker = PrecomputeLatencyTracker()
     var precomputeGPUHeadroomSeconds: Double { precomputeLatencyTracker.headroomSeconds }
+    let adaptiveScaleHDEnabled: Bool
 
     /// Queries VideoToolbox low-latency interpolation dimension limits on macOS 27+, falling back to macOS 26's
     /// 1080p / 360p bounds when running on macOS 26 or compiling with the Xcode 26 SDK.
@@ -591,6 +592,54 @@ final class HybridInterpolator {
         return false
     }
 
+    /// Extends `1056p/1080p ↔ 720p` Adaptive Flow Scale, `ceil(16×16)` `anchorMap`, and Pre-VT HUD separation
+    /// to `1440p` / `1080p` (`PLAYGLIDE_ADAPTIVE_SCALE_HD=0` restores legacy 4K-only gating for single-binary ABBA).
+    static let adaptiveScaleHDEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_ADAPTIVE_SCALE_HD"] != "0"
+
+    /// Adaptive `1080p/1056p ↔ 720p` Flow Scale + Pre-VT HUD separation applies to 16:9 `hd1080`
+    /// capture inputs (`4K`, `1440p`, `1080p`) whose primary VT resolution is `1920×1056` or `1920×1080`
+    /// (`multiplier == 2`, hardware ME enabled), keeping non-16:9 aspect ratios and `fast720` untouched.
+    static func supportsAdaptiveFlowScale(
+        input size: VideoSize, low: VideoSize, multiplier: Int, motionEnabled: Bool,
+        hdEnabled: Bool = adaptiveScaleHDEnabled
+    ) -> Bool {
+        let sizeEligible =
+            hdEnabled
+            ? (size.width >= InputPreset.hd1080.size.width && size.height >= Self.alignedHD1080Size.height)
+            : (size == InputPreset.uhd4K.size)
+        return sizeEligible
+            && low.width == InputPreset.hd1080.size.width
+            && low.height >= Self.alignedHD1080Size.height
+            && low.height <= InputPreset.hd1080.size.height
+            && multiplier == 2
+            && motionEnabled
+    }
+
+    /// Matches `VTMotionEstimationSession(.blockSize16x16)` macroblock grids (`ceil(w/16) × ceil(h/16)`),
+    /// supporting both 16-aligned `1920×1056` (`120×66`) and `1920×1080` (`120×68`, native 1080p and macOS 26).
+    static func supportsAnchorMap(
+        activeSelectLow: VideoSize, selectSize: VideoSize, motionGridSize: VideoSize,
+        hdEnabled: Bool = adaptiveScaleHDEnabled
+    ) -> Bool {
+        guard activeSelectLow == selectSize else { return false }
+        if hdEnabled {
+            return motionGridSize.width == (selectSize.width + 15) / 16
+                && motionGridSize.height == (selectSize.height + 15) / 16
+        }
+        return selectSize.width == motionGridSize.width * 16
+            && selectSize.height == motionGridSize.height * 16
+    }
+
+    /// Returns the chroma siting UV offset to apply when downscaling `low` directly to `720p`:
+    /// zero for already-centered GPU/CPU downscaled `low` buffers (`4K` / `1440p`), or the native source's
+    /// siting offset for zero-copy identity `1080p` (`input == low`) buffers.
+    func fastLowChromaOffset(for frame: VideoFrame) -> SIMD2<Float> {
+        guard input == low else { return .zero }
+        let siting = frame.pixelBuffer.withUnsafeBuffer { PixelConverter.chromaSitingOffset(of: $0) } ?? .zero
+        return siting / SIMD2(Float(low.width), Float(low.height))
+    }
+
     /// Returns 32-aligned `1920×1056` on macOS 27+ when downscaling `>1080p` inputs (`4K` / `1440p`) to
     /// `1920×1080`, eliminating Apple VT's vertical zero-padding border corruption at the source while
     /// leaving macOS 26 (exact 16:9 requirement) and native `1080p` zero-copy identity inputs untouched.
@@ -610,8 +659,10 @@ final class HybridInterpolator {
     init(
         size: VideoSize, low requested: VideoSize? = nil, multiplier: Int = 2, detailMode: DetailMode = .configured,
         bidirectionalMotion: Bool = true,
-        enablesMotionEstimation: Bool? = nil
+        enablesMotionEstimation: Bool? = nil,
+        adaptiveScaleHD: Bool = adaptiveScaleHDEnabled
     ) throws {
+        self.adaptiveScaleHDEnabled = adaptiveScaleHD
         let clampedMultiplier = (multiplier == 3 || multiplier == 4) ? multiplier : 2
         let motionEnabled = enablesMotionEstimation ?? detailMode.usesMotion
         let format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
@@ -701,9 +752,9 @@ final class HybridInterpolator {
             : nil
         destinationPool = try PixelBufferPool(
             size: low, format: format, requirements: configuration.destinationPixelBufferAttributes)
-        if size == InputPreset.uhd4K.size
-            && low.width == InputPreset.hd1080.size.width && low.height >= Self.alignedHD1080Size.height
-            && clampedMultiplier == 2 && motionEnabled,
+        if Self.supportsAdaptiveFlowScale(
+            input: size, low: low, multiplier: clampedMultiplier, motionEnabled: motionEnabled,
+            hdEnabled: adaptiveScaleHD),
             let fastConfig = VTLowLatencyFrameInterpolationConfiguration(
                 frameWidth: Self.adaptiveFlowScaleSize.width,
                 frameHeight: Self.adaptiveFlowScaleSize.height,
@@ -977,10 +1028,10 @@ final class HybridInterpolator {
         motionParams: inout SIMD4<Float>
     ) throws -> [Any] {
         var retainedExtra: [Any] = []
-        let exactAnchorGrid =
-            activeSelectLow == selectSize
-            && selectSize.width == motionTexture.width * 16
-            && selectSize.height == motionTexture.height * 16
+        let exactAnchorGrid = Self.supportsAnchorMap(
+            activeSelectLow: activeSelectLow, selectSize: selectSize,
+            motionGridSize: VideoSize(width: motionTexture.width, height: motionTexture.height),
+            hdEnabled: adaptiveScaleHDEnabled)
         let anchorTexture = exactAnchorGrid ? (anchorTarget ?? resolveMotionAnchorTexture()) : nil
         if let anchorTexture {
             let wantsPreVT = supportsAdaptiveFlowScale && (preVTHUDInpaintOverride ?? Self.preVTHUDInpaintEnabled)
@@ -1402,7 +1453,7 @@ final class HybridInterpolator {
             encoder.setComputePipelineState(shrinkChroma)
             encoder.setTexture(lowPlanes.chroma, index: 0)
             encoder.setTexture(chromaTexture, index: 1)
-            var offset = SIMD2<Float>.zero
+            var offset = fastLowChromaOffset(for: frame)
             encoder.setBytes(&offset, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
             encoder.dispatchThreads(
                 MTLSize(width: half.width, height: half.height, depth: 1),

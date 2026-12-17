@@ -440,7 +440,6 @@ extension HybridInterpolator {
                 encoder.dispatchThreads(
                     MTLSize(width: lowHalf.width, height: lowHalf.height, depth: 1), threadsPerThreadgroup: tg)
             }
-            var zeroOffset = SIMD2<Float>.zero
             if needsFastPrevShrink {
                 encoder.setComputePipelineState(shrinkLuma)
                 encoder.setTexture(lowPrevTex.luma, index: 0)
@@ -450,7 +449,8 @@ extension HybridInterpolator {
                 encoder.setComputePipelineState(shrinkChroma)
                 encoder.setTexture(lowPrevTex.chroma, index: 0)
                 encoder.setTexture(fastPrevTex.chroma, index: 1)
-                encoder.setBytes(&zeroOffset, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
+                var fastPrevOffset = fastLowChromaOffset(for: previous)
+                encoder.setBytes(&fastPrevOffset, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
                 encoder.dispatchThreads(
                     MTLSize(width: fastHalf.width, height: fastHalf.height, depth: 1), threadsPerThreadgroup: tg)
             }
@@ -463,7 +463,8 @@ extension HybridInterpolator {
                 encoder.setComputePipelineState(shrinkChroma)
                 encoder.setTexture(lowCurrTex.chroma, index: 0)
                 encoder.setTexture(fastCurrTex.chroma, index: 1)
-                encoder.setBytes(&zeroOffset, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
+                var fastCurrOffset = fastLowChromaOffset(for: current)
+                encoder.setBytes(&fastCurrOffset, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
                 encoder.dispatchThreads(
                     MTLSize(width: fastHalf.width, height: fastHalf.height, depth: 1), threadsPerThreadgroup: tg)
             }
