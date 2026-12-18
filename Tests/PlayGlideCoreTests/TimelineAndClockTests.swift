@@ -459,4 +459,147 @@ struct TimelineAndClockTests {
             compositedFullscreen: true)
         #expect(windowFS.pqActive && windowFS.linearEDR)
     }
+
+    @Test func highRefreshPacingExtendsBurstLearningAndOverrunRecoveryTo3xAnd4x() {
+        var card = SessionDraft()
+        card.source = .captureCard
+        card.presentationMode = .responsive
+
+        // Legacy OFF matches exact 2×-only baseline.
+        #expect(FrameProcessor.learnsCaptureBursts(settings: card, multiplier: 2, highRefreshPacing: false))
+        #expect(!FrameProcessor.learnsCaptureBursts(settings: card, multiplier: 3, highRefreshPacing: false))
+        #expect(!FrameProcessor.learnsCaptureBursts(settings: card, multiplier: 4, highRefreshPacing: false))
+
+        // ON extends burst learning to 3× and 4× capture-card responsive sessions without affecting window/steady.
+        #expect(FrameProcessor.learnsCaptureBursts(settings: card, multiplier: 2, highRefreshPacing: true))
+        #expect(FrameProcessor.learnsCaptureBursts(settings: card, multiplier: 3, highRefreshPacing: true))
+        #expect(FrameProcessor.learnsCaptureBursts(settings: card, multiplier: 4, highRefreshPacing: true))
+        card.presentationMode = .steady
+        #expect(!FrameProcessor.learnsCaptureBursts(settings: card, multiplier: 3, highRefreshPacing: true))
+        card.presentationMode = .responsive
+        card.source = .window
+        #expect(!FrameProcessor.learnsCaptureBursts(settings: card, multiplier: 3, highRefreshPacing: true))
+
+        // Overrun queueDelay subtraction and post-overrun recovery apply to 3× (40→120) and 4× (30→120) when ON,
+        // preventing a single transient overrun from inflating selectedDelay for seconds.
+        for (multiplier, interval) in [(3, 1.0 / 40.0), (4, 1.0 / 30.0)] {
+            var ctrlOff = LivePresentationController(highRefreshPacing: false)
+            var ctrlOn = LivePresentationController(highRefreshPacing: true)
+            let baseCost = multiplier == 3 ? 0.017 : 0.011
+            let overrunCost = interval + 0.005
+            let now = 100.0
+            for idx in 0..<24 {
+                let pts = Double(idx + 1) * interval
+                let arrival = now + pts
+                let cost = idx == 12 ? overrunCost : baseCost
+                let execStart = idx == 13 ? (now + Double(idx) * interval + overrunCost) : arrival
+                let ready = execStart + cost
+                for isOn in [false, true] {
+                    if isOn {
+                        let anchor = ctrlOn.anchor(pts: pts, arrival: arrival, interval: interval)
+                        var pair = ctrlOn.beginPair(
+                            sequence: Int64(idx), pts: pts, anchor: anchor, interval: interval,
+                            multiplier: multiplier, bufferedFrames: 1, now: arrival, learnsCaptureBursts: true)
+                        _ = pair.frame(
+                            pts: pts - Double(multiplier - 1) * interval / Double(multiplier),
+                            ready: ready, bufferedFrames: 1)
+                        ctrlOn.complete(
+                            pair, requiredDelay: pair.requiredDelay, execution: cost, now: ready,
+                            inputArrival: arrival)
+                    } else {
+                        let anchor = ctrlOff.anchor(pts: pts, arrival: arrival, interval: interval)
+                        var pair = ctrlOff.beginPair(
+                            sequence: Int64(idx), pts: pts, anchor: anchor, interval: interval,
+                            multiplier: multiplier, bufferedFrames: 1, now: arrival, learnsCaptureBursts: false)
+                        _ = pair.frame(
+                            pts: pts - Double(multiplier - 1) * interval / Double(multiplier),
+                            ready: ready, bufferedFrames: 1)
+                        ctrlOff.complete(
+                            pair, requiredDelay: pair.requiredDelay, execution: cost, now: ready,
+                            inputArrival: arrival)
+                    }
+                }
+            }
+            let ptsFinal = 25.0 * interval
+            let arrFinal = now + ptsFinal
+            let pairOff = ctrlOff.beginPair(
+                sequence: 25, pts: ptsFinal,
+                anchor: ctrlOff.anchor(pts: ptsFinal, arrival: arrFinal, interval: interval),
+                interval: interval, multiplier: multiplier, bufferedFrames: 1, now: arrFinal,
+                learnsCaptureBursts: false)
+            let pairOn = ctrlOn.beginPair(
+                sequence: 25, pts: ptsFinal,
+                anchor: ctrlOn.anchor(pts: ptsFinal, arrival: arrFinal, interval: interval),
+                interval: interval, multiplier: multiplier, bufferedFrames: 1, now: arrFinal,
+                learnsCaptureBursts: true)
+            #expect(pairOn.delay <= pairOff.delay + 0.002)
+            #expect(pairOn.delay < interval * 1.55)
+        }
+    }
+
+    @Test func hybridHighRefreshRoutes1080pTo720pHybridOnlyWhenEnabled() {
+        var settings = SessionDraft()
+        settings.source = .captureCard
+        settings.backend = .automatic
+
+        for mult in [InterpolationStrategy.triple, .quadruple] {
+            settings.interpolation = mult
+            let plan1080 = ProcessingPlan(
+                input: InputPreset.hd1080.size, output: InputPreset.hd1080.size,
+                backend: .lowLatency, multiplier: mult.rawValue, spatial: false)
+            let plan720 = ProcessingPlan(
+                input: InputPreset.hd720.size, output: InputPreset.hd720.size,
+                backend: .lowLatency, multiplier: mult.rawValue, spatial: false)
+            let plan4K = ProcessingPlan(
+                input: InputPreset.uhd4K.size, output: InputPreset.uhd4K.size,
+                backend: .frameRateConversion, multiplier: mult.rawValue, spatial: false)
+
+            // OFF keeps legacy 4K/1440p-only routing; ON adds 1080p while leaving 720p native.
+            #expect(
+                !FrameProcessor.usesHybridHighRefresh(
+                    size: InputPreset.hd1080.size, plan: plan1080, settings: settings, highRefreshPacing: false))
+            #expect(
+                FrameProcessor.usesHybridHighRefresh(
+                    size: InputPreset.hd1080.size, plan: plan1080, settings: settings, highRefreshPacing: true))
+            #expect(
+                !FrameProcessor.usesHybridHighRefresh(
+                    size: InputPreset.hd720.size, plan: plan720, settings: settings, highRefreshPacing: true))
+            #expect(
+                FrameProcessor.usesHybridHighRefresh(
+                    size: InputPreset.uhd4K.size, plan: plan4K, settings: settings, highRefreshPacing: false))
+            #expect(
+                FrameProcessor.usesHybridHighRefresh(
+                    size: InputPreset.uhd4K.size, plan: plan4K, settings: settings, highRefreshPacing: true))
+        }
+
+        // 4× on 59.94/60 Hz transport must passthrough 60 fps content instead of attempting 240 fps,
+        // while keeping 30/29.97 fps content interpolated and restoring legacy OFF parity.
+        let tick60 = 1001.0 / 60_000.0
+        #expect(
+            FrameProcessor.shouldPassthroughHighRefresh(
+                deltaSeconds: tick60, schedulingSeconds: nil, transportSeconds: tick60,
+                multiplier: 4, inputSize: InputPreset.uhd4K.size, source: .captureCard,
+                contentMode: .automatic, hybridQuality: .hd1080, highRefreshPacing: true))
+        #expect(
+            !FrameProcessor.shouldPassthroughHighRefresh(
+                deltaSeconds: 2.0 * tick60, schedulingSeconds: nil, transportSeconds: tick60,
+                multiplier: 4, inputSize: InputPreset.uhd4K.size, source: .captureCard,
+                contentMode: .automatic, hybridQuality: .hd1080, highRefreshPacing: true))
+        #expect(
+            !FrameProcessor.shouldPassthroughHighRefresh(
+                deltaSeconds: tick60, schedulingSeconds: nil, transportSeconds: tick60,
+                multiplier: 4, inputSize: InputPreset.uhd4K.size, source: .captureCard,
+                contentMode: .automatic, hybridQuality: .hd1080, highRefreshPacing: false))
+
+        // 3×/4× extend repeated-transport & harmonic cadence protection and triple-buffered in-flight limit.
+        settings.interpolation = .quadruple
+        #expect(settings.preservesRepeatedTransportCadence(highRefreshPacing: true))
+        #expect(!settings.preservesRepeatedTransportCadence(highRefreshPacing: false))
+        #expect(PipelineSession.usesAdaptiveHarmonicRate(for: settings, highRefreshPacing: true))
+        #expect(!PipelineSession.usesAdaptiveHarmonicRate(for: settings, highRefreshPacing: false))
+        #expect(FrameMailbox.maximumInFlight(multiplier: 2, highRefreshPacing: true) == 2)
+        #expect(FrameMailbox.maximumInFlight(multiplier: 3, highRefreshPacing: true) == 3)
+        #expect(FrameMailbox.maximumInFlight(multiplier: 4, highRefreshPacing: true) == 3)
+        #expect(FrameMailbox.maximumInFlight(multiplier: 4, highRefreshPacing: false) == 2)
+    }
 }

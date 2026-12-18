@@ -474,6 +474,18 @@ final class HybridInterpolator {
     var precomputeGPUHeadroomSeconds: Double { precomputeLatencyTracker.headroomSeconds }
     let adaptiveScaleHDEnabled: Bool
     let windowMotionEstimationEnabled: Bool
+    let highRefreshPacingEnabled: Bool
+
+    /// Lazily sizes the precomputed motion-detail texture pool so multi-phase 3×/4× bursts
+    /// (emitting 2–3 generated frames within ~7–11 ms) never exhaust slots and fall back to inline
+    /// `previewSelectMotion` on the 120 Hz display link, while keeping 2× strictly at 3 slots.
+    static func motionDetailPoolCapacity(
+        multiplier: Int,
+        highRefreshPacing: Bool = LivePresentationController.highRefreshPacingEnabled
+    ) -> Int {
+        guard highRefreshPacing, multiplier >= 3 else { return MotionDetailSlotPool.capacity }
+        return multiplier >= 4 ? 8 : 6
+    }
 
     /// Queries VideoToolbox low-latency interpolation dimension limits on macOS 27+, falling back to macOS 26's
     /// 1080p / 360p bounds when running on macOS 26 or compiling with the Xcode 26 SDK.
@@ -677,10 +689,12 @@ final class HybridInterpolator {
         bidirectionalMotion: Bool = true,
         enablesMotionEstimation: Bool? = nil,
         adaptiveScaleHD: Bool = adaptiveScaleHDEnabled,
-        windowMotionEstimation: Bool = windowMotionEstimationEnabled
+        windowMotionEstimation: Bool = windowMotionEstimationEnabled,
+        highRefreshPacing: Bool = LivePresentationController.highRefreshPacingEnabled
     ) throws {
         self.adaptiveScaleHDEnabled = adaptiveScaleHD
         self.windowMotionEstimationEnabled = windowMotionEstimation
+        self.highRefreshPacingEnabled = highRefreshPacing
         let clampedMultiplier = (multiplier == 3 || multiplier == 4) ? multiplier : 2
         let motionEnabled = enablesMotionEstimation ?? detailMode.usesMotion
         let format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange

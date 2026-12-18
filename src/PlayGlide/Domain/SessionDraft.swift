@@ -68,10 +68,15 @@ struct SessionDraft: Sendable, Equatable {
             && Self.stableWindowCadenceEnabled
     }
 
-    var preservesRepeatedTransportCadence: Bool {
-        contentMode == .automatic && interpolation == .double && presentationMode == .responsive
+    func preservesRepeatedTransportCadence(
+        highRefreshPacing: Bool = LivePresentationController.highRefreshPacingEnabled
+    ) -> Bool {
+        let supportedMultiplier = highRefreshPacing ? interpolation.rawValue >= 2 : interpolation == .double
+        return contentMode == .automatic && supportedMultiplier && presentationMode == .responsive
             && (source == .captureCard || (source == .testPattern && testSignal.repeats == 2))
     }
+
+    var preservesRepeatedTransportCadence: Bool { preservesRepeatedTransportCadence() }
 
     /// True when switching to `next` changes any setting relevant to the active input source.
     /// Background capture-card discovery updating `deviceID`/`formatID` while running a window

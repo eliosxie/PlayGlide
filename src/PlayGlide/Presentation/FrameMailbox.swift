@@ -797,6 +797,7 @@ final class FrameMailbox: Sendable {
         var accepting = false
         var hasInterpolated = false
         var inFlight = 0
+        var maxInFlight = 2
         var gpuBusySince: Double?
         var timelineCapacity = 8
         var timelineRevision: UInt64 = 0
@@ -955,11 +956,27 @@ final class FrameMailbox: Sendable {
         state.withLock { $0.accepting && $0.generation == generation && $0.surface.isStable(for: seconds, now: now) }
     }
 
-    func configureAudioSynchronization(_ generation: UUID, enabled: Bool) {
+    /// In-flight preview GPU command limit: stays at 2 for 1×/2× (60 fps) and expands to 3 for 3×/4× (up to 120 fps)
+    /// when `highRefreshPacing` is enabled, matching `CAMetalLayer.maximumDrawableCount = 3` (`QuartzCore/CAMetalLayer.h`).
+    static func maximumInFlight(
+        multiplier: Int,
+        highRefreshPacing: Bool = LivePresentationController.highRefreshPacingEnabled
+    ) -> Int {
+        (highRefreshPacing && multiplier >= 3) ? 3 : 2
+    }
+
+    func configureAudioSynchronization(
+        _ generation: UUID, enabled: Bool,
+        highRefreshMultiplier: Int = 1,
+        highRefreshPacing: Bool = LivePresentationController.highRefreshPacingEnabled
+    ) {
         state.withLock {
             guard $0.generation == generation, $0.frames.isEmpty else { return }
-            // Steady audio playback at the 120 fps ceiling needs more than eight ready images.
-            $0.timelineCapacity = enabled ? 16 : 8
+            // Steady audio playback and 3×/4× high-refresh bursts at the 120 fps ceiling need more than 8 slots.
+            let needsExpandedQueue = enabled || (highRefreshPacing && highRefreshMultiplier >= 3)
+            $0.timelineCapacity = needsExpandedQueue ? 16 : 8
+            $0.maxInFlight = Self.maximumInFlight(
+                multiplier: highRefreshMultiplier, highRefreshPacing: highRefreshPacing)
             $0.timeline = FrameTimeline(capacity: $0.timelineCapacity)
         }
     }
@@ -1514,7 +1531,7 @@ final class FrameMailbox: Sendable {
         state.withLock {
             guard $0.accepting, generation == nil || $0.generation == generation else { return .gpuBusy }
             $0.statistics.displayUpdates += 1
-            guard $0.inFlight < 2 else {
+            guard $0.inFlight < $0.maxInFlight else {
                 $0.statistics.gpuBusyUpdates += 1
                 $0.trace?.append(FrameTraceEvent(.gpuBusy, at: callbackTime, target: target))
                 if let since = $0.gpuBusySince {
@@ -1636,7 +1653,7 @@ final class FrameMailbox: Sendable {
         state.withLock {
             guard $0.accepting, generation == nil || $0.generation == generation else { return false }
             $0.statistics.displayUpdates += 1
-            guard $0.inFlight < 2 else {
+            guard $0.inFlight < $0.maxInFlight else {
                 $0.statistics.gpuBusyUpdates += 1
                 $0.trace?.append(FrameTraceEvent(.gpuBusy, at: time, target: target))
                 if let since = $0.gpuBusySince {

@@ -130,4 +130,14 @@ struct MotionWaitTests {
         #expect(HybridInterpolator.supportsMotionEstimationInput(pixelFormat: bgra, windowMotionEnabled: true))
         #expect(!HybridInterpolator.supportsMotionEstimationInput(pixelFormat: yuy2, windowMotionEnabled: true))
     }
+
+    @Test func highRefreshMotionDetailPoolCapacity() {
+        // 2× always retains 3 slots; 3×/4× expand lazily only when highRefreshPacing is enabled.
+        #expect(HybridInterpolator.motionDetailPoolCapacity(multiplier: 2, highRefreshPacing: false) == 3)
+        #expect(HybridInterpolator.motionDetailPoolCapacity(multiplier: 2, highRefreshPacing: true) == 3)
+        #expect(HybridInterpolator.motionDetailPoolCapacity(multiplier: 3, highRefreshPacing: false) == 3)
+        #expect(HybridInterpolator.motionDetailPoolCapacity(multiplier: 3, highRefreshPacing: true) == 6)
+        #expect(HybridInterpolator.motionDetailPoolCapacity(multiplier: 4, highRefreshPacing: false) == 3)
+        #expect(HybridInterpolator.motionDetailPoolCapacity(multiplier: 4, highRefreshPacing: true) == 8)
+    }
 }

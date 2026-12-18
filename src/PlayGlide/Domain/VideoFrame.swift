@@ -52,15 +52,17 @@ final class MotionDetailSlotPool: @unchecked Sendable {
 
     let deviceRegistryID: UInt64
     let selectSize: VideoSize
+    let capacity: Int
     let sharedEvent: any MTLSharedEvent
     private let device: any MTLDevice
     private let state = Mutex(State())
 
-    init?(device: any MTLDevice, selectSize: VideoSize) {
+    init?(device: any MTLDevice, selectSize: VideoSize, capacity: Int = MotionDetailSlotPool.capacity) {
         guard selectSize.width > 0, selectSize.height > 0, let event = device.makeSharedEvent() else { return nil }
         self.device = device
         self.deviceRegistryID = device.registryID
         self.selectSize = selectSize
+        self.capacity = max(1, capacity)
         self.sharedEvent = event
     }
 
@@ -81,7 +83,7 @@ final class MotionDetailSlotPool: @unchecked Sendable {
                         state.nextEventValue, state.epoch
                     )
                 }
-                guard state.slots.count < Self.capacity else {
+                guard state.slots.count < capacity else {
                     state.exhaustionFallbacks += 1
                     return nil
                 }

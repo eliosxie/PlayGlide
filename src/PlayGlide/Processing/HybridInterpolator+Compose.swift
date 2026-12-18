@@ -20,7 +20,10 @@ extension HybridInterpolator {
         let selectPrevBuffer = selectPreviousLow ?? previousLow
         let selectCurrBuffer = selectCurrentLow ?? currentLow
         if motionDetailPool == nil {
-            motionDetailPool = MotionDetailSlotPool(device: device, selectSize: selectSize)
+            let poolCapacity = Self.motionDetailPoolCapacity(
+                multiplier: multiplier, highRefreshPacing: highRefreshPacingEnabled)
+            motionDetailPool = MotionDetailSlotPool(
+                device: device, selectSize: selectSize, capacity: poolCapacity)
         }
         guard let pool = motionDetailPool else { return nil }
         guard let lowA = try? planes(selectPrevBuffer, size: activeSelectLow),

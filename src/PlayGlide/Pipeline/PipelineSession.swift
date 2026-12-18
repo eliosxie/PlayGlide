@@ -60,8 +60,13 @@ actor PipelineSession {
 
     func activeQoSClass() -> qos_class_t { qos_class_self() }
 
-    private static func usesAdaptiveHarmonicRate(for settings: SessionDraft) -> Bool {
-        settings.source != .window && settings.interpolation == .double
+    static func usesAdaptiveHarmonicRate(
+        for settings: SessionDraft,
+        highRefreshPacing: Bool = LivePresentationController.highRefreshPacingEnabled
+    ) -> Bool {
+        let supportedMultiplier =
+            highRefreshPacing ? settings.interpolation.rawValue >= 2 : settings.interpolation == .double
+        return settings.source != .window && supportedMultiplier
     }
 
     private static func makeCadence(
@@ -136,7 +141,8 @@ actor PipelineSession {
             allow120HzCapture: allow120HzCapture
         )
         mailbox.configureAudioSynchronization(
-            generation, enabled: settings.source == .captureCard && settings.audioEnabled)
+            generation, enabled: settings.source == .captureCard && settings.audioEnabled,
+            highRefreshMultiplier: settings.interpolation.rawValue)
     }
 
     @discardableResult
@@ -201,6 +207,9 @@ actor PipelineSession {
                             mailbox.flush(
                                 generation, fromSequence: frame.sequence,
                                 preserveAudioAnchor: true)
+                            mailbox.configureAudioSynchronization(
+                                generation, enabled: next.source == .captureCard && next.audioEnabled,
+                                highRefreshMultiplier: next.interpolation.rawValue)
                         }
                         let wantsHold = PerformanceHold.applies(to: next)
                         if wantsHold && hold == nil {

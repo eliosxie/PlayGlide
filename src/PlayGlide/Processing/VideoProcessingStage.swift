@@ -138,6 +138,25 @@ actor FrameProcessor: VideoProcessingStage {
                 || supportsWindowHybrid(size: size, settings: settings, windowHybridAllowed: windowHybridAllowed))
     }
 
+    static func usesHybridHighRefresh(
+        size: VideoSize, plan: ProcessingPlan, settings: SessionDraft,
+        hybridAllowed: Bool = true,
+        highRefreshPacing: Bool = LivePresentationController.highRefreshPacingEnabled
+    ) -> Bool {
+        guard plan.multiplier == 3 || plan.multiplier == 4, hybridAllowed,
+            settings.backend == .automatic, settings.source != .window
+        else { return false }
+        if plan.backend == .frameRateConversion
+            && (size == InputPreset.uhd4K.size || size == InputPreset.qhd1440.size)
+        {
+            return true
+        }
+        return highRefreshPacing
+            && (plan.backend == .lowLatency || plan.backend == .frameRateConversion)
+            && size.width >= InputPreset.hd1080.size.width && size.height > 720
+            && size.width.isMultiple(of: 2) && size.height.isMultiple(of: 2)
+    }
+
     static let videoProcessingErrorDomain = "com.apple.VideoProcessing"
     static let videoProcessingNotInitializedCode = -12911
     static let hybridLowFallbackHeight = 720
@@ -233,6 +252,7 @@ actor FrameProcessor: VideoProcessingStage {
     private let spatialHotToggleEnabled: Bool
     private let zeroCopyVTInputEnabled: Bool
     private let adaptiveFlowScalePreSwitchEnabled: Bool
+    private let highRefreshPacingEnabled: Bool
     private var usesStableWindowCadence: Bool
     private var plan: ProcessingPlan?
     private var processor: VTFrameProcessor?
@@ -299,6 +319,7 @@ actor FrameProcessor: VideoProcessingStage {
         spatialHotToggleEnabled: Bool = true,
         zeroCopyVTInputEnabled: Bool = true,
         adaptiveFlowScalePreSwitchEnabled: Bool = true,
+        highRefreshPacingEnabled: Bool = LivePresentationController.highRefreshPacingEnabled,
         hybridVTStreamObserver: HybridVTStreamObserver? = nil
     ) {
         self.settings = settings
@@ -319,12 +340,14 @@ actor FrameProcessor: VideoProcessingStage {
         self.spatialHotToggleEnabled = spatialHotToggleEnabled
         self.zeroCopyVTInputEnabled = zeroCopyVTInputEnabled
         self.adaptiveFlowScalePreSwitchEnabled = adaptiveFlowScalePreSwitchEnabled
+        self.highRefreshPacingEnabled = highRefreshPacingEnabled
         self.hybridVTStreamObserver = hybridVTStreamObserver
+        self.presentation = LivePresentationController(highRefreshPacing: highRefreshPacingEnabled)
         usesStableWindowCadence = settings.usesStableWindowCadence
     }
 
     private func configure(size: VideoSize) throws {
-        presentation = LivePresentationController()
+        presentation = LivePresentationController(highRefreshPacing: highRefreshPacingEnabled)
         processor?.endSession()
         processor = nil
         previous = nil
@@ -355,10 +378,9 @@ actor FrameProcessor: VideoProcessingStage {
         let hybrid2x =
             (plan.backend == .opticalFlow || lowLatencyHybrid2x) && plan.multiplier == 2 && hybridAllowed
             && settings.backend == .automatic && (settings.source != .window || windowHybrid2x)
-        let hybridHighRefresh =
-            plan.backend == .frameRateConversion && (plan.multiplier == 3 || plan.multiplier == 4) && hybridAllowed
-            && settings.backend == .automatic && settings.source != .window
-            && (size == InputPreset.uhd4K.size || size == InputPreset.qhd1440.size)
+        let hybridHighRefresh = Self.usesHybridHighRefresh(
+            size: size, plan: plan, settings: settings, hybridAllowed: hybridAllowed,
+            highRefreshPacing: highRefreshPacingEnabled)
         // Tall windows can pass VT's size limits and still fail during frame processing.
         let requestedHybridHeight = settings.hybridQuality.maxLowHeight ?? (settings.source == .window ? 1080 : nil)
         let hybridHeight: Int? =
@@ -383,7 +405,8 @@ actor FrameProcessor: VideoProcessingStage {
                 do {
                     let hybrid = try HybridInterpolator(
                         size: size, low: low, multiplier: plan.multiplier, enablesMotionEstimation: enablesME,
-                        windowMotionEstimation: windowMotionEstimationAllowed)
+                        windowMotionEstimation: windowMotionEstimationAllowed,
+                        highRefreshPacing: highRefreshPacingEnabled)
                     hybrid.hdr10ReferencePQOverride = settings.hdrDisplayStyle == .reference ? true : nil
                     self.hybrid = hybrid
                     let fallbackFrom = hybridLowFallbackFromSize
@@ -1331,7 +1354,8 @@ actor FrameProcessor: VideoProcessingStage {
         dynamicCadenceCap: Bool = true,
         interactiveSixtyGuard: Bool = true,
         allow120HzCapture: Bool = true,
-        sixtyToOneTwentyOnSixtyHz: Bool = FrameProcessor.sixtyToOneTwentyOnSixtyHzEnabled
+        sixtyToOneTwentyOnSixtyHz: Bool = FrameProcessor.sixtyToOneTwentyOnSixtyHzEnabled,
+        highRefreshPacing: Bool = LivePresentationController.highRefreshPacingEnabled
     ) -> Bool {
         guard multiplier > 1, source != .window else { return false }
         let effectiveDelta = min(deltaSeconds, schedulingSeconds ?? deltaSeconds)
@@ -1344,8 +1368,15 @@ actor FrameProcessor: VideoProcessingStage {
             let projectedFPS = Double(multiplier) / max(0.001, effectiveDelta)
             return projectedFPS > 125.0
         }
-        if allow120HzCapture && multiplier == 3 && ContentCadence.isSixtyHzTransport(transportSeconds) {
-            return effectiveDelta < 1.0 / 45.0
+        if allow120HzCapture && ContentCadence.isSixtyHzTransport(transportSeconds) {
+            if highRefreshPacing && multiplier >= 3 {
+                // Keep 3× (<=45 fps) and 4× (<=33.75 fps) bounded to the 120 Hz ceiling on 59.94/60 Hz transport
+                // so 60 fps menus/bursts take clean 1× passthrough instead of attempting 180/240 fps interpolation.
+                return Double(multiplier) / max(0.001, effectiveDelta) > 135.0
+            }
+            if multiplier == 3 {
+                return effectiveDelta < 1.0 / 45.0
+            }
         }
         guard dynamicCadenceCap, multiplier == 2,
             contentMode == .automatic || interactiveSixtyGuard
@@ -1372,7 +1403,8 @@ actor FrameProcessor: VideoProcessingStage {
             transportSeconds: transportDuration.seconds, multiplier: plan.multiplier,
             inputSize: plan.input, source: settings.source, contentMode: settings.contentMode,
             hybridQuality: settings.hybridQuality, dynamicCadenceCap: dynamicCadenceCapEnabled,
-            interactiveSixtyGuard: interactiveSixtyGuardEnabled, allow120HzCapture: allow120HzCapture)
+            interactiveSixtyGuard: interactiveSixtyGuardEnabled, allow120HzCapture: allow120HzCapture,
+            highRefreshPacing: highRefreshPacingEnabled)
     }
 
     private func emitPassthrough(
@@ -1407,12 +1439,17 @@ actor FrameProcessor: VideoProcessingStage {
                 displayIntervalHint: nil, readyTime: ready, timing: timing))
     }
 
-    static func learnsCaptureBursts(settings: SessionDraft, multiplier: Int) -> Bool {
-        settings.source == .captureCard && settings.presentationMode == .responsive && multiplier == 2
+    static func learnsCaptureBursts(
+        settings: SessionDraft, multiplier: Int,
+        highRefreshPacing: Bool = LivePresentationController.highRefreshPacingEnabled
+    ) -> Bool {
+        guard settings.source == .captureCard && settings.presentationMode == .responsive else { return false }
+        return highRefreshPacing ? multiplier >= 2 : multiplier == 2
     }
 
     private func beginPair(_ frame: VideoFrame, anchor: Double, interval: Double, plan: ProcessingPlan) {
-        let learnsCaptureBursts = Self.learnsCaptureBursts(settings: settings, multiplier: plan.multiplier)
+        let learnsCaptureBursts = Self.learnsCaptureBursts(
+            settings: settings, multiplier: plan.multiplier, highRefreshPacing: highRefreshPacingEnabled)
         let now = mediaHostTime()
         let presentationMiss =
             (presentation.usesDecoupledPlayoutBound && learnsCaptureBursts)

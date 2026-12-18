@@ -675,6 +675,12 @@ struct LivePresentationController: Sendable {
     static let asyncPrecomputeHeadroomEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_ASYNC_PRECOMPUTE_HEADROOM"] != "0"
 
+    /// Extend capture-burst learning, decoupled playout bound, post-overrun recovery, lazy precompute slot
+    /// sizing, timeline headroom, and 1080p 720p-Hybrid ANE routing to 3×/4× high-refresh sessions while keeping
+    /// 1×/2× paths bit-exact (`PLAYGLIDE_HIGH_REFRESH_PACING=0` restores legacy 2×-only gating for ABBA).
+    static let highRefreshPacingEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_HIGH_REFRESH_PACING"] != "0"
+
     private var samples: [Sample] = []
     private var arrivalSamples: [Sample] = []
     private var computeSamples: [Sample] = []
@@ -702,6 +708,7 @@ struct LivePresentationController: Sendable {
     private let decoupledPlayoutBound: Bool
     private let smoothDelayGrowth: Bool
     private let preservesLongPassthroughHold: Bool
+    private let highRefreshPacing: Bool
     private var overrunEndedAt: Double?
     private var previousInterval = 0.0
     private var work: [WorkSample] = []
@@ -724,13 +731,15 @@ struct LivePresentationController: Sendable {
         preservesLongPassthroughHold: Bool = true,
         adaptiveDelayFloor: Bool = true,
         decoupledPlayoutBound: Bool = LivePresentationController.decoupledPlayoutBoundEnabled,
-        smoothDelayGrowth: Bool = LivePresentationController.smoothDelayGrowthEnabled
+        smoothDelayGrowth: Bool = LivePresentationController.smoothDelayGrowthEnabled,
+        highRefreshPacing: Bool = LivePresentationController.highRefreshPacingEnabled
     ) {
         self.adaptiveShrinkCooldown = adaptiveShrinkCooldown
         self.preservesLongPassthroughHold = preservesLongPassthroughHold
         self.adaptiveDelayFloor = adaptiveDelayFloor
         self.decoupledPlayoutBound = decoupledPlayoutBound
         self.smoothDelayGrowth = smoothDelayGrowth
+        self.highRefreshPacing = highRefreshPacing
     }
 
     mutating func resetTiming(retainingReadinessAt now: Double? = nil, preservingClock: Bool = false) {
@@ -877,7 +886,8 @@ struct LivePresentationController: Sendable {
             ? interval : required[min(required.count - 1, Int(ceil(Double(required.count) * 0.95)) - 1)]
         let healthyTail = samples.suffix(Self.minimumReadinessSamples)
         let recoveringFromOverrun: Bool
-        if multiplier == 2, bufferedFrames == 1, let overrunEndedAt,
+        let supportsOverrunRecovery = highRefreshPacing ? (multiplier >= 2) : (multiplier == 2)
+        if supportsOverrunRecovery, bufferedFrames == 1, let overrunEndedAt,
             now - overrunEndedAt <= 2.0, !bootstrap, let first = healthyTail.first, first.time > overrunEndedAt,
             let recentRequired = healthyTail.lazy.map(\.required).max()
         {
@@ -1033,7 +1043,8 @@ struct LivePresentationController: Sendable {
     ) {
         guard pair.evaluate, execution.isFinite, execution >= 0 else { return }
         let previous = work.last
-        if !held, pair.multiplier == 2, inputArrival != nil, execution > pair.interval {
+        let supportsOverrunTracking = highRefreshPacing ? (pair.multiplier >= 2) : (pair.multiplier == 2)
+        if !held, supportsOverrunTracking, inputArrival != nil, execution > pair.interval {
             overrunEndedAt = now
         }
         // Learn recurring short UVC bursts in the affected mode. Long holds would consume
@@ -1043,7 +1054,7 @@ struct LivePresentationController: Sendable {
             !contentHitch || shortCaptureBurst || pair.bootstrap || samples.count < Self.minimumReadinessSamples
         if !held, recordReadiness, requiredDelay.isFinite, requiredDelay > 0, requiredDelay < 2 {
             let queueDelay: Double
-            if hasWorkInCurrentTiming, !pair.bootstrap, !pair.resumesAfterHold, pair.multiplier == 2,
+            if hasWorkInCurrentTiming, !pair.bootstrap, !pair.resumesAfterHold, supportsOverrunTracking,
                 let inputArrival, inputArrival.isFinite,
                 let previous, previous.cost > previous.budget, !previous.severe,
                 execution <= pair.interval * 0.9, transportIntervalWhenDropping == nil,
