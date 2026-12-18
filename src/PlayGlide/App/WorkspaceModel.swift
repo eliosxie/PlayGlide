@@ -924,7 +924,11 @@ final class WorkspaceModel {
     }
     var effectiveHDR10Active: Bool {
         let activeSettings = applied ?? draft
-        guard active, !stopRequested, activeSettings.source == .captureCard else { return false }
+        guard active, !stopRequested else { return false }
+        if activeSettings.source == .window {
+            return activeSettings.windowHDR && WindowCaptureSource.hdrCaptureEnabled
+        }
+        guard activeSettings.source == .captureCard else { return false }
         switch activeSettings.colorMode {
         case .sdrRec709: return false
         case .hdr10PQ: return true

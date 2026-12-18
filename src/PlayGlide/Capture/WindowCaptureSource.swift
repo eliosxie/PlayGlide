@@ -2,10 +2,40 @@ import AppKit
 import CoreImage
 import CoreMedia
 import CoreVideo
+import Darwin
 // ScreenCaptureKit's Objective-C control objects lack Swift Sendable annotations.
 // Filter/stream lifecycle stays on WindowCaptureSource; pixel data stays on its serial callback queue.
 @preconcurrency import ScreenCaptureKit
 import Synchronization
+
+/// Converts `SCStreamFrameInfo.displayTime` Mach absolute ticks (`SCStream.h:418-421`) into
+/// `CACurrentMediaTime()` seconds (`CABase.h:124-127`) with sanity bounds against callback arrival.
+enum WindowCaptureTiming {
+    private static let secondsPerTick: Double = {
+        var info = mach_timebase_info_data_t()
+        guard mach_timebase_info(&info) == KERN_SUCCESS, info.denom > 0 else { return 0 }
+        return (Double(info.numer) / Double(info.denom)) / 1_000_000_000.0
+    }()
+
+    static func seconds(fromMachAbsoluteTicks ticks: UInt64, secondsPerTick: Double = secondsPerTick) -> Double? {
+        guard ticks > 0, secondsPerTick.isFinite, secondsPerTick > 0 else { return nil }
+        let value = Double(ticks) * secondsPerTick
+        return value.isFinite && value > 0 ? value : nil
+    }
+
+    static func resolvedArrival(
+        displayTimeInfo: Any?, callbackArrival: Double, secondsPerTick: Double = secondsPerTick
+    ) -> Double {
+        guard callbackArrival.isFinite, let number = displayTimeInfo as? NSNumber else { return callbackArrival }
+        let rawTicks = number.uint64Value
+        guard let displaySeconds = seconds(fromMachAbsoluteTicks: rawTicks, secondsPerTick: secondsPerTick) else {
+            return callbackArrival
+        }
+        let lag = callbackArrival - displaySeconds
+        guard lag >= -0.002, lag <= 0.15 else { return callbackArrival }
+        return displaySeconds
+    }
+}
 
 final class WindowCaptureDimensions: Sendable {
     private let size = Mutex<VideoSize?>(nil)
@@ -151,7 +181,24 @@ struct PendingWindowSurface: @unchecked Sendable {
     let duration: CMTime
     let sequence: Int64
     let arrivalTime: Double
+    let callbackArrivalTime: Double
     let epoch: UInt64
+
+    init(
+        sampleBuffer: CMSampleBuffer, geometry: WindowFrameGeometry, outputSize: VideoSize,
+        presentationTime: CMTime, duration: CMTime, sequence: Int64, arrivalTime: Double,
+        callbackArrivalTime: Double? = nil, epoch: UInt64
+    ) {
+        self.sampleBuffer = sampleBuffer
+        self.geometry = geometry
+        self.outputSize = outputSize
+        self.presentationTime = presentationTime
+        self.duration = duration
+        self.sequence = sequence
+        self.arrivalTime = arrivalTime
+        self.callbackArrivalTime = callbackArrivalTime ?? arrivalTime
+        self.epoch = epoch
+    }
 }
 
 /// One immutable latest surface. Sampling does not manufacture new content when the window is unchanged.
@@ -189,7 +236,7 @@ final class WindowFrameSampler: Sendable {
         state.withLock {
             if $0.pending != nil { $0.surfacesSkipped += 1 }
             $0.pending = pending
-            if phaseLockActive { $0.phaseLock.observeArrival(pending.arrivalTime) }
+            if phaseLockActive { $0.phaseLock.observeArrival(pending.callbackArrivalTime) }
         }
     }
 
@@ -345,6 +392,66 @@ final class WindowSharingPicker: NSObject, SCContentSharingPickerObserver {
 }
 
 actor WindowCaptureSource: VideoCaptureSource {
+    /// Enables `SCStreamFrameInfoDisplayTime` arrival anchoring, native-refresh `kCMTimeZero`, and
+    /// `queueDepth = 4` in `.automatic` window callback mode (`PLAYGLIDE_WINDOW_SCKIT_ENHANCED=0` restores legacy
+    /// 60 Hz / `queueDepth = 3` / callback-arrival timing for single-binary ABBA).
+    static let enhancedCaptureEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_WINDOW_SCKIT_ENHANCED"] != "0"
+
+    /// Enables `SCCaptureDynamicRangeHDRCanonicalDisplay` (`xf44` → `420v` HDR10 PQ) when the user explicitly
+    /// selects HDR10 in Window mode (`PLAYGLIDE_WINDOW_HDR=0` forces SDR `32BGRA` for ABBA).
+    static let hdrCaptureEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_WINDOW_HDR"] != "0"
+
+    /// Builds a `CIImage` from an `SCStream` sample surface. When macOS `replayd` omits the `CGColorSpace`
+    /// attachment on `.captureHDRStreamCanonicalDisplay` (`xf44` Display P3 PQ) buffers, supplies the preset's
+    /// Display P3 PQ color space explicitly so Core Image never falls back to sRGB.
+    nonisolated static let displayP3PQ = CGColorSpace(name: CGColorSpace.displayP3_PQ)
+
+    nonisolated static func makeCIImage(from pixel: CVPixelBuffer, hdr10: Bool) -> CIImage {
+        var options: [CIImageOption: Any] = [.applyCleanAperture: false]
+        if hdr10,
+            CVBufferCopyAttachment(pixel, kCVImageBufferCGColorSpaceKey, nil) == nil,
+            CVBufferCopyAttachment(pixel, kCVImageBufferTransferFunctionKey, nil) == nil,
+            let p3PQ = displayP3PQ
+        {
+            options[.colorSpace] = p3PQ
+        }
+        return CIImage(cvPixelBuffer: pixel, options: options)
+    }
+
+    static func makeStreamConfiguration(
+        size: VideoSize, sampling: WindowSamplingRate, resolution: WindowResolutionMode,
+        hdr10: Bool, enhancedCapture: Bool = enhancedCaptureEnabled,
+        backgroundColor: CGColor = CGColor(gray: 0, alpha: 1)
+    ) -> SCStreamConfiguration {
+        let configuration: SCStreamConfiguration
+        if hdr10 {
+            configuration = SCStreamConfiguration(preset: .captureHDRStreamCanonicalDisplay)
+        } else {
+            configuration = SCStreamConfiguration()
+            configuration.pixelFormat = kCVPixelFormatType_32BGRA
+            configuration.captureDynamicRange = .SDR
+            configuration.colorSpaceName = CGColorSpace.sRGB
+        }
+        configuration.width = size.width
+        configuration.height = size.height
+        let usesNativeRefresh = enhancedCapture && sampling == .automatic
+        configuration.minimumFrameInterval = usesNativeRefresh ? .zero : CMTime(value: 1, timescale: 60)
+        configuration.queueDepth = usesNativeRefresh ? 4 : 3
+        configuration.backgroundColor = backgroundColor
+        configuration.preservesAspectRatio = true
+        configuration.scalesToFit = resolution == .fixed
+        configuration.captureResolution = .best
+        configuration.showsCursor = false
+        configuration.showMouseClicks = false
+        configuration.ignoreShadowsSingleWindow = true
+        configuration.capturesAudio = false
+        configuration.captureMicrophone = false
+        configuration.streamName = "PlayGlide"
+        return configuration
+    }
+
     nonisolated let id = UUID()
     nonisolated let title: String
     private let executorQueue = DispatchSerialQueue(label: "com.eliosxie.PlayGlide.window.actor", qos: .userInitiated)
@@ -354,6 +461,7 @@ actor WindowCaptureSource: VideoCaptureSource {
     private let queue = DispatchQueue(label: "com.eliosxie.PlayGlide.window.samples", qos: .userInteractive)
     private var size = InputPreset.hd1080.size
     private var sampling = WindowSamplingRate.fps30
+    private var hdr10 = false
     private var mailbox: FrameMailbox?
     private var generation = UUID()
     private var stream: SCStream?
@@ -384,7 +492,7 @@ actor WindowCaptureSource: VideoCaptureSource {
 
     func configure(
         size: VideoSize, sampling: WindowSamplingRate, mailbox: FrameMailbox, generation: UUID,
-        resolution: WindowResolutionMode = .fixed
+        resolution: WindowResolutionMode = .fixed, hdr10: Bool = false
     ) throws {
         guard continuation == nil, stream == nil, stopping == nil else {
             throw PipelineError(AppText("窗口采集仍在停止，请稍后重试", "Window capture is still stopping. Try again in a moment."))
@@ -397,6 +505,7 @@ actor WindowCaptureSource: VideoCaptureSource {
         self.mailbox = mailbox
         self.generation = generation
         self.resolution = resolution
+        self.hdr10 = hdr10 && Self.hdrCaptureEnabled
     }
 
     func start() async throws -> AsyncThrowingStream<VideoFrame, Error> {
@@ -411,11 +520,15 @@ actor WindowCaptureSource: VideoCaptureSource {
         let sampler = sampling.duration.map { WindowFrameSampler(duration: $0) }
         let receiver = WindowFrameReceiver(
             size: size, continuation: pair.continuation, mailbox: mailbox, generation: generation, sampler: sampler,
-            adaptive: resolution != .fixed, dimensions: dimensions)
+            adaptive: resolution != .fixed, dimensions: dimensions, hdr10: hdr10,
+            enhancedCapture: Self.enhancedCaptureEnabled)
         sink = receiver
         configuredSize = resolution != .fixed ? desiredSize() : size
         let configuration = captureConfiguration(size: configuredSize)
-        mailbox.mutate(generation) { $0.requestedWindowSize = configuredSize }
+        mailbox.mutate(generation) {
+            $0.requestedWindowSize = configuredSize
+            $0.detectedHDR10 = hdr10
+        }
         let native = SCStream(filter: filter, configuration: configuration, delegate: receiver)
         stream = native
         try native.addStreamOutput(receiver, type: .screen, sampleHandlerQueue: queue)
@@ -441,25 +554,9 @@ actor WindowCaptureSource: VideoCaptureSource {
     }
 
     private func captureConfiguration(size: VideoSize) -> SCStreamConfiguration {
-        let configuration = SCStreamConfiguration()
-        configuration.width = size.width
-        configuration.height = size.height
-        configuration.minimumFrameInterval = CMTime(value: 1, timescale: 60)
-        configuration.queueDepth = 3
-        configuration.pixelFormat = kCVPixelFormatType_32BGRA
-        configuration.captureDynamicRange = .SDR
-        configuration.colorSpaceName = CGColorSpace.sRGB
-        configuration.backgroundColor = backgroundColor
-        configuration.preservesAspectRatio = true
-        configuration.scalesToFit = resolution == .fixed
-        configuration.captureResolution = .best
-        configuration.showsCursor = false
-        configuration.showMouseClicks = false
-        configuration.ignoreShadowsSingleWindow = true
-        configuration.capturesAudio = false
-        configuration.captureMicrophone = false
-        configuration.streamName = "PlayGlide"
-        return configuration
+        Self.makeStreamConfiguration(
+            size: size, sampling: sampling, resolution: resolution, hdr10: hdr10,
+            enhancedCapture: Self.enhancedCaptureEnabled, backgroundColor: backgroundColor)
     }
 
     private func desiredSize() -> VideoSize {
@@ -518,24 +615,33 @@ actor WindowCaptureSource: VideoCaptureSource {
         let mailbox = self.mailbox
         let generation = self.generation
         let allowUpscale = resolution == .fixed
+        let captureHDR10 = hdr10
+        let poolFormat: OSType =
+            captureHDR10 ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA
         let convertPending: (PendingWindowSurface) throws -> VideoFrame = { pending in
             guard let pixel = CMSampleBufferGetImageBuffer(pending.sampleBuffer) else {
                 throw PipelineError(AppText("窗口采集没有图像缓冲", "Window capture returned no image buffer."))
             }
-            if pool?.size != pending.outputSize {
-                pool = try PixelBufferPool(size: pending.outputSize, format: kCVPixelFormatType_32BGRA)
+            let targetSize =
+                captureHDR10
+                ? VideoSize(
+                    width: max(2, pending.outputSize.width & ~1),
+                    height: max(2, pending.outputSize.height & ~1))
+                : pending.outputSize
+            if pool?.size != targetSize || pool?.format != poolFormat {
+                pool = try PixelBufferPool(size: targetSize, format: poolFormat)
             }
             guard let pool else {
                 throw PipelineError(AppText("无法建立窗口像素池", "Could not create the window pixel buffer pool."))
             }
-            let image = CIImage(cvPixelBuffer: pixel, options: [.applyCleanAperture: false])
+            let image = WindowCaptureSource.makeCIImage(from: pixel, hdr10: captureHDR10)
             let rendered = VideoFrame(
                 pixelBuffer: try converter.render(
-                    pending.geometry.fittedImage(image, output: pending.outputSize, allowUpscale: allowUpscale),
-                    pool: pool),
+                    pending.geometry.fittedImage(image, output: targetSize, allowUpscale: allowUpscale),
+                    pool: pool, hdr10PQ: captureHDR10),
                 presentationTime: pending.presentationTime,
                 duration: pending.duration, sequence: pending.sequence, arrivalTime: pending.arrivalTime,
-                contentRect: pending.geometry.fittedRect(output: pending.outputSize, allowUpscale: allowUpscale),
+                contentRect: pending.geometry.fittedRect(output: targetSize, allowUpscale: allowUpscale),
                 windowStamp: WindowFrameStamp(
                     sequence: pending.sequence, pts: pending.presentationTime, epoch: pending.epoch))
             mailbox?.capture(rendered, generation: generation, tracksTimeline: false)
@@ -632,11 +738,14 @@ final class WindowFrameReceiver: NSObject, SCStreamOutput, SCStreamDelegate {
     private var previousGeometry: WindowFrameGeometry?
     private let adaptive: Bool
     private let dimensions: WindowCaptureDimensions?
+    private let hdr10: Bool
+    private let enhancedCapture: Bool
 
     init(
         size: VideoSize, continuation: AsyncThrowingStream<VideoFrame, Error>.Continuation,
         mailbox: FrameMailbox, generation: UUID, sampler: WindowFrameSampler? = nil,
-        adaptive: Bool = false, dimensions: WindowCaptureDimensions? = nil
+        adaptive: Bool = false, dimensions: WindowCaptureDimensions? = nil,
+        hdr10: Bool = false, enhancedCapture: Bool = WindowCaptureSource.enhancedCaptureEnabled
     ) {
         self.size = size
         self.continuation = continuation
@@ -645,6 +754,8 @@ final class WindowFrameReceiver: NSObject, SCStreamOutput, SCStreamDelegate {
         self.sampler = sampler
         self.adaptive = adaptive
         self.dimensions = dimensions
+        self.hdr10 = hdr10
+        self.enhancedCapture = enhancedCapture
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -653,7 +764,7 @@ final class WindowFrameReceiver: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func receive(_ sampleBuffer: CMSampleBuffer) {
-        let arrival = mediaHostTime()
+        let callbackArrival = mediaHostTime()
         autoreleasepool {
             do {
                 guard sampleBuffer.isValid,
@@ -680,6 +791,11 @@ final class WindowFrameReceiver: NSObject, SCStreamOutput, SCStreamDelegate {
                         scaleFactor: (info[.scaleFactor] as? NSNumber).map { CGFloat($0.doubleValue) })
                 else { return }
                 guard timestamps.accepts(time) else { return }
+                let arrival =
+                    enhancedCapture
+                    ? WindowCaptureTiming.resolvedArrival(
+                        displayTimeInfo: info[.displayTime], callbackArrival: callbackArrival)
+                    : callbackArrival
                 if let contentScale = (info[.contentScale] as? NSNumber)?.doubleValue,
                     contentScale.isFinite, contentScale > 0
                 {
@@ -691,7 +807,11 @@ final class WindowFrameReceiver: NSObject, SCStreamOutput, SCStreamDelegate {
                         mailbox.mutate(generation) { $0.nativeWindowSize = native }
                     }
                 }
-                let outputSize = adaptive ? actual : size
+                let rawOutputSize = adaptive ? actual : size
+                let outputSize =
+                    hdr10
+                    ? VideoSize(width: max(2, rawOutputSize.width & ~1), height: max(2, rawOutputSize.height & ~1))
+                    : rawOutputSize
                 let duration = CMSampleBufferGetDuration(sampleBuffer)
                 let resolvedDuration =
                     duration.isNumeric && duration.seconds > 0 ? duration : CMTime(value: 1, timescale: 60)
@@ -705,23 +825,26 @@ final class WindowFrameReceiver: NSObject, SCStreamOutput, SCStreamDelegate {
                     let pending = PendingWindowSurface(
                         sampleBuffer: sampleBuffer, geometry: geometry, outputSize: outputSize,
                         presentationTime: time, duration: resolvedDuration, sequence: sequence,
-                        arrivalTime: arrival, epoch: timestamps.epoch)
+                        arrivalTime: arrival, callbackArrivalTime: callbackArrival, epoch: timestamps.epoch)
                     sequence += 1
                     sampler.storePending(pending)
                     return
                 }
-                if pool?.size != outputSize {
-                    pool = try PixelBufferPool(size: outputSize, format: kCVPixelFormatType_32BGRA)
+                let poolFormat: OSType =
+                    hdr10 ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA
+                if pool?.size != outputSize || pool?.format != poolFormat {
+                    pool = try PixelBufferPool(size: outputSize, format: poolFormat)
                 }
                 guard let pool else {
                     throw PipelineError(AppText("无法建立窗口像素池", "Could not create the window pixel buffer pool."))
                 }
                 let allowUpscale = !adaptive
-                let image = CIImage(cvPixelBuffer: pixel, options: [.applyCleanAperture: false])
+                let image = WindowCaptureSource.makeCIImage(from: pixel, hdr10: hdr10)
                 let frame = VideoFrame(
                     // Copy into an owned surface before returning the system's reusable capture buffer.
                     pixelBuffer: try converter.render(
-                        geometry.fittedImage(image, output: outputSize, allowUpscale: allowUpscale), pool: pool),
+                        geometry.fittedImage(image, output: outputSize, allowUpscale: allowUpscale),
+                        pool: pool, hdr10PQ: hdr10),
                     presentationTime: time,
                     duration: resolvedDuration,
                     sequence: sequence, arrivalTime: arrival,

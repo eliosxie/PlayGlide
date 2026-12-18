@@ -232,6 +232,43 @@ struct SessionInspector: View {
                         )
                     }
                 }
+
+                if WindowCaptureSource.hdrCaptureEnabled {
+                    InspectorField(language.text("色彩动态范围", "Dynamic Range")) {
+                        StudioSegmentedControl(
+                            selection: $model.draft.windowHDR,
+                            options: [
+                                (false, "SDR"),
+                                (true, "HDR10"),
+                            ]
+                        )
+                    }
+                    if model.draft.windowHDR {
+                        InspectorField(language.text("HDR 风格", "HDR Tone")) {
+                            StudioSegmentedControl(
+                                selection: $model.draft.hdrDisplayStyle,
+                                options: [
+                                    (.enhanced, language.text("增强对比", "Enhanced")),
+                                    (.reference, language.text("精准参考", "Reference")),
+                                ]
+                            )
+                        }
+                        InspectorField(language.text("显示器 HDR", "Display HDR")) {
+                            StudioMenuButton(
+                                title: model.draft.systemHDRPolicy.title.localized(in: language),
+                                options: SystemHDRPolicy.allCases.map { policy in
+                                    StudioMenuOption(
+                                        policy.title.localized(in: language),
+                                        isSelected: model.draft.systemHDRPolicy == policy
+                                    ) {
+                                        model.draft.systemHDRPolicy = policy
+                                        model.syncSystemHDRMode()
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
             } else if BuildFeatures.developerUI {
                 InspectorField(language.text("原始尺寸", "Resolution")) {
                     StudioMenuButton(

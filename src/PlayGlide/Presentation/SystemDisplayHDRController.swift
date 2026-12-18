@@ -39,22 +39,25 @@ enum PreviewContainerPolicy {
     }
 
     /// Selects Apple's documented `.rgba16Float` + `extendedLinearITUR_2020` EDR container for windowed
-    /// HDR/EDR compositing (avoiding the macOS 27 WindowServer blackout of `.bgr10a2Unorm` `itur_2100_PQ`
-    /// layers on external HDR displays), while keeping `.bgr10a2Unorm` + `itur_2100_PQ` in fullscreen to
-    /// preserve 1-refresh (8.33 ms @ 120 Hz) Apple Silicon Direct-to-Display scanout.
+    /// HDR/EDR compositing and `ScreenCaptureKit` window-capture fullscreen (where the system sharing
+    /// indicator keeps WindowServer compositing active and triggers the macOS 27 blackout of `.bgr10a2Unorm`
+    /// `itur_2100_PQ` layers on external HDR displays), while keeping `.bgr10a2Unorm` + `itur_2100_PQ` for
+    /// capture-card fullscreen to preserve 1-refresh (8.33 ms @ 120 Hz) Direct-to-Display scanout.
     static func containerState(
         hdr10Input: Bool,
         displayEDRHeadroom: CGFloat,
         immersive: Bool,
         referencePQ: Bool,
-        unifiedEnabled: Bool = true
+        unifiedEnabled: Bool = true,
+        compositedFullscreen: Bool = false
     ) -> PreviewLayerContainerState {
         let wantsEDR = prefersPQContainer(
             hdr10Input: hdr10Input, displayEDRHeadroom: displayEDRHeadroom, unifiedEnabled: unifiedEnabled)
         guard wantsEDR else {
             return PreviewLayerContainerState(pqActive: false, linearEDR: false, referencePQ: referencePQ)
         }
-        return PreviewLayerContainerState(pqActive: true, linearEDR: !immersive, referencePQ: referencePQ)
+        return PreviewLayerContainerState(
+            pqActive: true, linearEDR: !immersive || compositedFullscreen, referencePQ: referencePQ)
     }
 }
 

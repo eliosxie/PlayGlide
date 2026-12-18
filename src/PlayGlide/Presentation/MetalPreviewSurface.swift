@@ -22,6 +22,7 @@ struct MetalPreviewSurface: NSViewRepresentable {
     var roundedCorners = false
     var hdr10Active = false
     var hdrDisplayStyle: HDRDisplayStyle = .defaultStyle
+    var compositedFullscreen = false
     var onPointerMove: (@MainActor (Bool, Bool) -> Void)?
     var onDisplayIDChange: (@MainActor (Int?) -> Void)?
     var onDisplayEDRHeadroomChange: (@MainActor (Double) -> Void)?
@@ -61,13 +62,15 @@ struct MetalPreviewSurface: NSViewRepresentable {
         view.setRoundedCorners(roundedCorners)
         view.setHDRDisplayStyle(hdrDisplayStyle)
         view.setHDR10Active(hdr10Active)
+        view.setCompositedFullscreen(compositedFullscreen)
         view.setImmersive(immersive)
         context.coordinator.update(
             active: active, interval: outputFrameDuration,
             maximumFPS: view.maximumFPS, supportsVariableRefreshRate: view.supportsVariableRefreshRate,
             presentationMode: presentationMode,
             prefersLateSelection: prefersLateSelection, immersive: immersive,
-            displayEDRHeadroom: view.displayEDRHeadroom, hdrDisplayStyle: hdrDisplayStyle)
+            displayEDRHeadroom: view.displayEDRHeadroom, hdrDisplayStyle: hdrDisplayStyle,
+            compositedFullscreen: compositedFullscreen)
     }
     static func dismantleNSView(_ nsView: MetalPreviewView, coordinator: PreviewCoordinator) {
         nsView.onScreenChange = nil
@@ -140,6 +143,7 @@ final class MetalPreviewView: NSView {
     private var immersive = false
     private var hdr10Active = false
     private var hdrDisplayStyle: HDRDisplayStyle = .defaultStyle
+    private var compositedFullscreen = false
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
@@ -188,6 +192,11 @@ final class MetalPreviewView: NSView {
         hdr10Active = value
         syncLayerColorContainer()
     }
+    func setCompositedFullscreen(_ value: Bool) {
+        guard compositedFullscreen != value else { return }
+        compositedFullscreen = value
+        syncLayerColorContainer()
+    }
     func reportDisplayIDIfNeeded() {
         let current = displayID
         guard !hasReportedDisplayID || lastReportedDisplayID != current else { return }
@@ -214,7 +223,8 @@ final class MetalPreviewView: NSView {
         let headroom = displayEDRHeadroom
         let refPQ = hdrDisplayStyle == .reference
         let desired = PreviewContainerPolicy.containerState(
-            hdr10Input: hdr10Active, displayEDRHeadroom: headroom, immersive: immersive, referencePQ: refPQ)
+            hdr10Input: hdr10Active, displayEDRHeadroom: headroom, immersive: immersive, referencePQ: refPQ,
+            compositedFullscreen: compositedFullscreen)
         containerController.applyOnMainThread(desired, to: layer, authoritative: true)
         reportEDRHeadroomIfNeeded()
     }
@@ -368,13 +378,14 @@ final class PreviewCoordinator {
         active: Bool, interval: Double, maximumFPS: Float, supportsVariableRefreshRate: Bool = true,
         presentationMode: PresentationMode,
         prefersLateSelection: Bool, immersive: Bool = false, displayEDRHeadroom: CGFloat = 1.0,
-        hdrDisplayStyle: HDRDisplayStyle = .defaultStyle
+        hdrDisplayStyle: HDRDisplayStyle = .defaultStyle, compositedFullscreen: Bool = false
     ) {
         worker?.update(
             active: active, interval: interval, maximumFPS: maximumFPS,
             supportsVariableRefreshRate: supportsVariableRefreshRate, presentationMode: presentationMode,
             prefersLateSelection: prefersLateSelection, immersive: immersive,
-            displayEDRHeadroom: displayEDRHeadroom, hdrDisplayStyle: hdrDisplayStyle)
+            displayEDRHeadroom: displayEDRHeadroom, hdrDisplayStyle: hdrDisplayStyle,
+            compositedFullscreen: compositedFullscreen)
     }
     func stop() {
         worker?.stop()
@@ -472,6 +483,7 @@ private final class PreviewWorker: Sendable {
         var immersive = false
         var displayEDRHeadroom: CGFloat = 1.0
         var hdrDisplayStyle: HDRDisplayStyle = .defaultStyle
+        var compositedFullscreen = false
         var timing = PreviewDisplayTiming()
         var drawableSize = VideoSize(width: 0, height: 0)
         var revision: UInt64 = 1
@@ -511,7 +523,8 @@ private final class PreviewWorker: Sendable {
                         active: settings.active, frameRateRange: settings.timing.frameRateRange,
                         maximumFPS: settings.timing.maximumFPS, lateSelection: settings.timing.lateSelection,
                         immersive: settings.immersive, displayEDRHeadroom: settings.displayEDRHeadroom,
-                        hdrDisplayStyle: settings.hdrDisplayStyle)
+                        hdrDisplayStyle: settings.hdrDisplayStyle,
+                        compositedFullscreen: settings.compositedFullscreen)
                 }
                 signal.wait()
             }
@@ -526,7 +539,7 @@ private final class PreviewWorker: Sendable {
         active: Bool, interval: Double, maximumFPS: Float, supportsVariableRefreshRate: Bool = true,
         presentationMode: PresentationMode,
         prefersLateSelection: Bool, immersive: Bool = false, displayEDRHeadroom: CGFloat = 1.0,
-        hdrDisplayStyle: HDRDisplayStyle = .defaultStyle
+        hdrDisplayStyle: HDRDisplayStyle = .defaultStyle, compositedFullscreen: Bool = false
     ) {
         let nextTiming = PreviewDisplayTiming(
             outputInterval: interval, mode: presentationMode, prefersLateSelection: prefersLateSelection,
@@ -540,12 +553,14 @@ private final class PreviewWorker: Sendable {
             guard
                 state.active != active || state.immersive != immersive
                     || abs(state.displayEDRHeadroom - displayEDRHeadroom) > 0.001
-                    || state.hdrDisplayStyle != hdrDisplayStyle || !sameEffectiveTiming
+                    || state.hdrDisplayStyle != hdrDisplayStyle
+                    || state.compositedFullscreen != compositedFullscreen || !sameEffectiveTiming
             else { return false }
             state.active = active
             state.immersive = immersive
             state.displayEDRHeadroom = displayEDRHeadroom
             state.hdrDisplayStyle = hdrDisplayStyle
+            state.compositedFullscreen = compositedFullscreen
             state.timing = nextTiming
             state.revision &+= 1
             return true
@@ -618,6 +633,7 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
     private var lastLoggedLead: Double?
     private var lateSelection = false
     private var immersive = false
+    private var compositedFullscreen = false
     private var displayEDRHeadroom: CGFloat = 1.0
     private var referencePQ = PreviewImageRenderer.hdr10ReferencePQEnabled
     private let imageRenderer: PreviewImageRenderer?
@@ -651,10 +667,12 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
     }
     func configure(
         active: Bool, frameRateRange: PreviewFrameRateRange, maximumFPS: Float, lateSelection: Bool, immersive: Bool,
-        displayEDRHeadroom: CGFloat = 1.0, hdrDisplayStyle: HDRDisplayStyle = .defaultStyle
+        displayEDRHeadroom: CGFloat = 1.0, hdrDisplayStyle: HDRDisplayStyle = .defaultStyle,
+        compositedFullscreen: Bool = false
     ) {
         self.lateSelection = lateSelection
         self.displayEDRHeadroom = displayEDRHeadroom
+        self.compositedFullscreen = compositedFullscreen
         let wantsRefPQ = hdrDisplayStyle == .reference
         if self.referencePQ != wantsRefPQ {
             self.referencePQ = wantsRefPQ
@@ -688,7 +706,7 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
                 imageRenderer?.reset()
                 let idleContainer = PreviewContainerPolicy.containerState(
                     hdr10Input: false, displayEDRHeadroom: displayEDRHeadroom, immersive: immersive,
-                    referencePQ: referencePQ)
+                    referencePQ: referencePQ, compositedFullscreen: compositedFullscreen)
                 _ = containerController.resolveDrawableEncoding(desired: idleContainer) { target in
                     let surface = self.surface
                     let controller = self.containerController
@@ -822,7 +840,7 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
             frame.hybridRecipe?.isHDR10PQ ?? frame.video.pixelBuffer.withUnsafeBuffer { PixelConverter.isHDR10PQ($0) }
         let desiredContainer = PreviewContainerPolicy.containerState(
             hdr10Input: wantsHDR10, displayEDRHeadroom: displayEDRHeadroom,
-            immersive: immersive, referencePQ: referencePQ)
+            immersive: immersive, referencePQ: referencePQ, compositedFullscreen: compositedFullscreen)
         // Encode this already-allocated drawable against the currently applied layer container and
         // dispatch any container transition asynchronously onto the main thread in a non-animated CATransaction.
         let drawableContainer = containerController.resolveDrawableEncoding(desired: desiredContainer) { target in

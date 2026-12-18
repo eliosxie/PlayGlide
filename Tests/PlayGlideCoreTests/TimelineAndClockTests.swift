@@ -1,5 +1,7 @@
 import CoreMedia
+import CoreVideo
 import Foundation
+import ScreenCaptureKit
 import Testing
 
 @testable import PlayGlide
@@ -355,5 +357,106 @@ struct TimelineAndClockTests {
         #expect(abs(tracker.headroomSeconds - 0.008) < 1e-6)
         tracker.reset()
         #expect(tracker.headroomSeconds == 0)
+    }
+
+    @Test func windowCaptureTimingAnchorsValidMachDisplayTimeAndFallsBackSafely() {
+        // Apple Silicon timebase: 125 / 3 ns per tick (24 MHz).
+        let secondsPerTick = (125.0 / 3.0) / 1_000_000_000.0
+        let expectedDisplay = 100.0
+        let displayTicks = UInt64((expectedDisplay / secondsPerTick).rounded())
+        let callbackArrival = expectedDisplay + 0.0045
+        let anchored = WindowCaptureTiming.resolvedArrival(
+            displayTimeInfo: NSNumber(value: displayTicks), callbackArrival: callbackArrival,
+            secondsPerTick: secondsPerTick)
+        #expect(abs(anchored - expectedDisplay) < 1e-6)
+
+        // Missing or zero info falls back to callback arrival.
+        #expect(
+            WindowCaptureTiming.resolvedArrival(
+                displayTimeInfo: nil, callbackArrival: callbackArrival, secondsPerTick: secondsPerTick)
+                == callbackArrival)
+        #expect(
+            WindowCaptureTiming.resolvedArrival(
+                displayTimeInfo: NSNumber(value: UInt64(0)), callbackArrival: callbackArrival,
+                secondsPerTick: secondsPerTick) == callbackArrival)
+
+        // Implausible future (> 2 ms ahead) or stale (> 150 ms behind) rejects displayTime cleanly.
+        let tooFarAheadTicks = UInt64(((callbackArrival + 0.010) / secondsPerTick).rounded())
+        #expect(
+            WindowCaptureTiming.resolvedArrival(
+                displayTimeInfo: NSNumber(value: tooFarAheadTicks), callbackArrival: callbackArrival,
+                secondsPerTick: secondsPerTick) == callbackArrival)
+        let tooStaleTicks = UInt64(((callbackArrival - 0.250) / secondsPerTick).rounded())
+        #expect(
+            WindowCaptureTiming.resolvedArrival(
+                displayTimeInfo: NSNumber(value: tooStaleTicks), callbackArrival: callbackArrival,
+                secondsPerTick: secondsPerTick) == callbackArrival)
+    }
+
+    @Test func windowCaptureStreamConfigurationReflectsEnhancedCadenceAndHDR() {
+        let size = InputPreset.qhd1440.size
+        let autoEnhanced = WindowCaptureSource.makeStreamConfiguration(
+            size: size, sampling: .automatic, resolution: .nativePixels, hdr10: false, enhancedCapture: true)
+        #expect(CMTimeCompare(autoEnhanced.minimumFrameInterval, .zero) == 0)
+        #expect(autoEnhanced.queueDepth == 4)
+        #expect(autoEnhanced.pixelFormat == kCVPixelFormatType_32BGRA)
+        #expect(autoEnhanced.captureDynamicRange == .SDR)
+
+        // ABBA OFF restores exact 1/60 + queueDepth 3 baseline.
+        let autoLegacy = WindowCaptureSource.makeStreamConfiguration(
+            size: size, sampling: .automatic, resolution: .nativePixels, hdr10: false, enhancedCapture: false)
+        #expect(CMTimeCompare(autoLegacy.minimumFrameInterval, CMTime(value: 1, timescale: 60)) == 0)
+        #expect(autoLegacy.queueDepth == 3)
+
+        // Fixed 30 Hz sampling stays at 1/60 + queueDepth 3 even when enhanced is ON.
+        let fixed30 = WindowCaptureSource.makeStreamConfiguration(
+            size: size, sampling: .fps30, resolution: .nativePixels, hdr10: false, enhancedCapture: true)
+        #expect(CMTimeCompare(fixed30.minimumFrameInterval, CMTime(value: 1, timescale: 60)) == 0)
+        #expect(fixed30.queueDepth == 3)
+
+        // Opt-in HDR10 uses Apple's canonical HDR display preset.
+        let hdrConfig = WindowCaptureSource.makeStreamConfiguration(
+            size: size, sampling: .automatic, resolution: .nativePixels, hdr10: true, enhancedCapture: true)
+        #expect(hdrConfig.captureDynamicRange == .hdrCanonicalDisplay)
+        #expect(hdrConfig.pixelFormat != kCVPixelFormatType_32BGRA)
+        #expect(CMTimeCompare(hdrConfig.minimumFrameInterval, .zero) == 0)
+        #expect(hdrConfig.queueDepth == 4)
+    }
+
+    @Test func sessionDraftWindowHDRAffectsOnlyWindowAndNotCaptureCard() {
+        var cardA = SessionDraft()
+        cardA.source = .captureCard
+        cardA.colorMode = .hdr10PQ
+        var cardB = cardA
+        cardB.windowHDR = true
+        #expect(!cardA.hasRelevantChanges(comparedTo: cardB))
+
+        var winA = SessionDraft()
+        winA.source = .window
+        winA.windowSampling = .automatic
+        winA.interpolation = .double
+        #expect(winA.usesStableWindowCadence == SessionDraft.stableWindowCadenceEnabled)
+        #expect(!winA.windowHDR)
+
+        var winB = winA
+        winB.windowHDR = true
+        #expect(winA.hasRelevantChanges(comparedTo: winB))
+        #expect(!winA.canHotReconfigure(to: winB))
+
+        var winC = winB
+        winC.hdrDisplayStyle = winB.hdrDisplayStyle == .enhanced ? .reference : .enhanced
+        #expect(winB.hasRelevantChanges(comparedTo: winC))
+        #expect(winB.canHotReconfigure(to: winC))
+
+        // Capture-card fullscreen keeps .bgr10a2Unorm PQ (linearEDR == false) for 1-refresh Direct-to-Display;
+        // composited ScreenCaptureKit fullscreen uses .rgba16Float linearEDR to avoid macOS 27 PQ blackout.
+        let cardFS = PreviewContainerPolicy.containerState(
+            hdr10Input: true, displayEDRHeadroom: 4.5, immersive: true, referencePQ: false,
+            compositedFullscreen: false)
+        #expect(cardFS.pqActive && !cardFS.linearEDR)
+        let windowFS = PreviewContainerPolicy.containerState(
+            hdr10Input: true, displayEDRHeadroom: 4.5, immersive: true, referencePQ: false,
+            compositedFullscreen: true)
+        #expect(windowFS.pqActive && windowFS.linearEDR)
     }
 }

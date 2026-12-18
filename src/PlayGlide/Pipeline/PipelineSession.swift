@@ -166,7 +166,8 @@ actor PipelineSession {
         do {
             try await windowSource?.configure(
                 size: activeSettings.windowPreset.size, sampling: activeSettings.windowSampling, mailbox: mailbox,
-                generation: generation, resolution: activeSettings.windowResolution)
+                generation: generation, resolution: activeSettings.windowResolution,
+                hdr10: activeSettings.windowHDR)
             let frames = try await source.start()
             try Task.checkCancellation()
             for try await frame in frames {

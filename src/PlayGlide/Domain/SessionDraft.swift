@@ -28,6 +28,7 @@ struct SessionDraft: Sendable, Equatable {
     var windowSampling: WindowSamplingRate = .fps30
     var windowPreset: InputPreset = .qhd1440
     var windowResolution: WindowResolutionMode = .nativePixels
+    var windowHDR = false
     var inputPreset: InputPreset = .hd1080
     var testSignal: TestSignal = .game30over60
     var contentMode: ContentMode = .automatic
@@ -53,8 +54,14 @@ struct SessionDraft: Sendable, Equatable {
         }
     }
 
-    private static let stableWindowCadenceEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_WINDOW_CADENCE"] == "stable"
+    /// Tolerates WindowServer `SCStream` callback jitter (`±0.5` content period) when capturing windows in
+    /// `.automatic` callback mode (`PLAYGLIDE_WINDOW_CADENCE=strict` or `=0` restores legacy strict cadence for ABBA).
+    static let stableWindowCadenceEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["PLAYGLIDE_WINDOW_CADENCE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return raw != "strict" && raw != "0"
+    }()
 
     var usesStableWindowCadence: Bool {
         source == .window && windowSampling == .automatic && contentMode == .automatic && interpolation == .double
@@ -88,6 +95,8 @@ struct SessionDraft: Sendable, Equatable {
         case .window:
             return windowSelectionID != other.windowSelectionID || windowSampling != other.windowSampling
                 || windowPreset != other.windowPreset || windowResolution != other.windowResolution
+                || windowHDR != other.windowHDR
+                || (windowHDR && (hdrDisplayStyle != other.hdrDisplayStyle || systemHDRPolicy != other.systemHDRPolicy))
         case .testPattern:
             return inputPreset != other.inputPreset || testSignal != other.testSignal
         }
@@ -106,6 +115,7 @@ struct SessionDraft: Sendable, Equatable {
         case .window:
             return windowSelectionID == next.windowSelectionID && windowSampling == next.windowSampling
                 && windowPreset == next.windowPreset && windowResolution == next.windowResolution
+                && windowHDR == next.windowHDR
         case .testPattern:
             return inputPreset == next.inputPreset && testSignal == next.testSignal
         }
