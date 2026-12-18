@@ -140,4 +140,22 @@ struct MotionWaitTests {
         #expect(HybridInterpolator.motionDetailPoolCapacity(multiplier: 4, highRefreshPacing: false) == 3)
         #expect(HybridInterpolator.motionDetailPoolCapacity(multiplier: 4, highRefreshPacing: true) == 8)
     }
+
+    @Test func tripleExactPhaseGatingAndDyadicQuantization() {
+        // Apple VT dyadic eighth quantization matches empirically measured hardware output phases.
+        #expect(HybridInterpolator.vtActualLowLatencyPhase(for: 0.5) == 0.5)
+        #expect(HybridInterpolator.vtActualLowLatencyPhase(for: 0.25) == 0.25)
+        #expect(HybridInterpolator.vtActualLowLatencyPhase(for: 0.75) == 0.75)
+        #expect(HybridInterpolator.vtActualLowLatencyPhase(for: 1.0 / 3.0) == 0.375)
+        #expect(HybridInterpolator.vtActualLowLatencyPhase(for: 2.0 / 3.0) == 0.625)
+
+        // Exact-phase correction activates strictly for non-dyadic 3× phases when enabled, never for 2× or 4×.
+        #expect(!HybridInterpolator.needsExactPhaseCorrection(phase: 0.5, enabled: true))
+        #expect(!HybridInterpolator.needsExactPhaseCorrection(phase: 0.25, enabled: true))
+        #expect(!HybridInterpolator.needsExactPhaseCorrection(phase: 0.75, enabled: true))
+        #expect(HybridInterpolator.needsExactPhaseCorrection(phase: 1.0 / 3.0, enabled: true))
+        #expect(HybridInterpolator.needsExactPhaseCorrection(phase: 2.0 / 3.0, enabled: true))
+        #expect(!HybridInterpolator.needsExactPhaseCorrection(phase: 1.0 / 3.0, enabled: false))
+        #expect(!HybridInterpolator.needsExactPhaseCorrection(phase: 2.0 / 3.0, enabled: false))
+    }
 }

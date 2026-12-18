@@ -166,6 +166,8 @@
         return;
     }
     float t = weights.x;
+    bool exactPhaseActive = (motionFlags & 131072u) != 0u;
+    float phaseDelta = exactPhaseActive ? (t - clamp(floor(t * 8.0f + 0.5f), 1.0f, 7.0f) * 0.125f) : 0.0f;
     half m0, m1, m2, m3, m4;
     if (PG_SELECT_SAMPLE_MID) {
         m0 = lowMid.sample(linearSampler, uv).r;
@@ -233,8 +235,16 @@
         bool validA = !motionOOBGuard || uvInBounds(uvA);
         bool validB = !motionOOBGuard || uvInBounds(uvB);
         if (!validA && !validB) continue;
-        half eA = validA ? patchDiff(lowA, uvA, lowStep, m0, m1, m2, m3, m4, wg1, wg2, wg3, wg4, invW) : half(1.0);
-        half eB = validB ? patchDiff(lowB, uvB, lowStep, m0, m1, m2, m3, m4, wg1, wg2, wg3, wg4, invW) : half(1.0);
+        half cm0 = m0, cm1 = m1, cm2 = m2, cm3 = m3, cm4 = m4;
+        half cwg1 = wg1, cwg2 = wg2, cwg3 = wg3, cwg4 = wg4, cinvW = invW;
+        if (exactPhaseActive) {
+            float2 uvMid = uv + phaseDelta * dUV;
+            if (!motionOOBGuard || uvInBounds(uvMid)) {
+                sampleMidPatch5(lowMid, uvMid, lowStep, cm0, cm1, cm2, cm3, cm4, cwg1, cwg2, cwg3, cwg4, cinvW);
+            }
+        }
+        half eA = validA ? patchDiff(lowA, uvA, lowStep, cm0, cm1, cm2, cm3, cm4, cwg1, cwg2, cwg3, cwg4, cinvW) : half(1.0);
+        half eB = validB ? patchDiff(lowB, uvB, lowStep, cm0, cm1, cm2, cm3, cm4, cwg1, cwg2, cwg3, cwg4, cinvW) : half(1.0);
         half score = min(eA, eB) + half(0.5) * max(eA, eB);
         if (score < bestScore) {
             bestScore = score;
@@ -307,8 +317,16 @@
             bool validA = !motionOOBGuard || uvInBounds(uvA);
             bool validB = !motionOOBGuard || uvInBounds(uvB);
             if (!validA && !validB) continue;
-            half eA = validA ? patchDiff(lowA, uvA, lowStep, m0, m1, m2, m3, m4, wg1, wg2, wg3, wg4, invW) : half(1.0);
-            half eB = validB ? patchDiff(lowB, uvB, lowStep, m0, m1, m2, m3, m4, wg1, wg2, wg3, wg4, invW) : half(1.0);
+            half cm0 = m0, cm1 = m1, cm2 = m2, cm3 = m3, cm4 = m4;
+            half cwg1 = wg1, cwg2 = wg2, cwg3 = wg3, cwg4 = wg4, cinvW = invW;
+            if (exactPhaseActive) {
+                float2 uvMid = uv + phaseDelta * dUV;
+                if (!motionOOBGuard || uvInBounds(uvMid)) {
+                    sampleMidPatch5(lowMid, uvMid, lowStep, cm0, cm1, cm2, cm3, cm4, cwg1, cwg2, cwg3, cwg4, cinvW);
+                }
+            }
+            half eA = validA ? patchDiff(lowA, uvA, lowStep, cm0, cm1, cm2, cm3, cm4, cwg1, cwg2, cwg3, cwg4, cinvW) : half(1.0);
+            half eB = validB ? patchDiff(lowB, uvB, lowStep, cm0, cm1, cm2, cm3, cm4, cwg1, cwg2, cwg3, cwg4, cinvW) : half(1.0);
             half score = min(eA, eB) + half(0.5) * max(eA, eB);
             if (eB < half(0.018) && eA > eB + half(0.025) && validA) {
                 half occA = abs(lowA.sample(linearSampler, uvA).r - lowB.sample(linearSampler, uvA).r)
@@ -380,8 +398,18 @@
                             half2 cD1 = abs(lowAChroma.sample(linearSampler, rUVA).rg
                                           - lowBChroma.sample(linearSampler, rUVB).rg) * half(255.0 / 224.0);
                             if (max(cD1.x, cD1.y) <= max(cD0.x, cD0.y) + half(0.012)) {
-                                half eA1 = patchDiff(lowA, rUVA, lowStep, m0, m1, m2, m3, m4, wg1, wg2, wg3, wg4, invW);
-                                half eB1 = patchDiff(lowB, rUVB, lowStep, m0, m1, m2, m3, m4, wg1, wg2, wg3, wg4, invW);
+                                half rm0 = m0, rm1 = m1, rm2 = m2, rm3 = m3, rm4 = m4;
+                                half rwg1 = wg1, rwg2 = wg2, rwg3 = wg3, rwg4 = wg4, rinvW = invW;
+                                if (exactPhaseActive) {
+                                    float2 uvMid1 = uv + phaseDelta * rDUV;
+                                    if (!motionOOBGuard || uvInBounds(uvMid1)) {
+                                        sampleMidPatch5(
+                                            lowMid, uvMid1, lowStep, rm0, rm1, rm2, rm3, rm4,
+                                            rwg1, rwg2, rwg3, rwg4, rinvW);
+                                    }
+                                }
+                                half eA1 = patchDiff(lowA, rUVA, lowStep, rm0, rm1, rm2, rm3, rm4, rwg1, rwg2, rwg3, rwg4, rinvW);
+                                half eB1 = patchDiff(lowB, rUVB, lowStep, rm0, rm1, rm2, rm3, rm4, rwg1, rwg2, rwg3, rwg4, rinvW);
                                 half score1 = min(eA1, eB1) + half(0.5) * max(eA1, eB1);
                                 if (score1 <= bestScore + half(0.014)
                                     && eA1 <= bestErrA + half(0.020)

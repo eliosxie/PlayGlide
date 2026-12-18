@@ -179,6 +179,7 @@ final class PreviewImageRenderer {
     private var hybridMotionDetailTexture: (any MTLTexture)?
     private var hybridMotionDetailFrameID: UUID?
     private var hybridMotionDetailHasForward = false
+    private var hybridMotionDetailExactPhase = false
     private(set) var selectMotionDispatches = 0
     private(set) var precomputedMotionUses = 0
     private(set) var pipelineCreations = 0
@@ -209,6 +210,7 @@ final class PreviewImageRenderer {
     var hdr10ReferencePQOverride: Bool?
     var spatialSymmetricSharpenOverride: Bool?
     var windowMotionEstimationOverride: Bool?
+    var tripleExactPhaseOverride: Bool?
     private var resolvedReferencePQ: Bool { hdr10ReferencePQOverride ?? Self.hdr10ReferencePQEnabled }
     /// The frame whose MetalFX output is still in the upscaler's output texture.
     private var spatialKey: Key?
@@ -995,9 +997,13 @@ final class PreviewImageRenderer {
             primaryUniforms.flags.x > 1.5 ? UInt32(primaryUniforms.flags.x - 0.5) : 0
         let colorMode = UInt32(primaryUniforms.flags.y.rounded())
         let effectiveVTBorderGuard = (recipe.lowSize.height & 15) != 0
+        let effectiveExactPhase = HybridInterpolator.needsExactPhaseCorrection(
+            phase: recipe.phase, enabled: tripleExactPhaseOverride ?? recipe.exactPhaseCorrection)
+        let canUsePrecomputed = tripleExactPhaseOverride == nil || effectiveExactPhase == recipe.exactPhaseCorrection
         func makeHybridSpec(hasMotion: Bool) -> HybridSpecialization? {
             guard !recipe.isBGRA else { return nil }
-            let sameMotionLowSize = hasMotion && recipe.selectSize == recipe.lowSize && !identityLow && !windowAA
+            let sameMotionLowSize =
+                hasMotion && recipe.selectSize == recipe.lowSize && !identityLow && !windowAA && !effectiveExactPhase
             return HybridSpecialization(
                 compare: compare,
                 windowAA: windowAA,
@@ -1015,7 +1021,7 @@ final class PreviewImageRenderer {
             !recipe.isBGRA || (windowMotionEstimationOverride ?? HybridInterpolator.windowMotionEstimationEnabled)
         var useMotion = false
         var activeAnchorMapTexture: (any MTLTexture)?
-        if allowMotion, let precomputed = recipe.precomputedMotionDetail,
+        if allowMotion, canUsePrecomputed, let precomputed = recipe.precomputedMotionDetail,
             precomputed.isValid(forDevice: device.registryID)
         {
             command.encodeWaitForEvent(precomputed.event, value: precomputed.signalValue)
@@ -1065,7 +1071,8 @@ final class PreviewImageRenderer {
                 }
                 let hasForward = forwardMotionTexture != nil
                 if hybridMotionDetailTexture != nil,
-                    hybridMotionDetailFrameID == frame.id, hybridMotionDetailHasForward == hasForward
+                    hybridMotionDetailFrameID == frame.id, hybridMotionDetailHasForward == hasForward,
+                    hybridMotionDetailExactPhase == effectiveExactPhase
                 {
                     activeMotionDetailTexture = hybridMotionDetailTexture
                     useMotion = true
@@ -1078,7 +1085,7 @@ final class PreviewImageRenderer {
                     let select = command.makeComputeCommandEncoder()
                 {
                     let hdrBits = recipe.isHDR10PQ ? Self.hdr10ShaderModeBits(referencePQ: resolvedReferencePQ) : 0
-                    let motionFlags = hdrBits
+                    let motionFlags = hdrBits | (effectiveExactPhase ? 131072 : 0)
                     var weights = SIMD4<Float>(
                         recipe.phase, recipe.restoresStaticPixels ? 1 : 0, recipe.sharpenStrength,
                         Float(recipe.motionSize.width))
@@ -1129,6 +1136,7 @@ final class PreviewImageRenderer {
                     retainedSelectViews = true
                     hybridMotionDetailFrameID = frame.id
                     hybridMotionDetailHasForward = hasForward
+                    hybridMotionDetailExactPhase = effectiveExactPhase
                     selectMotionDispatches += 1
                     activeMotionDetailTexture = detailTex
                     useMotion = true
@@ -1152,7 +1160,7 @@ final class PreviewImageRenderer {
         }
         let qualityFlags =
             (stabilizesSpatialDetail ? 8 : 0) | (identityLow ? 64 : 0) | (effectiveVTBorderGuard ? 8192 : 0)
-            | (recipe.preVTHUDInpaintApplied ? 65536 : 0)
+            | (recipe.preVTHUDInpaintApplied ? 65536 : 0) | (effectiveExactPhase ? 131072 : 0)
         let effectiveSharpenStrength = Self.effectiveHybridSharpenStrength(
             recipeSharpen: recipe.sharpenStrength, suppressCAS: suppressCAS)
         var uniforms = HybridPreviewUniforms(

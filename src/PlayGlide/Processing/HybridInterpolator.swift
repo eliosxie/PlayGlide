@@ -430,6 +430,7 @@ final class HybridInterpolator {
     var hdr10ReferencePQOverride: Bool?
     var preVTHUDInpaintOverride: Bool?
     var hudPersistMinAgeOverride: UInt32?
+    var tripleExactPhaseOverride: Bool?
     /// Lock-free-friendly rolling tracker for asynchronous `precomputeMotionDetail` GPU completion lag
     /// (`commit -> completedHandler`), feeding `LivePresentationController` without blocking the producer.
     final class PrecomputeLatencyTracker: Sendable {
@@ -615,6 +616,29 @@ final class HybridInterpolator {
     /// restores legacy no-ME BGRA preview for single-binary ABBA).
     static let windowMotionEstimationEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_WINDOW_HYBRID_ME"] != "0"
+
+    /// Aligns `selectMotion` and hybrid composition to the exact target phase (`1/3, 2/3`) for 3×
+    /// interpolation by compensating Apple `VTLowLatencyFrameInterpolation`'s dyadic eighth quantization
+    /// (`[0.375, 0.625]`), keeping 2× (`0.5`) and 4× (`0.25/0.5/0.75`) bit-exact (`PLAYGLIDE_TRIPLE_EXACT_PHASE=0`
+    /// restores legacy uncompensated 3× blending for single-binary ABBA).
+    static let tripleExactPhaseEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_TRIPLE_EXACT_PHASE"] != "0"
+
+    /// Empirically verified dyadic eighth quantization (`k/8`, `k ∈ 1...7`) of Apple
+    /// `VTLowLatencyFrameInterpolation`: `0.5 → 0.5`, `0.25/0.75 → 0.25/0.75`, `1/3 → 0.375`, `2/3 → 0.625`.
+    static func vtActualLowLatencyPhase(for phase: Float) -> Float {
+        let k = min(7, max(1, Int((Double(phase) * 8.0 + 0.5).rounded(.down))))
+        return Float(k) * 0.125
+    }
+
+    /// True only when exact-phase correction is enabled and `phase` deviates from Apple VT's dyadic eighth grid
+    /// (e.g. `3×` `[1/3, 2/3]` vs `[0.375, 0.625]`); always `false` for `2×` (`0.5`) and `4×` (`0.25/0.5/0.75`).
+    static func needsExactPhaseCorrection(
+        phase: Float, enabled: Bool = tripleExactPhaseEnabled
+    ) -> Bool {
+        guard enabled else { return false }
+        return abs(phase - vtActualLowLatencyPhase(for: phase)) > 0.005
+    }
 
     /// True when the input buffer pixel format is eligible for hardware motion estimation (always true for
     /// native `420v`, and true for `32BGRA` window capture when `windowMotionEnabled` is active).

@@ -589,6 +589,7 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
     constexpr bool haloSuppress = true;
     constexpr bool bilateralFlowRescue = true;
     constexpr bool vtBorderGuard = true;
+    bool exactPhaseActive = (qualityFlags & 131072u) != 0u;
     constexpr bool chromaStaticAnchor = true;
     half4 md = half4(0.0);
     bool lowStatic = false;
@@ -658,6 +659,7 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
         ? vtVerticalBorderGuardChroma(lowAChroma, lowBChroma, lowMid.get_height(), uvCenter, lowChromaOffset, tHalf, midUV)
         : half(0.0);
     float t = weights.x;
+    float phaseDelta = exactPhaseActive ? (t - clamp(floor(t * 8.0f + 0.5f), 1.0f, 7.0f) * 0.125f) : 0.0f;
     float2 bestDUV = float2(md.xy);
     half wA = md.z;
     half wB = md.w;
@@ -691,6 +693,16 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
                 }
             }
             half2 baseUVC = midUV;
+            half2 phaseMidUVC = midUV;
+            if (exactPhaseActive && !hudDisocc) {
+                float2 uvMidC = uvCenter + phaseDelta * bestDUV;
+                if (!motionOOBGuard || uvInBounds(uvMidC)) {
+                    half wShiftC = smoothstep(half(0.08), half(0.45), max(wAC, wBC));
+                    half2 sMidUVC = lowMidChroma.sample(linearSampler, uvMidC + lowChromaOffset).rg;
+                    phaseMidUVC = mix(midUV, sMidUVC, wShiftC);
+                    baseUVC = phaseMidUVC;
+                }
+            }
             bool rejectUncontaminatedChroma = false;
             bool verifiedHUDChroma = false;
             if (staticContourGuard && hudDehalo) {
@@ -769,9 +781,19 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
                     ? smoothstep(half(0.05), half(0.25), min(wAC, wBC))
                     : half(1.0);
                 half2 detailUV = (hiAUV * waC + hiBUV * wbC) * invWABC;
-                half2 uvMin = min(midUV, min(wAC > half(0.1) ? srcAUV : midUV, wBC > half(0.1) ? srcBUV : midUV));
-                half2 uvMax = max(midUV, max(wAC > half(0.1) ? srcAUV : midUV, wBC > half(0.1) ? srcBUV : midUV));
+                half2 uvMin = min(phaseMidUVC, min(wAC > half(0.1) ? srcAUV : phaseMidUVC, wBC > half(0.1) ? srcBUV : phaseMidUVC));
+                half2 uvMax = max(phaseMidUVC, max(wAC > half(0.1) ? srcAUV : phaseMidUVC, wBC > half(0.1) ? srcBUV : phaseMidUVC));
                 outChroma = clamp(baseUVC + confC * chromaBilateral * detailUV, uvMin, uvMax);
+                if (exactPhaseActive && !hudDisocc && min(wAC, wBC) > half(0.15)) {
+                    half2 dC4k = abs(srcAUV - srcBUV) * half(255.0 / 224.0);
+                    blockChromaDiff4k = max(dC4k.x, dC4k.y);
+                    half dY4kC = abs(a.sample(linearSampler, uvAC).r - b.sample(linearSampler, uvBC).r)
+                        * half(255.0 / 219.0);
+                    half err4kC = max(dY4kC, blockChromaDiff4k);
+                    half exactBiWC = smoothstep(half(0.20), half(0.75), min(wAC, wBC))
+                        * reverseSmoothstep(half(0.055), half(0.016), err4kC);
+                    outChroma = mix(outChroma, mix(srcAUV, srcBUV, tHalf), exactBiWC);
+                }
                 if (bilateralFlowRescue && bilateralRescue && wAC > half(0.02) && wBC > half(0.02)) {
                     half2 dC4k = abs(srcAUV - srcBUV) * half(255.0 / 224.0);
                     blockChromaDiff4k = max(dC4k.x, dC4k.y);
@@ -896,6 +918,16 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
                         }
                     }
                     half baseY = midY;
+                    half phaseMidY = midY;
+                    if (exactPhaseActive && !hudDisocc) {
+                        float2 uvMid = uv + phaseDelta * bestDUV;
+                        if (!motionOOBGuard || uvInBounds(uvMid)) {
+                            half wShiftY = smoothstep(half(0.08), half(0.45), max(pwA, pwB));
+                            half sMidY = saturate(nv12Luma(lowMid.sample(linearSampler, uvMid).r));
+                            phaseMidY = mix(midY, sMidY, wShiftY);
+                            baseY = phaseMidY;
+                        }
+                    }
                     bool rejectUncontaminatedY = false;
                     bool verifiedHUDY = false;
                     if (hudDehalo) {
@@ -984,9 +1016,16 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
                             half tightSingleAgree = reverseSmoothstep(half(0.028), half(0.008), abs(midY - singleBaseY)) * half(0.65);
                             lumaDetailGain = mix(tightSingleAgree, half(1.0), biRamp);
                         }
-                        half envMinY = min(midY, min(pwA > half(0.1) ? srcAY : midY, pwB > half(0.1) ? srcBY : midY));
-                        half envMaxY = max(midY, max(pwA > half(0.1) ? srcAY : midY, pwB > half(0.1) ? srcBY : midY));
+                        half envMinY = min(phaseMidY, min(pwA > half(0.1) ? srcAY : phaseMidY, pwB > half(0.1) ? srcBY : phaseMidY));
+                        half envMaxY = max(phaseMidY, max(pwA > half(0.1) ? srcAY : phaseMidY, pwB > half(0.1) ? srcBY : phaseMidY));
                         y = clamp(baseY + pConf * lumaDetailGain * detailY, envMinY, envMaxY);
+                        if (exactPhaseActive && !hudDisocc && min(pwA, pwB) > half(0.15)) {
+                            half err4kY = max(abs(srcAY - srcBY), blockChromaDiff4k);
+                            half exactBiWY = smoothstep(half(0.20), half(0.75), min(pwA, pwB))
+                                * reverseSmoothstep(half(0.055), half(0.016), err4kY);
+                            y = mix(y, mix(srcAY, srcBY, tHalf), exactBiWY);
+                            pixelMotionConf = max(pixelMotionConf, exactBiWY);
+                        }
                         if (bilateralFlowRescue && bilateralRescue && pwA > half(0.02) && pwB > half(0.02)) {
                             half err4kY = max(abs(srcAY - srcBY), blockChromaDiff4k);
                             half agree4kY = reverseSmoothstep(half(0.085), half(0.030), err4kY);

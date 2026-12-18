@@ -206,6 +206,7 @@ struct HybridPreviewRecipe: Sendable {
     let selectCurrentLow: CVReadOnlyPixelBuffer?
     let selectLowSize: VideoSize?
     let preVTHUDInpaintApplied: Bool
+    let exactPhaseCorrection: Bool
 
     init(
         previous: CVReadOnlyPixelBuffer, current: CVReadOnlyPixelBuffer,
@@ -216,7 +217,8 @@ struct HybridPreviewRecipe: Sendable {
         motionSize: VideoSize, forwardMotionSize: VideoSize, selectSize: VideoSize,
         isHDR10PQ: Bool, isBGRA: Bool = false, precomputedMotionDetail: PrecomputedMotionDetail? = nil,
         selectPreviousLow: CVReadOnlyPixelBuffer? = nil, selectCurrentLow: CVReadOnlyPixelBuffer? = nil,
-        selectLowSize: VideoSize? = nil, preVTHUDInpaintApplied: Bool = false
+        selectLowSize: VideoSize? = nil, preVTHUDInpaintApplied: Bool = false,
+        exactPhaseCorrection: Bool = false
     ) {
         self.previous = previous
         self.current = current
@@ -240,6 +242,7 @@ struct HybridPreviewRecipe: Sendable {
         self.selectCurrentLow = selectCurrentLow
         self.selectLowSize = selectLowSize
         self.preVTHUDInpaintApplied = preVTHUDInpaintApplied
+        self.exactPhaseCorrection = exactPhaseCorrection
     }
 }
 

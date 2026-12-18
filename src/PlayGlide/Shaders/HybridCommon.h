@@ -598,3 +598,22 @@ static inline bool lkStep(
     rv += dvTex * (stepUV / max(motionScaleXY, float2(1e-7f)));
     return true;
 }
+
+static inline void sampleMidPatch5(
+    texture2d<half, access::sample> lowMid,
+    float2 uvMid,
+    float2 lowStep,
+    thread half &m0, thread half &m1, thread half &m2, thread half &m3, thread half &m4,
+    thread half &wg1, thread half &wg2, thread half &wg3, thread half &wg4, thread half &invW
+) {
+    m0 = lowMid.sample(linearSampler, uvMid).r;
+    m1 = lowMid.sample(linearSampler, uvMid + float2(lowStep.x, 0.0f)).r;
+    m2 = lowMid.sample(linearSampler, uvMid - float2(lowStep.x, 0.0f)).r;
+    m3 = lowMid.sample(linearSampler, uvMid + float2(0.0f, lowStep.y)).r;
+    m4 = lowMid.sample(linearSampler, uvMid - float2(0.0f, lowStep.y)).r;
+    wg1 = half(1.0) / (half(1.0) + half(16.0) * abs(m1 - m0));
+    wg2 = half(1.0) / (half(1.0) + half(16.0) * abs(m2 - m0));
+    wg3 = half(1.0) / (half(1.0) + half(16.0) * abs(m3 - m0));
+    wg4 = half(1.0) / (half(1.0) + half(16.0) * abs(m4 - m0));
+    invW = half(1.0) / (half(1.0) + wg1 + wg2 + wg3 + wg4);
+}
