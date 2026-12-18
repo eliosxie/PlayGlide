@@ -31,9 +31,15 @@ extension HybridInterpolator {
         var fullBView: CVMetalTexture?
         let sampledMid = selectSize != activeLow
         previousFull?.withUnsafeBuffer { pixel in
+            guard CVPixelBufferGetPixelFormatType(pixel) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange else {
+                return
+            }
             fullAView = try? texture(pixel, format: .r8Unorm, size: input, plane: 0)
         }
         currentFull?.withUnsafeBuffer { pixel in
+            guard CVPixelBufferGetPixelFormatType(pixel) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange else {
+                return
+            }
             fullBView = try? texture(pixel, format: .r8Unorm, size: input, plane: 0)
         }
         let fullATexture = fullAView.flatMap { CVMetalTextureGetTexture($0) } ?? lowA.luma
@@ -227,15 +233,17 @@ extension HybridInterpolator {
         let resolvedSelectLowSize: VideoSize? =
             (resolvedSelectPrev != nil && resolvedSelectCurr != nil)
             ? (selectLowSize ?? motionSize) : nil
+        let allowMotion = !recipeIsBGRA || windowMotionEstimationEnabled
         let precomputed: PrecomputedMotionDetail?
-        if precomputeMotionDetail, !recipeIsBGRA, let motionField {
+        if precomputeMotionDetail, allowMotion, let motionField {
             precomputed = self.precomputeMotionDetail(
                 previousLow: previousLow, currentLow: currentLow, midpoint: midpoint,
                 phase: phase, motionField: motionField, isHDR10PQ: recipeHDR10,
                 sharpenStrength: sharpenStrength, lowSize: activeLow,
                 selectPreviousLow: resolvedSelectPrev, selectCurrentLow: resolvedSelectCurr,
                 selectLowSize: resolvedSelectLowSize,
-                previousFull: previous.pixelBuffer, currentFull: current.pixelBuffer,
+                previousFull: recipeIsBGRA ? nil : previous.pixelBuffer,
+                currentFull: recipeIsBGRA ? nil : current.pixelBuffer,
                 preVTHUDInpaintApplied: preVTHUDInpaintApplied)
         } else {
             precomputed = nil
@@ -243,8 +251,8 @@ extension HybridInterpolator {
         return HybridPreviewRecipe(
             previous: previous.pixelBuffer, current: current.pixelBuffer,
             previousLow: previousLow, currentLow: currentLow, midpoint: midpoint,
-            motionBackward: recipeIsBGRA ? nil : motionField?.backward,
-            motionForward: recipeIsBGRA ? nil : motionField?.forward,
+            motionBackward: allowMotion ? motionField?.backward : nil,
+            motionForward: allowMotion ? motionField?.forward : nil,
             phase: phase, sharpenStrength: sharpenStrength ?? detailMode.sharpenStrength,
             restoresStaticPixels: restoresStaticPixels,
             inputSize: input, lowSize: activeLow, motionSize: motionSize, forwardMotionSize: forwardMotionSize,

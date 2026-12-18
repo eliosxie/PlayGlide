@@ -226,6 +226,7 @@ actor FrameProcessor: VideoProcessingStage {
     private let preservesFlowHDR10: Bool
     private let allow120HzCapture: Bool
     private let windowHybridAllowed: Bool
+    private let windowMotionEstimationAllowed: Bool
     private let hybrid1080pAllowed: Bool
     private let boundedMotionWaitEnabled: Bool
     private let preserveContinuousClockEnabled: Bool
@@ -291,6 +292,7 @@ actor FrameProcessor: VideoProcessingStage {
         preservesFlowHDR10: Bool = true,
         allow120HzCapture: Bool = true,
         windowHybridAllowed: Bool = true,
+        windowMotionEstimationAllowed: Bool = HybridInterpolator.windowMotionEstimationEnabled,
         hybrid1080pAllowed: Bool = FrameProcessor.hybrid1080pEnabled,
         boundedMotionWaitEnabled: Bool = true,
         preserveContinuousClockEnabled: Bool = true,
@@ -310,6 +312,7 @@ actor FrameProcessor: VideoProcessingStage {
         self.preservesFlowHDR10 = preservesFlowHDR10
         self.allow120HzCapture = allow120HzCapture
         self.windowHybridAllowed = windowHybridAllowed
+        self.windowMotionEstimationAllowed = windowMotionEstimationAllowed
         self.hybrid1080pAllowed = hybrid1080pAllowed
         self.boundedMotionWaitEnabled = boundedMotionWaitEnabled
         self.preserveContinuousClockEnabled = preserveContinuousClockEnabled
@@ -372,12 +375,15 @@ actor FrameProcessor: VideoProcessingStage {
             let preferredLow = HybridInterpolator.preferredVTLowSize(for: size, baseLow: baseLow)
             let candidates = preferredLow == baseLow ? [baseLow] : [preferredLow, baseLow]
             let enablesME =
-                settings.source == .window ? false : HybridInterpolator.DetailMode.configured.usesMotion
+                settings.source == .window
+                ? (windowMotionEstimationAllowed && HybridInterpolator.DetailMode.configured.usesMotion)
+                : HybridInterpolator.DetailMode.configured.usesMotion
             var lastError: (any Error)?
             for low in candidates {
                 do {
                     let hybrid = try HybridInterpolator(
-                        size: size, low: low, multiplier: plan.multiplier, enablesMotionEstimation: enablesME)
+                        size: size, low: low, multiplier: plan.multiplier, enablesMotionEstimation: enablesME,
+                        windowMotionEstimation: windowMotionEstimationAllowed)
                     hybrid.hdr10ReferencePQOverride = settings.hdrDisplayStyle == .reference ? true : nil
                     self.hybrid = hybrid
                     let fallbackFrom = hybridLowFallbackFromSize
@@ -982,6 +988,9 @@ actor FrameProcessor: VideoProcessingStage {
         var activeLowSize = hybrid.low
         var activeVTSession = hybrid.session
         var destinations: [VTFrameProcessorFrame] = []
+        let currentIsBGRA = current.pixelBuffer.withUnsafeBuffer {
+            CVPixelBufferGetPixelFormatType($0) == kCVPixelFormatType_32BGRA
+        }
         let destinationIsHDR10 =
             hybrid.input == hybrid.low && current.pixelBuffer.withUnsafeBuffer { PixelConverter.isHDR10PQ($0) }
         var preVTHUDInpaintApplied = false
@@ -989,7 +998,7 @@ actor FrameProcessor: VideoProcessingStage {
 
         // Path A (sustained fast-pan, no CPU fastPanPreSwitch readback): batch low1080 + fast720 + HUD inpaint
         // into one serial MTLCommandBuffer unless opted out via PLAYGLIDE_PREVT_BATCH_CMD=0.
-        if useFastFlowScale, let fastSession = hybrid.adaptiveFastSession,
+        if useFastFlowScale, !currentIsBGRA, let fastSession = hybrid.adaptiveFastSession,
             hybrid.isPreVTBatchCommandEnabled,
             let batched = hybrid.prepareFastLowPairBatched(previous: previous, current: current),
             let fastDests = try? placements.map({ try hybrid.fastDestination(at: $0.time, hdr10PQ: false) })
@@ -1030,7 +1039,7 @@ actor FrameProcessor: VideoProcessingStage {
         if useFastFlowScale, !fastScalePrepared, let fastSession = hybrid.adaptiveFastSession {
             // Path B (pre-switched fast-pan after CPU fastPanPreSwitch readback): batch fast720 + HUD inpaint
             // into one serial MTLCommandBuffer unless opted out via PLAYGLIDE_PREVT_BATCH_CMD=0.
-            if hybrid.isPreVTBatchCommandEnabled,
+            if !currentIsBGRA, hybrid.isPreVTBatchCommandEnabled,
                 let batched = hybrid.prepareFastLowPairBatched(
                     previous: previous, current: current,
                     existingPreviousLow: previousLow1080, existingCurrentLow: currentLow1080),
@@ -1050,10 +1059,11 @@ actor FrameProcessor: VideoProcessingStage {
             {
                 activePreviousLow = fastPrev
                 activeCurrentLow = fastCurr
-                if let cleanPair = hybrid.inpaintLowPair(
-                    previousLow: fastPrev, currentLow: fastCurr,
-                    size: HybridInterpolator.adaptiveFlowScaleSize, selectPairIDs: selectPairIDs,
-                    persistReferencePrevious: previousLow1080, persistReferenceCurrent: currentLow1080)
+                if !currentIsBGRA,
+                    let cleanPair = hybrid.inpaintLowPair(
+                        previousLow: fastPrev, currentLow: fastCurr,
+                        size: HybridInterpolator.adaptiveFlowScaleSize, selectPairIDs: selectPairIDs,
+                        persistReferencePrevious: previousLow1080, persistReferenceCurrent: currentLow1080)
                 {
                     vtPreviousLow = cleanPair.previous
                     vtCurrentLow = cleanPair.current
@@ -1075,7 +1085,7 @@ actor FrameProcessor: VideoProcessingStage {
                 preEstimate.tiles.filter {
                     $0.psr >= FastPanPreSwitchEstimator.minimumPSR && $0.magNorm >= 0.004
                 }.count >= 2
-            if hybrid.supportsAdaptiveFlowScale && !fastPanGuard.isActive
+            if !currentIsBGRA && hybrid.supportsAdaptiveFlowScale && !fastPanGuard.isActive
                 && (hybrid.shouldInpaintBaseLowForPan || preEstimatePanOnset),
                 let cleanPair = hybrid.inpaintLowPair(
                     previousLow: previousLow1080, currentLow: currentLow1080,

@@ -473,6 +473,7 @@ final class HybridInterpolator {
     let precomputeLatencyTracker = PrecomputeLatencyTracker()
     var precomputeGPUHeadroomSeconds: Double { precomputeLatencyTracker.headroomSeconds }
     let adaptiveScaleHDEnabled: Bool
+    let windowMotionEstimationEnabled: Bool
 
     /// Queries VideoToolbox low-latency interpolation dimension limits on macOS 27+, falling back to macOS 26's
     /// 1080p / 360p bounds when running on macOS 26 or compiling with the Xcode 26 SDK.
@@ -597,6 +598,21 @@ final class HybridInterpolator {
     static let adaptiveScaleHDEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_ADAPTIVE_SCALE_HD"] != "0"
 
+    /// Reuses already-generated `420v` `cachedLow` buffers to enable hardware bidirectional motion estimation
+    /// and native high-frequency detail transfer on `32BGRA` window capture (`PLAYGLIDE_WINDOW_HYBRID_ME=0`
+    /// restores legacy no-ME BGRA preview for single-binary ABBA).
+    static let windowMotionEstimationEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_WINDOW_HYBRID_ME"] != "0"
+
+    /// True when the input buffer pixel format is eligible for hardware motion estimation (always true for
+    /// native `420v`, and true for `32BGRA` window capture when `windowMotionEnabled` is active).
+    static func supportsMotionEstimationInput(
+        pixelFormat: OSType, windowMotionEnabled: Bool = windowMotionEstimationEnabled
+    ) -> Bool {
+        if pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange { return true }
+        return windowMotionEnabled && pixelFormat == kCVPixelFormatType_32BGRA
+    }
+
     /// Adaptive `1080p/1056p ↔ 720p` Flow Scale + Pre-VT HUD separation applies to 16:9 `hd1080`
     /// capture inputs (`4K`, `1440p`, `1080p`) whose primary VT resolution is `1920×1056` or `1920×1080`
     /// (`multiplier == 2`, hardware ME enabled), keeping non-16:9 aspect ratios and `fast720` untouched.
@@ -660,9 +676,11 @@ final class HybridInterpolator {
         size: VideoSize, low requested: VideoSize? = nil, multiplier: Int = 2, detailMode: DetailMode = .configured,
         bidirectionalMotion: Bool = true,
         enablesMotionEstimation: Bool? = nil,
-        adaptiveScaleHD: Bool = adaptiveScaleHDEnabled
+        adaptiveScaleHD: Bool = adaptiveScaleHDEnabled,
+        windowMotionEstimation: Bool = windowMotionEstimationEnabled
     ) throws {
         self.adaptiveScaleHDEnabled = adaptiveScaleHD
+        self.windowMotionEstimationEnabled = windowMotionEstimation
         let clampedMultiplier = (multiplier == 3 || multiplier == 4) ? multiplier : 2
         let motionEnabled = enablesMotionEstimation ?? detailMode.usesMotion
         let format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
@@ -1205,11 +1223,26 @@ final class HybridInterpolator {
         guard let motionSourcePool else { return nil }
         if let hit = cachedMotionLow.first(where: { $0.source === frame.pixelBuffer }) { return hit.low }
         let output = try motionSourcePool.makeMutable()
-        guard
-            Self.shrinkNV12HalfOnCPU(
-                from: frame.pixelBuffer, sourceSize: input, to: output, targetSize: motionSize)
-        else {
-            return nil
+        if !Self.shrinkNV12HalfOnCPU(
+            from: frame.pixelBuffer, sourceSize: input, to: output, targetSize: motionSize)
+        {
+            guard windowMotionEstimationEnabled else { return nil }
+            var status = noErr
+            frame.pixelBuffer.withUnsafeBuffer { source in
+                guard CVPixelBufferGetPixelFormatType(source) == kCVPixelFormatType_32BGRA else {
+                    status = kCVReturnInvalidPixelFormat
+                    return
+                }
+                output.withUnsafeBuffer { destination in
+                    if PixelConverter.isHDR10PQ(source) {
+                        PixelConverter.attachHDR10PQ(to: destination)
+                    } else {
+                        PixelConverter.attach709(to: destination)
+                    }
+                    status = VTPixelTransferSessionTransferImage(transfer, from: source, to: destination)
+                }
+            }
+            guard status == noErr else { return nil }
         }
         let low = CVReadOnlyPixelBuffer(output)
         cachedMotionLow = Array((cachedMotionLow + [(frame.pixelBuffer, low)]).suffix(2))
@@ -1507,17 +1540,25 @@ final class HybridInterpolator {
 
     /// Starts hardware motion estimation on the media engine so it can run concurrently with VT.
     /// Progressively exposes `B → A` (backward) as soon as ready and then `A → B` (forward when enabled;
-    /// ~4.6 ms total at 1080p, hidden inside the ~12 ms VT pass). Skips non-420v inputs gracefully.
+    /// ~4.6 ms total at 1080p, hidden inside the ~12 ms VT pass). Supports native `420v` inputs and, when
+    /// `windowMotionEstimationEnabled` is active, reuses `420v` `cachedLow` / `motionLow` buffers for `32BGRA`
+    /// window capture inputs.
     func startMotionEstimation(previous: VideoFrame, current: VideoFrame) -> MotionEstimationHandle? {
         guard let motionSession else { return nil }
-        func isNative420v(_ buffer: CVReadOnlyPixelBuffer) -> Bool {
+        func isSupportedMotionInput(_ buffer: CVReadOnlyPixelBuffer) -> (ok: Bool, is420v: Bool) {
             buffer.withUnsafeBuffer { pixel in
-                CVPixelBufferGetPixelFormatType(pixel) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-                    && CVPixelBufferGetWidth(pixel) == input.width
-                    && CVPixelBufferGetHeight(pixel) == input.height
+                let format = CVPixelBufferGetPixelFormatType(pixel)
+                guard CVPixelBufferGetWidth(pixel) == input.width,
+                    CVPixelBufferGetHeight(pixel) == input.height
+                else { return (false, false) }
+                let supported = Self.supportsMotionEstimationInput(
+                    pixelFormat: format, windowMotionEnabled: windowMotionEstimationEnabled)
+                return (supported, format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
             }
         }
-        guard isNative420v(previous.pixelBuffer), isNative420v(current.pixelBuffer) else { return nil }
+        let prevCheck = isSupportedMotionInput(previous.pixelBuffer)
+        let currCheck = isSupportedMotionInput(current.pixelBuffer)
+        guard prevCheck.ok, currCheck.ok else { return nil }
         let refA: CVReadOnlyPixelBuffer
         let refB: CVReadOnlyPixelBuffer
         if motionSize == low {
@@ -1538,9 +1579,11 @@ final class HybridInterpolator {
             else { return nil }
             refA = lowA
             refB = lowB
-        } else {
+        } else if prevCheck.is420v && currCheck.is420v {
             refA = previous.pixelBuffer
             refB = current.pixelBuffer
+        } else {
+            return nil
         }
         let forwardSession = forwardMotionSession
         let fwdRefA = forwardSession != nil ? (try? forwardLowFrame(from: refA, key: previous.pixelBuffer)) : nil

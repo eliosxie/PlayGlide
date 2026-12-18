@@ -208,6 +208,7 @@ final class PreviewImageRenderer {
     var globalRCASOverride: Float?
     var hdr10ReferencePQOverride: Bool?
     var spatialSymmetricSharpenOverride: Bool?
+    var windowMotionEstimationOverride: Bool?
     private var resolvedReferencePQ: Bool { hdr10ReferencePQOverride ?? Self.hdr10ReferencePQEnabled }
     /// The frame whose MetalFX output is still in the upscaler's output texture.
     private var spatialKey: Key?
@@ -1010,20 +1011,22 @@ final class PreviewImageRenderer {
                 vtBorderGuard: effectiveVTBorderGuard,
                 sameMotionLowSize: sameMotionLowSize)
         }
+        let allowMotion =
+            !recipe.isBGRA || (windowMotionEstimationOverride ?? HybridInterpolator.windowMotionEstimationEnabled)
         var useMotion = false
         var activeAnchorMapTexture: (any MTLTexture)?
-        if !recipe.isBGRA, let precomputed = recipe.precomputedMotionDetail,
+        if allowMotion, let precomputed = recipe.precomputedMotionDetail,
             precomputed.isValid(forDevice: device.registryID)
         {
             command.encodeWaitForEvent(precomputed.event, value: precomputed.signalValue)
             command.addCompletedHandler { _ in withExtendedLifetime(precomputed) {} }
             activeMotionDetailTexture = precomputed.texture
-            if let anchorTex = precomputed.anchorTexture {
+            if !recipe.isBGRA, let anchorTex = precomputed.anchorTexture {
                 activeAnchorMapTexture = anchorTex
             }
             precomputedMotionUses += 1
             useMotion = true
-        } else if !recipe.isBGRA {
+        } else if allowMotion {
             if let backward = recipe.motionBackward {
                 backward.withUnsafeBuffer { pixel in
                     guard CVPixelBufferGetPixelFormatType(pixel) == kCVPixelFormatType_TwoComponent16Half else {
@@ -1068,7 +1071,7 @@ final class PreviewImageRenderer {
                     useMotion = true
                 } else if let detailTex = hybridMotionDetailTexture,
                     (try hybridRenderPipeline(
-                        for: destination.pixelFormat, hasMotion: true,
+                        for: destination.pixelFormat, hasMotion: true, isBGRA: recipe.isBGRA,
                         specialization: makeHybridSpec(hasMotion: true))) != nil,
                     let selectPipeline = try selectMotionPipeline(
                         hasForwardMotion: hasForward, sampleMid: recipe.selectSize != recipe.lowSize),
@@ -1107,8 +1110,8 @@ final class PreviewImageRenderer {
                     select.setTexture(motionTexture, index: 5)
                     select.setTexture(detailTex, index: 6)
                     if let forwardMotionTexture { select.setTexture(forwardMotionTexture, index: 7) }
-                    select.setTexture(srcA.primary, index: 8)
-                    select.setTexture(srcB.primary, index: 9)
+                    select.setTexture(recipe.isBGRA ? selectLowA.luma : srcA.primary, index: 8)
+                    select.setTexture(recipe.isBGRA ? selectLowB.luma : srcB.primary, index: 9)
                     if recipe.selectSize != recipe.lowSize && HybridInterpolator.chromaticRescueEnabled {
                         select.setTexture(lowMid.chroma, index: 10)
                     }
@@ -1171,6 +1174,9 @@ final class PreviewImageRenderer {
             encoder.setFragmentTexture(lowB.chroma, index: 5)
             encoder.setFragmentTexture(lowMid.luma, index: 6)
             encoder.setFragmentTexture(lowMid.chroma, index: 7)
+            if useMotion, let detailTex = activeMotionDetailTexture {
+                encoder.setFragmentTexture(detailTex, index: 8)
+            }
         } else {
             guard let aChroma = srcA.chroma, let bChroma = srcB.chroma else { return false }
             encoder.setFragmentTexture(srcA.primary, index: 0)
@@ -1300,8 +1306,8 @@ final class PreviewImageRenderer {
     ) throws -> (
         any MTLRenderPipelineState
     )? {
-        let resolvedMotion = isBGRA ? false : hasMotion
-        let resolvedAnchorMap = resolvedMotion && hasAnchorMap
+        let resolvedMotion = hasMotion
+        let resolvedAnchorMap = !isBGRA && resolvedMotion && hasAnchorMap
         let resolvedSpec = isBGRA ? nil : specialization
         let key = HybridPipelineKey(
             format: pixelFormat.rawValue, hasMotion: resolvedMotion, hasAnchorMap: resolvedAnchorMap, isBGRA: isBGRA,
@@ -1312,10 +1318,14 @@ final class PreviewImageRenderer {
         else { return nil }
         let fragment: any MTLFunction
         if isBGRA {
-            guard let bgraFragment = renderLibrary.makeFunction(name: "previewHybridBGRAFragment") else {
-                return nil
-            }
-            fragment = bgraFragment
+            let constants = MTLFunctionConstantValues()
+            var motion = resolvedMotion
+            var fwd = false
+            var sampleMid = false
+            constants.setConstantValue(&motion, type: .bool, index: 0)
+            constants.setConstantValue(&fwd, type: .bool, index: 1)
+            constants.setConstantValue(&sampleMid, type: .bool, index: 2)
+            fragment = try renderLibrary.makeFunction(name: "previewHybridBGRAFragment", constantValues: constants)
         } else {
             let constants = MTLFunctionConstantValues()
             var motion = resolvedMotion
