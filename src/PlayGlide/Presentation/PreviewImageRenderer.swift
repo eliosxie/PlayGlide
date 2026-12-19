@@ -146,15 +146,10 @@ final class PreviewImageRenderer {
     }
     /// Optional 5-tap overshoot-clamped RCAS applied symmetrically to original and midpoint frames
     /// (`PLAYGLIDE_GLOBAL_RCAS=0.0..1.0`; unset or `0` disables).
-    static let globalRCASStrength: Float = {
-        guard
-            let raw = ProcessInfo.processInfo.environment["PLAYGLIDE_GLOBAL_RCAS"]?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-            !raw.isEmpty,
-            let value = Float(raw), value.isFinite, value > 0
-        else { return 0 }
-        return min(1, value)
-    }()
+    static let globalRCASStrength: Float = RCASSharpnessPolicy.envOverride ?? 0
+    /// ITU-R BT.2100-2 / BT.2408-7 calibrated HDR10 PQ RCAS `textGuard` (`[0.32, 0.44]`);
+    /// `PLAYGLIDE_RCAS_HDR_TEXT_GUARD=0` restores legacy SDR `[0.55, 0.75]` thresholds.
+    static let rcasHDRTextGuardEnabled: Bool = RCASSharpnessPolicy.hdrTextGuardEnabled
     /// Suppresses pre-MetalFX hybrid CAS (`u.weights.z`) when MetalFX Spatial upscaling is active so
     /// interpolated midpoints and original frames undergo symmetric single-stage post-upscale sharpening
     /// (`PLAYGLIDE_SPATIAL_SYMMETRIC_SHARPEN=0` restores legacy pre-MetalFX CAS for single-binary ABBA).
@@ -207,11 +202,15 @@ final class PreviewImageRenderer {
     var failTextureMapping: ((CVPixelBuffer, Int) -> Bool)?
     /// Optional overrides for deterministic GPU tests without mutating process environment variables.
     var globalRCASOverride: Float?
+    var rcasHDRTextGuardOverride: Bool?
     var hdr10ReferencePQOverride: Bool?
     var spatialSymmetricSharpenOverride: Bool?
     var windowMotionEstimationOverride: Bool?
     var tripleExactPhaseOverride: Bool?
     private var resolvedReferencePQ: Bool { hdr10ReferencePQOverride ?? Self.hdr10ReferencePQEnabled }
+    private var resolvedRCASHDRTextGuard: Bool {
+        rcasHDRTextGuardOverride ?? Self.rcasHDRTextGuardEnabled
+    }
     /// The frame whose MetalFX output is still in the upscaler's output texture.
     private var spatialKey: Key?
     private var reusedSpatialOutput = false
@@ -820,7 +819,7 @@ final class PreviewImageRenderer {
         guard let encoder = command.makeRenderCommandEncoder(descriptor: descriptor) else {
             throw PipelineError(AppText("无法编码 Metal 预览渲染", "Could not encode Metal preview rendering."))
         }
-        let postFlags: Float = Float(hdr10Deband ? 2 : 0)
+        let postFlags: Float = Float((hdr10Deband ? 2 : 0) | (resolvedRCASHDRTextGuard ? 4 : 0))
         var uniforms = PreviewUniforms(
             primary: primaryUniforms, original: originalUniforms,
             split: SIMD4<Float>(compare ? 1 : 0, floor(Float(destination.width) * 0.5), ditherScale, 0),
@@ -990,7 +989,7 @@ final class PreviewImageRenderer {
         let stabilizesSpatialDetail = frame.spatial
         let rcasStrength = suppressRCAS ? 0 : min(1, max(0, globalRCASOverride ?? Self.globalRCASStrength))
         let hdr10Deband = !suppressDeband
-        let postFlags: Float = Float(hdr10Deband ? 2 : 0)
+        let postFlags: Float = Float((hdr10Deband ? 2 : 0) | (resolvedRCASHDRTextGuard ? 4 : 0))
         let identityLow = recipe.lowSize == recipe.inputSize
         let windowAA = primaryUniforms.fitMax.z > 0
         let hdrMode: UInt32 =

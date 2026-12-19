@@ -270,7 +270,9 @@ static inline half previewRCASLuma(half3 rgb, bool bt2020) {
     return bt2020 ? dot(rgb, half3(0.2627, 0.6780, 0.0593))
                   : dot(rgb, half3(0.2126, 0.7152, 0.0722));
 }
-static inline half3 previewApplyRCAS(half3 c, half3 n, half3 s, half3 e, half3 w, half strength, bool bt2020) {
+static inline half3 previewApplyRCAS(
+    half3 c, half3 n, half3 s, half3 e, half3 w, half strength, bool bt2020, bool hdrTextGuard = false
+) {
     half lC = previewRCASLuma(c, bt2020);
     half lN = previewRCASLuma(n, bt2020);
     half lS = previewRCASLuma(s, bt2020);
@@ -279,7 +281,11 @@ static inline half3 previewApplyRCAS(half3 c, half3 n, half3 s, half3 e, half3 w
     half lMin = min(lC, min(min(lN, lS), min(lE, lW)));
     half lMax = max(lC, max(max(lN, lS), max(lE, lW)));
     half contrast = lMax - lMin;
-    half textGuard = half(1.0) - smoothstep(half(0.55), half(0.75), contrast);
+    // ITU-R BT.2100-2 Table 4 + BT.2408-7 Table 1: 203-nit HDR graphics white = PQ 0.5807,
+    // scaling SDR textGuard [0.55, 0.75] symmetrically to [0.32, 0.44] in PQ code space.
+    half guardLo = (bt2020 && hdrTextGuard) ? half(0.32) : half(0.55);
+    half guardHi = (bt2020 && hdrTextGuard) ? half(0.44) : half(0.75);
+    half textGuard = half(1.0) - smoothstep(guardLo, guardHi, contrast);
     half amp = clamp(min(lMin, half(1.0) - lMax) / max(lMax, half(1e-4)), half(0.0), half(1.0));
     half lobe = -half(0.1875) * strength * sqrt(amp) * textGuard;
     half3 out = (c + lobe * (n + s + e + w)) / (half(1.0) + half(4.0) * lobe);
@@ -287,11 +293,15 @@ static inline half3 previewApplyRCAS(half3 c, half3 n, half3 s, half3 e, half3 w
     half3 rgbMax = max(c, max(max(n, s), max(e, w)));
     return clamp(out, rgbMin, rgbMax);
 }
-static inline half previewApplyLumaRCAS(half c, half n, half s, half e, half w, half strength) {
+static inline half previewApplyLumaRCAS(
+    half c, half n, half s, half e, half w, half strength, bool hdrTextGuard = false
+) {
     half lMin = min(c, min(min(n, s), min(e, w)));
     half lMax = max(c, max(max(n, s), max(e, w)));
     half contrast = lMax - lMin;
-    half textGuard = half(1.0) - smoothstep(half(0.55), half(0.75), contrast);
+    half guardLo = hdrTextGuard ? half(0.32) : half(0.55);
+    half guardHi = hdrTextGuard ? half(0.44) : half(0.75);
+    half textGuard = half(1.0) - smoothstep(guardLo, guardHi, contrast);
     half amp = clamp(min(lMin, half(1.0) - lMax) / max(lMax, half(1e-4)), half(0.0), half(1.0));
     half lobe = -half(0.1875) * strength * sqrt(amp) * textGuard;
     return clamp((c + lobe * (n + s + e + w)) / (half(1.0) + half(4.0) * lobe), lMin, lMax);
@@ -307,6 +317,7 @@ fragment half4 previewFragment(
     float2 px = in.position.xy;
     uint postFlags = uint(uniforms.post.y + 0.5f);
     bool hdr10Deband = previewUseSpec ? previewSpecHDR10Deband : ((postFlags & 2u) != 0u);
+    bool rcasHDRTextGuard = (postFlags & 4u) != 0u;
     bool useOriginal = (!previewUseSpec || previewSpecCompare) && uniforms.split.x > 0.5f && px.x < uniforms.split.y;
     SourceUniforms activeSrc = useOriginal ? uniforms.original : uniforms.primary;
     bool sampleSpec = previewUseSpec && !previewSpecCompare;
@@ -339,7 +350,7 @@ fragment half4 previewFragment(
                 primaryTex, primaryChroma, activeSrc, px + float2(-1.0f, 0.0f), false,
                 sampleSpec, previewSpecWindowAA, previewSpecPrimaryIsNV12, previewSpecHDRMode);
         bool bt2020 = activeSrc.flags.x > 1.5f || activeSrc.flags.x < -0.5f;
-        rgb = previewApplyRCAS(rgb, n, s, e, w, half(uniforms.post.x), bt2020);
+        rgb = previewApplyRCAS(rgb, n, s, e, w, half(uniforms.post.x), bt2020, rcasHDRTextGuard);
     }
     rgb = finalizePreviewColor(rgb, sampleSpec ? float(previewSpecColorMode) : activeSrc.flags.y);
     if ((!previewUseSpec || previewSpecDitherEnabled) && uniforms.split.z > 0.0f) {
@@ -546,6 +557,7 @@ fragment half4 previewHybridFragment(
     }
     uint postFlags = uint(u.post.y + 0.5f);
     bool hdr10Deband = previewUseSpec ? previewSpecHDR10Deband : ((postFlags & 2u) != 0u);
+    bool rcasHDRTextGuard = (postFlags & 4u) != 0u;
     if ((!previewUseSpec || previewSpecCompare) && u.split.x > 0.5f && px.x < u.split.y) {
         half3 orig = sampleSourcePreFinalize(aTex, aChroma, src, px, hdr10Deband);
         if ((!previewUseSpec || previewSpecHasRCAS) && u.post.x > 0.001f) {
@@ -553,7 +565,8 @@ fragment half4 previewHybridFragment(
             half3 s = sampleSourcePreFinalize(aTex, aChroma, src, px + float2(0.0f, 1.0f), false);
             half3 e = sampleSourcePreFinalize(aTex, aChroma, src, px + float2(1.0f, 0.0f), false);
             half3 w = sampleSourcePreFinalize(aTex, aChroma, src, px + float2(-1.0f, 0.0f), false);
-            orig = previewApplyRCAS(orig, n, s, e, w, half(u.post.x), src.flags.x > 1.5f || src.flags.x < -0.5f);
+            orig = previewApplyRCAS(
+                orig, n, s, e, w, half(u.post.x), src.flags.x > 1.5f || src.flags.x < -0.5f, rcasHDRTextGuard);
         }
         orig = finalizePreviewColor(orig, previewUseSpec ? float(previewSpecColorMode) : src.flags.y);
         if ((!previewUseSpec || previewSpecDitherEnabled) && u.split.z > 0.0f) {
@@ -564,6 +577,7 @@ fragment half4 previewHybridFragment(
     float2 normalized = (px - src.fitRect.xy) * src.fitRect.zw;
     float2 uv = clamp(fma(normalized, src.uvRect.zw, src.uvRect.xy), src.clampRect.xy, src.clampRect.zw);
     uint hdrMode = previewUseSpec ? previewSpecHDRMode : (src.flags.x > 1.5f ? uint(src.flags.x - 0.5f) : 0u);
+    bool applyHDRTextGuard = (hdrMode >= 1u) && rcasHDRTextGuard;
     float colorMode = previewUseSpec ? float(previewSpecColorMode) : src.flags.y;
     uint qualityFlags = uint(u.weights.w + 0.5f);
     constexpr bool edgeRefine = true;
@@ -670,7 +684,7 @@ fragment half4 previewHybridFragment(
                     aTex.sample(previewSampler, clamp(uv + float2(-pxUVStep.x, 0.0f), src.clampRect.xy, src.clampRect.zw)).r,
                     bTex.sample(previewSampler, clamp(uv + float2(-pxUVStep.x, 0.0f), src.clampRect.xy, src.clampRect.zw)).r,
                     tHalf)));
-                yStatic = previewApplyLumaRCAS(yStatic, yN, yS, yE, yW, rcasStrength);
+                yStatic = previewApplyLumaRCAS(yStatic, yN, yS, yE, yW, rcasStrength, applyHDRTextGuard);
             }
             half2 cbcrStatic = fma(rawStaticUV, half(255.0 / 224.0), half(-128.0 / 224.0));
             half3 rgb = finalizePreviewColor(decodeYCbCr(yStatic, cbcrStatic, hdrMode), colorMode);
@@ -1485,7 +1499,7 @@ fragment half4 previewHybridFragment(
         }
         y = previewApplyLumaRCAS(
             y, saturate(y + (rN - rC)), saturate(y + (rS - rC)),
-            saturate(y + (rE - rC)), saturate(y + (rW - rC)), effectiveRCAS);
+            saturate(y + (rE - rC)), saturate(y + (rW - rC)), effectiveRCAS, applyHDRTextGuard);
     }
     half2 cbcr = fma(outChroma, half(255.0 / 224.0), half(-128.0 / 224.0));
     half3 rgb = finalizePreviewColor(decodeYCbCr(y, cbcr, hdrMode), colorMode);
@@ -1535,6 +1549,9 @@ fragment half4 previewHybridBGRAFragment(
     uint lowHDRMode = bt2020 ? 3u : 0u;
     float colorMode = src.flags.y;
     half rcasStrength = half(u.post.x);
+    uint postFlags = uint(u.post.y + 0.5f);
+    bool rcasHDRTextGuard = (postFlags & 4u) != 0u;
+    bool applyHDRTextGuard = bt2020 && rcasHDRTextGuard;
     if (u.split.x > 0.5f && px.x < u.split.y) {
         half3 orig = sampleSourcePreFinalize(aTex, aTex, src, px, false);
         if (rcasStrength > half(0.001)) {
@@ -1542,7 +1559,7 @@ fragment half4 previewHybridBGRAFragment(
             half3 s = sampleSourcePreFinalize(aTex, aTex, src, px + float2(0.0f, 1.0f), false);
             half3 e = sampleSourcePreFinalize(aTex, aTex, src, px + float2(1.0f, 0.0f), false);
             half3 w = sampleSourcePreFinalize(aTex, aTex, src, px + float2(-1.0f, 0.0f), false);
-            orig = previewApplyRCAS(orig, n, s, e, w, rcasStrength, bt2020);
+            orig = previewApplyRCAS(orig, n, s, e, w, rcasStrength, bt2020, rcasHDRTextGuard);
         }
         orig = finalizePreviewColor(orig, colorMode);
         if (u.split.z > 0.0f) orig = saturate(orig + half3(triangularDither(px) * half(u.split.z)));
@@ -1615,7 +1632,7 @@ fragment half4 previewHybridBGRAFragment(
                     aTex.sample(previewSampler, clamp(uv + float2(-pxUVStep.x, 0.0f), src.clampRect.xy, src.clampRect.zw)).rgb,
                     bTex.sample(previewSampler, clamp(uv + float2(-pxUVStep.x, 0.0f), src.clampRect.xy, src.clampRect.zw)).rgb,
                     tHalf);
-                outStatic = previewApplyRCAS(outStatic, cN, cS, cE, cW, rcasStrength, bt2020);
+                outStatic = previewApplyRCAS(outStatic, cN, cS, cE, cW, rcasStrength, bt2020, rcasHDRTextGuard);
             }
             half3 rgb = finalizePreviewColor(outStatic, colorMode);
             if (u.split.z > 0.0f) rgb = saturate(rgb + half3(triangularDither(px) * half(u.split.z)));
@@ -1684,7 +1701,7 @@ fragment half4 previewHybridBGRAFragment(
             half effectiveRCAS = rcasStrength * (half(1.0) - vtBorderCorruptW);
             y = previewApplyLumaRCAS(
                 y, saturate(y + (rN - rC)), saturate(y + (rS - rC)),
-                saturate(y + (rE - rC)), saturate(y + (rW - rC)), effectiveRCAS);
+                saturate(y + (rE - rC)), saturate(y + (rW - rC)), effectiveRCAS, applyHDRTextGuard);
         }
 
         half3 color = decodeYCbCr(y, cbcr, lowHDRMode);
@@ -1931,7 +1948,7 @@ fragment half4 previewHybridBGRAFragment(
                 aTex.sample(previewSampler, clamp(uv + float2(-pxUVStep.x, 0.0f), src.clampRect.xy, src.clampRect.zw)).rgb,
                 bTex.sample(previewSampler, clamp(uv + float2(-pxUVStep.x, 0.0f), src.clampRect.xy, src.clampRect.zw)).rgb,
                 tHalf);
-            color = previewApplyRCAS(color, cN, cS, cE, cW, rcasStrength, bt2020);
+            color = previewApplyRCAS(color, cN, cS, cE, cW, rcasStrength, bt2020, rcasHDRTextGuard);
         } else if (appliedMotion && motionConf > half(0.25)) {
             texture2d<half, access::sample> refTex = motionRefIsB ? bTex : aTex;
             half3 cC = refTex.sample(previewSampler, clamp(motionUV, src.clampRect.xy, src.clampRect.zw)).rgb;
@@ -1941,7 +1958,7 @@ fragment half4 previewHybridBGRAFragment(
             half3 cW = refTex.sample(previewSampler, clamp(motionUV + float2(-pxUVStep.x, 0.0f), src.clampRect.xy, src.clampRect.zw)).rgb;
             color = previewApplyRCAS(
                 color, saturate(color + (cN - cC)), saturate(color + (cS - cC)),
-                saturate(color + (cE - cC)), saturate(color + (cW - cC)), rcasStrength, bt2020);
+                saturate(color + (cE - cC)), saturate(color + (cW - cC)), rcasStrength, bt2020, rcasHDRTextGuard);
         } else {
             float2 fN = clamp(uv + float2(0.0f, -pxUVStep.y), src.clampRect.xy, src.clampRect.zw);
             float2 fS = clamp(uv + float2(0.0f,  pxUVStep.y), src.clampRect.xy, src.clampRect.zw);
@@ -1955,7 +1972,7 @@ fragment half4 previewHybridBGRAFragment(
             half effectiveRCAS = rcasStrength * (half(1.0) - half(0.85) * haloSuppressW) * (half(1.0) - vtBorderCorruptW);
             half lumaOut = previewApplyLumaRCAS(
                 midY, saturate(midY + (rN - rC)), saturate(midY + (rS - rC)),
-                saturate(midY + (rE - rC)), saturate(midY + (rW - rC)), effectiveRCAS);
+                saturate(midY + (rE - rC)), saturate(midY + (rW - rC)), effectiveRCAS, applyHDRTextGuard);
             color = saturate(color + half3(lumaOut - midY));
         }
     }

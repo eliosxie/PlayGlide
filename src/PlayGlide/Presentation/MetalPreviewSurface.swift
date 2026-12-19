@@ -23,9 +23,11 @@ struct MetalPreviewSurface: NSViewRepresentable {
     var hdr10Active = false
     var hdrDisplayStyle: HDRDisplayStyle = .defaultStyle
     var compositedFullscreen = false
+    var rcasSharpness: Float = 0
     var onPointerMove: (@MainActor (Bool, Bool) -> Void)?
     var onDisplayIDChange: (@MainActor (Int?) -> Void)?
     var onDisplayEDRHeadroomChange: (@MainActor (Double) -> Void)?
+    var onDisplayMaximumFPSChange: (@MainActor (Double) -> Void)?
     func makeCoordinator() -> PreviewCoordinator { PreviewCoordinator(mailbox: mailbox) }
     func makeNSView(context: Context) -> MetalPreviewView {
         let view = MetalPreviewView(frame: .zero)
@@ -33,9 +35,11 @@ struct MetalPreviewSurface: NSViewRepresentable {
             mailbox.setPreviewPixelSize(size)
             coordinator?.setDrawableSize(size)
         }
-        view.onScreenChange = { [weak view, weak coordinator = context.coordinator] maximumFPS in
+        view.onScreenChange = {
+            [weak view, weak coordinator = context.coordinator, onDisplayMaximumFPSChange] maximumFPS in
             coordinator?.setScreenCapabilities(
                 maximumFPS: maximumFPS, supportsVariableRefreshRate: view?.supportsVariableRefreshRate ?? false)
+            onDisplayMaximumFPSChange?(Double(maximumFPS))
         }
         view.onDisplayEDRChange = {
             [weak coordinator = context.coordinator, onDisplayEDRHeadroomChange] containerHeadroom, uiHeadroom in
@@ -45,6 +49,7 @@ struct MetalPreviewSurface: NSViewRepresentable {
         view.onDisplayIDChange = onDisplayIDChange
         view.reportDisplayIDIfNeeded()
         view.reportEDRHeadroomIfNeeded()
+        onDisplayMaximumFPSChange?(Double(view.maximumFPS))
         updateNSView(view, context: context)
         return view
     }
@@ -54,6 +59,12 @@ struct MetalPreviewSurface: NSViewRepresentable {
         }
         view.onPointerMove = onPointerMove
         view.onDisplayIDChange = onDisplayIDChange
+        view.onScreenChange = {
+            [weak view, weak coordinator = context.coordinator, onDisplayMaximumFPSChange] maximumFPS in
+            coordinator?.setScreenCapabilities(
+                maximumFPS: maximumFPS, supportsVariableRefreshRate: view?.supportsVariableRefreshRate ?? false)
+            onDisplayMaximumFPSChange?(Double(maximumFPS))
+        }
         view.onDisplayEDRChange = {
             [weak coordinator = context.coordinator, onDisplayEDRHeadroomChange] containerHeadroom, uiHeadroom in
             coordinator?.setDisplayEDRHeadroom(containerHeadroom)
@@ -70,7 +81,7 @@ struct MetalPreviewSurface: NSViewRepresentable {
             presentationMode: presentationMode,
             prefersLateSelection: prefersLateSelection, immersive: immersive,
             displayEDRHeadroom: view.displayEDRHeadroom, hdrDisplayStyle: hdrDisplayStyle,
-            compositedFullscreen: compositedFullscreen)
+            compositedFullscreen: compositedFullscreen, rcasSharpness: rcasSharpness)
     }
     static func dismantleNSView(_ nsView: MetalPreviewView, coordinator: PreviewCoordinator) {
         nsView.onScreenChange = nil
@@ -378,14 +389,15 @@ final class PreviewCoordinator {
         active: Bool, interval: Double, maximumFPS: Float, supportsVariableRefreshRate: Bool = true,
         presentationMode: PresentationMode,
         prefersLateSelection: Bool, immersive: Bool = false, displayEDRHeadroom: CGFloat = 1.0,
-        hdrDisplayStyle: HDRDisplayStyle = .defaultStyle, compositedFullscreen: Bool = false
+        hdrDisplayStyle: HDRDisplayStyle = .defaultStyle, compositedFullscreen: Bool = false,
+        rcasSharpness: Float = 0
     ) {
         worker?.update(
             active: active, interval: interval, maximumFPS: maximumFPS,
             supportsVariableRefreshRate: supportsVariableRefreshRate, presentationMode: presentationMode,
             prefersLateSelection: prefersLateSelection, immersive: immersive,
             displayEDRHeadroom: displayEDRHeadroom, hdrDisplayStyle: hdrDisplayStyle,
-            compositedFullscreen: compositedFullscreen)
+            compositedFullscreen: compositedFullscreen, rcasSharpness: rcasSharpness)
     }
     func stop() {
         worker?.stop()
@@ -484,6 +496,7 @@ private final class PreviewWorker: Sendable {
         var displayEDRHeadroom: CGFloat = 1.0
         var hdrDisplayStyle: HDRDisplayStyle = .defaultStyle
         var compositedFullscreen = false
+        var rcasSharpness: Float = -1
         var timing = PreviewDisplayTiming()
         var drawableSize = VideoSize(width: 0, height: 0)
         var revision: UInt64 = 1
@@ -524,7 +537,8 @@ private final class PreviewWorker: Sendable {
                         maximumFPS: settings.timing.maximumFPS, lateSelection: settings.timing.lateSelection,
                         immersive: settings.immersive, displayEDRHeadroom: settings.displayEDRHeadroom,
                         hdrDisplayStyle: settings.hdrDisplayStyle,
-                        compositedFullscreen: settings.compositedFullscreen)
+                        compositedFullscreen: settings.compositedFullscreen,
+                        rcasSharpness: settings.rcasSharpness)
                 }
                 signal.wait()
             }
@@ -539,8 +553,10 @@ private final class PreviewWorker: Sendable {
         active: Bool, interval: Double, maximumFPS: Float, supportsVariableRefreshRate: Bool = true,
         presentationMode: PresentationMode,
         prefersLateSelection: Bool, immersive: Bool = false, displayEDRHeadroom: CGFloat = 1.0,
-        hdrDisplayStyle: HDRDisplayStyle = .defaultStyle, compositedFullscreen: Bool = false
+        hdrDisplayStyle: HDRDisplayStyle = .defaultStyle, compositedFullscreen: Bool = false,
+        rcasSharpness: Float = 0
     ) {
+        let clampedRCAS = rcasSharpness.isFinite ? min(1, max(0, rcasSharpness)) : 0
         let nextTiming = PreviewDisplayTiming(
             outputInterval: interval, mode: presentationMode, prefersLateSelection: prefersLateSelection,
             maximumFPS: maximumFPS, supportsVariableRefreshRate: supportsVariableRefreshRate)
@@ -554,13 +570,16 @@ private final class PreviewWorker: Sendable {
                 state.active != active || state.immersive != immersive
                     || abs(state.displayEDRHeadroom - displayEDRHeadroom) > 0.001
                     || state.hdrDisplayStyle != hdrDisplayStyle
-                    || state.compositedFullscreen != compositedFullscreen || !sameEffectiveTiming
+                    || state.compositedFullscreen != compositedFullscreen
+                    || abs(state.rcasSharpness - clampedRCAS) > 0.0005
+                    || !sameEffectiveTiming
             else { return false }
             state.active = active
             state.immersive = immersive
             state.displayEDRHeadroom = displayEDRHeadroom
             state.hdrDisplayStyle = hdrDisplayStyle
             state.compositedFullscreen = compositedFullscreen
+            state.rcasSharpness = clampedRCAS
             state.timing = nextTiming
             state.revision &+= 1
             return true
@@ -627,6 +646,7 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
         let pqOutput: Bool
         let linearEDR: Bool
         let referencePQ: Bool
+        let rcasMilli: Int
     }
     private var lastRenderedState: RenderedPresentationState?
     private var recentCallbacks: [String] = []
@@ -636,6 +656,7 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
     private var compositedFullscreen = false
     private var displayEDRHeadroom: CGFloat = 1.0
     private var referencePQ = PreviewImageRenderer.hdr10ReferencePQEnabled
+    private var rcasSharpness: Float = -1
     private let imageRenderer: PreviewImageRenderer?
     private var requestedFrameRateRange: PreviewFrameRateRange?
     private var maximumFPS: Float = 0
@@ -668,11 +689,17 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
     func configure(
         active: Bool, frameRateRange: PreviewFrameRateRange, maximumFPS: Float, lateSelection: Bool, immersive: Bool,
         displayEDRHeadroom: CGFloat = 1.0, hdrDisplayStyle: HDRDisplayStyle = .defaultStyle,
-        compositedFullscreen: Bool = false
+        compositedFullscreen: Bool = false, rcasSharpness: Float = 0
     ) {
         self.lateSelection = lateSelection
         self.displayEDRHeadroom = displayEDRHeadroom
         self.compositedFullscreen = compositedFullscreen
+        let clampedRCAS = rcasSharpness.isFinite ? min(1, max(0, rcasSharpness)) : 0
+        if abs(self.rcasSharpness - clampedRCAS) > 0.0005 {
+            self.rcasSharpness = clampedRCAS
+            imageRenderer?.globalRCASOverride = clampedRCAS
+            lastRenderedState = nil
+        }
         let wantsRefPQ = hdrDisplayStyle == .reference
         if self.referencePQ != wantsRefPQ {
             self.referencePQ = wantsRefPQ
@@ -855,7 +882,8 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
         let expectedRenderState = RenderedPresentationState(
             frameID: frame.id, compare: compare, drawableSize: expectedSize, hdr10: wantsHDR10,
             pqOutput: drawableContainer.pqActive, linearEDR: drawableContainer.linearEDR,
-            referencePQ: drawableContainer.referencePQ)
+            referencePQ: drawableContainer.referencePQ,
+            rcasMilli: Int((max(0, rcasSharpness) * 1000).rounded()))
         if !frame.presentation.needsSubmission, lastRenderedState == expectedRenderState,
             !PreviewLayerContainerState.needsLayerUpdate(from: drawableContainer, to: desiredContainer)
         {
@@ -876,7 +904,8 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
         let effectivePQ = effectiveLinearEDR ? false : drawableContainer.pqActive
         let actualRenderState = RenderedPresentationState(
             frameID: frame.id, compare: compare, drawableSize: actualSize, hdr10: wantsHDR10,
-            pqOutput: effectivePQ, linearEDR: effectiveLinearEDR, referencePQ: drawableContainer.referencePQ)
+            pqOutput: effectivePQ, linearEDR: effectiveLinearEDR, referencePQ: drawableContainer.referencePQ,
+            rcasMilli: Int((max(0, rcasSharpness) * 1000).rounded()))
         let encodingStarted = mediaHostTime()
         guard let command = queue.makeCommandBuffer() else {
             mailbox.releaseGPU()

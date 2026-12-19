@@ -99,4 +99,74 @@ struct PreferencesAndUpdateTests {
         #expect(tiny.width >= 64 && tiny.height >= 64)
         #expect(tiny.width.isMultiple(of: 2) && tiny.height.isMultiple(of: 2))
     }
+
+    @Test func m8aPoliciesPreferencesAndHotReconfigureSemantics() throws {
+        // RCAS clamping & env override precedence.
+        #expect(RCASSharpnessPolicy.clamped(-0.5) == 0)
+        #expect(RCASSharpnessPolicy.clamped(1.5) == 1)
+        #expect(RCASSharpnessPolicy.clamped(.nan) == 0)
+        #expect(RCASSharpnessPolicy.clamped(.infinity) == 0)
+        #expect(RCASSharpnessPolicy.clamped(0.35) == 0.35)
+
+        var draft = SessionDraft()
+        draft.rcasSharpness = 0.5
+        draft.allowSixtyToOneTwenty = true
+        #expect(RCASSharpnessPolicy.effectiveStrength(for: draft, envOverride: 0) == 0)
+        #expect(RCASSharpnessPolicy.effectiveStrength(for: draft, envOverride: nil) == 0.5)
+        draft.rcasSharpness = 0
+        #expect(RCASSharpnessPolicy.effectiveStrength(for: draft, envOverride: 0.4) == 0.4)
+
+        // 60->120 env override precedence.
+        #expect(!SixtyToOneTwentyPolicy.isEnabled(for: draft, envOverride: false))
+        #expect(SixtyToOneTwentyPolicy.isEnabled(for: draft, envOverride: nil))
+        draft.allowSixtyToOneTwenty = false
+        #expect(SixtyToOneTwentyPolicy.isEnabled(for: draft, envOverride: true))
+
+        // HDR10 PQ RCAS textGuard switch defaults ON and disables strictly on "0".
+        #expect(RCASSharpnessPolicy.hdrTextGuardIsEnabled(envValue: nil))
+        #expect(RCASSharpnessPolicy.hdrTextGuardIsEnabled(envValue: ""))
+        #expect(RCASSharpnessPolicy.hdrTextGuardIsEnabled(envValue: "1"))
+        #expect(!RCASSharpnessPolicy.hdrTextGuardIsEnabled(envValue: "0"))
+        #expect(!RCASSharpnessPolicy.hdrTextGuardIsEnabled(envValue: " 0 "))
+
+        // RCAS changes must NEVER trigger FrameProcessor reconfigure or flag stale config;
+        // 60->120 changes DO flag relevant change and support live hot-reconfigure.
+        let base = SessionDraft()
+        var rcasOnly = base
+        rcasOnly.rcasSharpness = 0.75
+        #expect(!base.hasRelevantChanges(comparedTo: rcasOnly))
+        #expect(!base.canHotReconfigure(to: rcasOnly, enabled: true))
+
+        var sixtyChanged = base
+        sixtyChanged.allowSixtyToOneTwenty = true
+        #expect(base.hasRelevantChanges(comparedTo: sixtyChanged))
+        #expect(base.canHotReconfigure(to: sixtyChanged, enabled: true))
+
+        // SessionPreferences round-trip & resilient legacy fallback.
+        var savedDraft = SessionDraft()
+        savedDraft.rcasSharpness = 0.65
+        savedDraft.allowSixtyToOneTwenty = true
+        let encoded = try JSONEncoder().encode(
+            SessionPreferences(draft: savedDraft, audioControls: AudioPlaybackControls()))
+        let roundTripped = try JSONDecoder().decode(SessionPreferences.self, from: encoded)
+        #expect(abs(roundTripped.rcasSharpness - 0.65) < 1e-6)
+        #expect(roundTripped.allowSixtyToOneTwenty)
+
+        let legacyJSON = #"{"rcasSharpness":"bad","allowSixtyToOneTwenty":"bad"}"#
+        let fallback = try JSONDecoder().decode(SessionPreferences.self, from: Data(legacyJSON.utf8))
+        #expect(fallback.rcasSharpness == 0)
+        #expect(!fallback.allowSixtyToOneTwenty)
+
+        // Consumer 4x mode is gated cleanly by highRefreshPacing.
+        #expect(
+            InterpolationStrategy.availableModes(
+                developmentTools: false, allow120Hz: true, highRefreshPacing: false) == [.off, .double, .triple])
+        #expect(
+            InterpolationStrategy.availableModes(
+                developmentTools: false, allow120Hz: true, highRefreshPacing: true)
+                == [.off, .double, .triple, .quadruple])
+        #expect(
+            InterpolationStrategy.availableModes(
+                developmentTools: false, allow120Hz: false, highRefreshPacing: true) == [.off, .double])
+    }
 }

@@ -119,6 +119,7 @@ final class WorkspaceModel {
     private(set) var waitingForInput = false
     private(set) var waitingForPresentation = false
     private(set) var displayEDRHeadroom: Double = 1.0
+    private(set) var displayMaximumFPS: Double = 120
     private(set) var updateStatus: UpdateCheckStatus = .idle
     private(set) var dismissedUpdateTag: String?
     private var automaticUpdateCheckInFlight = false
@@ -476,7 +477,7 @@ final class WorkspaceModel {
         case .triple:
             return language.text("3× 高刷", "3× 120 Hz")
         case .quadruple:
-            return "4×"
+            return language.text("4× 高刷", "4× 120 Hz")
         }
     }
 
@@ -946,6 +947,12 @@ final class WorkspaceModel {
             displayEDRHeadroom = clamped
         }
     }
+    func setDisplayMaximumFPS(_ fps: Double) {
+        guard fps.isFinite, fps >= 1 else { return }
+        if abs(displayMaximumFPS - fps) > 0.5 {
+            displayMaximumFPS = fps
+        }
+    }
     func refreshDisplayEDRHeadroom() {
         guard defaults === UserDefaults.standard else { return }
         let screen =
@@ -959,6 +966,9 @@ final class WorkspaceModel {
             Double(screen.maximumExtendedDynamicRangeColorComponentValue),
             Double(screen.maximumPotentialExtendedDynamicRangeColorComponentValue))
         setDisplayEDRHeadroom(headroom)
+        if screen.maximumFramesPerSecond > 0 {
+            setDisplayMaximumFPS(Double(screen.maximumFramesPerSecond))
+        }
     }
     var displaySupportsActiveEDR: Bool {
         displayEDRHeadroom > 1.01

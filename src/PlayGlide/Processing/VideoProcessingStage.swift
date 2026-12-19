@@ -114,8 +114,7 @@ actor FrameProcessor: VideoProcessingStage {
     /// Opt-in 60→120 (2×) interpolation on 60 Hz capture formats (`PLAYGLIDE_60_TO_120_ON_60HZ=1`);
     /// default keeps 30↔60 dynamic 1× menu passthrough on 60 Hz formats while 120 Hz capture formats
     /// (1440p120 / 1080p120) run 60→120 and 40→120 automatically.
-    static let sixtyToOneTwentyOnSixtyHzEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_60_TO_120_ON_60HZ"] == "1"
+    static let sixtyToOneTwentyOnSixtyHzEnabled = SixtyToOneTwentyPolicy.envOverride == true
 
     static func supportsWindowHybrid(
         size: VideoSize, settings: SessionDraft,
@@ -1404,6 +1403,7 @@ actor FrameProcessor: VideoProcessingStage {
             inputSize: plan.input, source: settings.source, contentMode: settings.contentMode,
             hybridQuality: settings.hybridQuality, dynamicCadenceCap: dynamicCadenceCapEnabled,
             interactiveSixtyGuard: interactiveSixtyGuardEnabled, allow120HzCapture: allow120HzCapture,
+            sixtyToOneTwentyOnSixtyHz: SixtyToOneTwentyPolicy.isEnabled(for: settings),
             highRefreshPacing: highRefreshPacingEnabled)
     }
 

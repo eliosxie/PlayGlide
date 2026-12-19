@@ -605,6 +605,7 @@ private struct PreviewPanel: View {
                 hdr10Active: model.effectiveHDR10Active,
                 hdrDisplayStyle: model.draft.hdrDisplayStyle,
                 compositedFullscreen: (model.applied ?? model.draft).source == .window,
+                rcasSharpness: RCASSharpnessPolicy.effectiveStrength(for: model.draft),
                 onPointerMove: { nearTopChrome, revealsChrome in
                     if revealsChrome {
                         model.revealFullscreenControls(pointerNearTopChrome: nearTopChrome)
@@ -613,7 +614,8 @@ private struct PreviewPanel: View {
                     }
                 },
                 onDisplayIDChange: { model.setPreviewDisplayID($0) },
-                onDisplayEDRHeadroomChange: { model.setDisplayEDRHeadroom($0) }
+                onDisplayEDRHeadroomChange: { model.setDisplayEDRHeadroom($0) },
+                onDisplayMaximumFPSChange: { model.setDisplayMaximumFPS($0) }
             )
             .allowsHitTesting(false).accessibilityHidden(true)
 

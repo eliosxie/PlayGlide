@@ -376,6 +376,43 @@ struct SessionInspector: View {
                     }
                 }
             }
+
+            Rectangle()
+                .fill(Color.primary.opacity(0.06))
+                .frame(height: 1)
+
+            let rcasEnvLocked = RCASSharpnessPolicy.envOverride != nil
+            let effectiveRCAS = Double(RCASSharpnessPolicy.effectiveStrength(for: model.draft))
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text(language.text("画质锐化（RCAS）", "Sharpening (RCAS)"))
+                        .font(.callout)
+                    Spacer()
+                    Text(
+                        effectiveRCAS <= 0.001
+                            ? language.text("关闭", "Off")
+                            : "\(Int((effectiveRCAS * 100).rounded()))%"
+                    )
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    if !rcasEnvLocked && model.draft.rcasSharpness > 0.001 {
+                        Button(language.text("归零", "Reset")) {
+                            model.draft.rcasSharpness = 0
+                        }
+                        .buttonStyle(.plain)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(colorScheme.workspaceAccent)
+                    }
+                }
+                Slider(value: $model.draft.rcasSharpness, in: 0...1, step: 0.05)
+                    .disabled(rcasEnvLocked)
+                    .accessibilityLabel(language.text("画质锐化", "RCAS Sharpening"))
+            }
+            .help(
+                language.text(
+                    "防文字白边 5-tap RCAS 锐化（0% 关闭零额外开销），同时作用于原帧与补帧画面，拖动实时生效不断流。",
+                    "Overshoot-clamped 5-tap RCAS sharpening with static-text halo guard (0% = zero overhead). Applies symmetrically to original and interpolated frames in real time."
+                ))
         }
     }
 
@@ -601,6 +638,51 @@ struct SessionInspector: View {
                             language.text(
                                 "可选保护（默认关闭以保证全程满帧补帧）：开启后仅在极端满杆甩镜时瞬时暂留清晰原生帧，以短暂回退原生帧率换取人物边缘不碎，减速后下一帧立即恢复补帧。随时实时生效不断流。",
                                 "Optional guard (off by default for 100% interpolated cadence): when enabled, holds crisp native frames only during extreme full-stick whip-pans to avoid silhouette tearing, resuming interpolation on the next calm frame. Applies live."
+                            ))
+                    }
+
+                    if model.draft.source == .captureCard && model.draft.interpolation == .double {
+                        let sixtyEnvLocked = SixtyToOneTwentyPolicy.envOverride != nil
+                        let sixtyActive = SixtyToOneTwentyPolicy.isEnabled(for: model.draft)
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text(language.text("60→120 高刷补帧", "60→120 Interpolation"))
+                                    .font(.callout)
+                                Spacer()
+                                StudioSwitch(
+                                    isOn: $model.draft.allowSixtyToOneTwenty,
+                                    label: language.text("60→120 高刷补帧", "60→120 Interpolation")
+                                )
+                                .disabled(sixtyEnvLocked)
+                            }
+                            if sixtyActive {
+                                if model.displayMaximumFPS < 100 {
+                                    Text(
+                                        language.text(
+                                            "当前显示器最高 \(Int(model.displayMaximumFPS.rounded())) Hz，建议切换至 120 Hz 或更高刷新率显示器。",
+                                            "Current display max is \(Int(model.displayMaximumFPS.rounded())) Hz. A 120 Hz or higher display is recommended."
+                                        )
+                                    )
+                                    .font(.caption)
+                                    .foregroundStyle(colorScheme.workspaceWarning)
+                                } else if (model.selectedFormat?.size.pixels ?? 0) > InputPreset.hd1080.size.pixels
+                                    && model.draft.hybridQuality == .hd1080
+                                {
+                                    Text(
+                                        language.text(
+                                            "4K / 1440p 开启 60→120 需切换至「极速 · 720p」档位（⌘2）。",
+                                            "4K / 1440p 60→120 requires the Fast · 720p preset (⌘2)."
+                                        )
+                                    )
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        .help(
+                            language.text(
+                                "在 60 Hz 采集格式下将 60 fps 游戏补至 120 fps（默认关闭，保留 30↔60 自动直通）；4K/1440p 需配合「极速 · 720p」档位（⌘2）与 120 Hz 显示器，随时实时生效。",
+                                "Interpolates 60 fps gameplay to 120 fps on 60 Hz capture formats (off by default to preserve automatic 30↔60 passthrough). Requires Fast · 720p (⌘2) for 4K/1440p and a 120 Hz+ display. Applies live."
                             ))
                     }
 

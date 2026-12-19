@@ -40,6 +40,8 @@ struct SessionDraft: Sendable, Equatable {
     var presentationMode: PresentationMode = .responsive
     var powerPreference: InterpolationPowerPreference = .lowLatency
     var fastPanGuardEnabled = false
+    var rcasSharpness: Double = 0
+    var allowSixtyToOneTwenty = false
 
     var isAvailableInBuild: Bool {
         if BuildFeatures.developmentTools { return true }
@@ -47,6 +49,7 @@ struct SessionDraft: Sendable, Equatable {
         switch source {
         case .captureCard:
             return interpolation == .off || interpolation == .double || interpolation == .triple
+                || (LivePresentationController.highRefreshPacingEnabled && interpolation == .quadruple)
         case .window:
             return interpolation == .off || interpolation == .double
         case .testPattern:
@@ -90,6 +93,7 @@ struct SessionDraft: Sendable, Equatable {
             || upscaling != other.upscaling || outputPreset != other.outputPreset
             || presentationMode != other.presentationMode || powerPreference != other.powerPreference
             || fastPanGuardEnabled != other.fastPanGuardEnabled
+            || allowSixtyToOneTwenty != other.allowSixtyToOneTwenty
         if processingDiffers { return true }
         switch source {
         case .captureCard:
@@ -185,6 +189,8 @@ struct SessionPreferences: Sendable, Equatable, Codable {
     var presentationMode: PresentationMode = .responsive
     var powerPreference: InterpolationPowerPreference = .lowLatency
     var fastPanGuardEnabled = false
+    var rcasSharpness: Double = 0
+    var allowSixtyToOneTwenty = false
     var audioControls = AudioPlaybackControls()
 
     init() {}
@@ -218,6 +224,8 @@ struct SessionPreferences: Sendable, Equatable, Codable {
         presentationMode = draft.presentationMode
         powerPreference = draft.powerPreference
         fastPanGuardEnabled = draft.fastPanGuardEnabled
+        rcasSharpness = RCASSharpnessPolicy.clamped(draft.rcasSharpness)
+        allowSixtyToOneTwenty = draft.allowSixtyToOneTwenty
         self.audioControls = AudioPlaybackControls(
             volume: audioControls.clampedVolume,
             muted: audioControls.muted,
@@ -255,6 +263,10 @@ struct SessionPreferences: Sendable, Equatable, Codable {
             (try? container.decodeIfPresent(InterpolationPowerPreference.self, forKey: .powerPreference)) ?? .lowLatency
         fastPanGuardEnabled =
             (try? container.decodeIfPresent(Bool.self, forKey: .fastPanGuardEnabled)) ?? false
+        rcasSharpness = RCASSharpnessPolicy.clamped(
+            (try? container.decodeIfPresent(Double.self, forKey: .rcasSharpness)) ?? 0)
+        allowSixtyToOneTwenty =
+            (try? container.decodeIfPresent(Bool.self, forKey: .allowSixtyToOneTwenty)) ?? false
         audioControls =
             (try? container.decodeIfPresent(AudioPlaybackControls.self, forKey: .audioControls))
             ?? AudioPlaybackControls()
@@ -271,7 +283,8 @@ struct SessionPreferences: Sendable, Equatable, Codable {
         draft.audioDeviceID = audioDeviceID
         draft.contentMode = contentMode
         let unsupportedMultiplier =
-            !BuildFeatures.developmentTools && interpolation == .quadruple
+            !BuildFeatures.developmentTools && !LivePresentationController.highRefreshPacingEnabled
+            && interpolation == .quadruple
         draft.interpolation = unsupportedMultiplier ? .double : interpolation
         draft.backend = BuildFeatures.developmentTools ? backend : .automatic
         draft.hybridQuality = hybridQuality
@@ -280,6 +293,8 @@ struct SessionPreferences: Sendable, Equatable, Codable {
         draft.presentationMode = presentationMode
         draft.powerPreference = powerPreference
         draft.fastPanGuardEnabled = fastPanGuardEnabled
+        draft.rcasSharpness = RCASSharpnessPolicy.clamped(rcasSharpness)
+        draft.allowSixtyToOneTwenty = allowSixtyToOneTwenty
     }
 
     static func load(from defaults: UserDefaults) -> Self? {
@@ -356,6 +371,66 @@ enum FastPanGuardPolicy {
 
     static func isEnabled(for draft: SessionDraft) -> Bool {
         envOverride ?? draft.fastPanGuardEnabled
+    }
+}
+
+/// Optional 5-tap overshoot-clamped RCAS sharpening policy (default `0` = zero-overhead OFF via
+/// `previewSpecHasRCAS` function constant; `PLAYGLIDE_GLOBAL_RCAS=0..1/off` overrides for single-binary ABBA).
+enum RCASSharpnessPolicy {
+    static let envOverride: Float? = {
+        guard
+            let raw = ProcessInfo.processInfo.environment["PLAYGLIDE_GLOBAL_RCAS"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            !raw.isEmpty
+        else { return nil }
+        switch raw {
+        case "0", "off", "false":
+            return 0
+        default:
+            guard let value = Float(raw), value.isFinite else { return nil }
+            return min(1, max(0, value))
+        }
+    }()
+
+    /// Calibrates RCAS `textGuard` in HDR10 PQ code space using ITU-R BT.2100-2 Table 4 and
+    /// ITU-R BT.2408-7 Table 1 (`203 nits = PQ 0.5807`, scaling SDR `[0.55, 0.75]` to `[0.32, 0.44]`).
+    /// `PLAYGLIDE_RCAS_HDR_TEXT_GUARD=0` restores legacy `[0.55, 0.75]` thresholds for single-binary ABBA.
+    static let hdrTextGuardEnabled: Bool = hdrTextGuardIsEnabled(
+        envValue: ProcessInfo.processInfo.environment["PLAYGLIDE_RCAS_HDR_TEXT_GUARD"])
+
+    static func hdrTextGuardIsEnabled(envValue: String?) -> Bool {
+        envValue?.trimmingCharacters(in: .whitespacesAndNewlines) != "0"
+    }
+
+    static func clamped(_ value: Double) -> Double {
+        guard value.isFinite else { return 0 }
+        return min(1, max(0, value))
+    }
+
+    static func effectiveStrength(
+        for draft: SessionDraft, envOverride: Float? = RCASSharpnessPolicy.envOverride
+    ) -> Float {
+        envOverride ?? Float(clamped(draft.rcasSharpness))
+    }
+}
+
+/// Optional 60→120 (2×) interpolation on 60 Hz capture formats (default OFF to preserve dynamic
+/// 30↔60 1× passthrough; `PLAYGLIDE_60_TO_120_ON_60HZ=1/0` overrides for single-binary ABBA).
+enum SixtyToOneTwentyPolicy {
+    static let envOverride: Bool? = {
+        switch ProcessInfo.processInfo.environment["PLAYGLIDE_60_TO_120_ON_60HZ"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        {
+        case "0", "off", "false": false
+        case "1", "on", "true": true
+        default: nil
+        }
+    }()
+
+    static func isEnabled(
+        for draft: SessionDraft, envOverride: Bool? = SixtyToOneTwentyPolicy.envOverride
+    ) -> Bool {
+        envOverride ?? draft.allowSixtyToOneTwenty
     }
 }
 
@@ -597,12 +672,16 @@ enum InterpolationStrategy: Int, CaseIterable, Identifiable, Sendable, Codable {
     case quadruple = 4
     static func availableModes(
         developmentTools: Bool = BuildFeatures.developmentTools,
-        allow120Hz: Bool = true
+        allow120Hz: Bool = true,
+        highRefreshPacing: Bool = LivePresentationController.highRefreshPacingEnabled
     ) -> [Self] {
         if developmentTools {
             return allow120Hz ? [.off, .double, .triple, .quadruple] : [.off, .double, .quadruple]
         }
-        return allow120Hz ? [.off, .double, .triple] : [.off, .double]
+        if allow120Hz {
+            return highRefreshPacing ? [.off, .double, .triple, .quadruple] : [.off, .double, .triple]
+        }
+        return [.off, .double]
     }
     static var availableModes: [Self] { availableModes() }
     var id: Self { self }
