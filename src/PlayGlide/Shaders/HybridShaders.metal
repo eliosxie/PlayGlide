@@ -288,6 +288,8 @@ kernel void merge(texture2d<half, access::sample> a [[texture(0)]],
     float2 uv = (float2(gid) + 0.5f) / float2(output.get_width(), output.get_height());
     uint qualityFlags = uint(weights.w + 0.5f);
     uint hdrMode = qualityFlags & 3u;
+    bool singleSideDetailDamp = (qualityFlags & 262144u) != 0u;
+    bool unverifiedCASDamp = (qualityFlags & 524288u) != 0u;
     constexpr bool hudDehalo = true;
     constexpr bool iconEnvelope = true;
     constexpr bool adaptiveCAS = true;
@@ -467,11 +469,17 @@ kernel void merge(texture2d<half, access::sample> a [[texture(0)]],
                         : half(1.0);
                     half3 detail = (hiA * wa + hiB * wb) / max(wa + wb, half(1e-4));
                     half detailGain = half(1.0);
-                    if (haloSuppress && !verifiedHUDDisocc && min(wA, wB) < half(0.12)) {
-                        half biRamp = smoothstep(half(0.02), half(0.12), min(wA, wB));
+                    if (singleSideDetailDamp) {
+                        if (haloSuppress && !verifiedHUDDisocc && min(wA, wB) < half(0.12)) {
+                            half biRamp = smoothstep(half(0.02), half(0.12), min(wA, wB));
+                            half3 singleBase = wb > wa ? baseB : baseA;
+                            half tightSingleAgree = reverseSmoothstep(half(0.028), half(0.008), length(midpoint - singleBase)) * half(0.65);
+                            detailGain = mix(tightSingleAgree, half(1.0), biRamp);
+                        }
+                    } else if (singleSideBilateral < half(0.999)) {
                         half3 singleBase = wb > wa ? baseB : baseA;
-                        half tightSingleAgree = reverseSmoothstep(half(0.028), half(0.008), length(midpoint - singleBase)) * half(0.65);
-                        detailGain = mix(tightSingleAgree, half(1.0), biRamp);
+                        half singleAgree = half(1.0) - smoothstep(half(0.04), half(0.10), length(midpoint - singleBase));
+                        detailGain = mix(singleAgree, half(1.0), singleSideBilateral);
                     }
                     half3 envMin = min(midpoint, min(wA > half(0.1) ? srcA : midpoint, wB > half(0.1) ? srcB : midpoint));
                     half3 envMax = max(midpoint, max(wA > half(0.1) ? srcA : midpoint, wB > half(0.1) ? srcB : midpoint));
@@ -517,9 +525,13 @@ kernel void merge(texture2d<half, access::sample> a [[texture(0)]],
             half haloW = lowConf
                 * smoothstep(half(0.045), half(0.14), frameDiff)
                 * smoothstep(half(0.025), half(0.075), midEscape);
-            bool failedMovingMV = abs(md.x) >= half(1e-4) || abs(md.y) >= half(1e-4);
-            half unverifiedDamp = lowConf * (failedMovingMV ? half(1.0) : smoothstep(half(0.040), half(0.095), frameDiff));
-            casGain *= (half(1.0) - max(half(0.88) * haloW, half(0.55) * unverifiedDamp));
+            if (unverifiedCASDamp) {
+                bool failedMovingMV = abs(md.x) >= half(1e-4) || abs(md.y) >= half(1e-4);
+                half unverifiedDamp = lowConf * (failedMovingMV ? half(1.0) : smoothstep(half(0.040), half(0.095), frameDiff));
+                casGain *= (half(1.0) - max(half(0.88) * haloW, half(0.55) * unverifiedDamp));
+            } else {
+                casGain *= (half(1.0) - half(0.88) * haloW);
+            }
         }
         half k = max(-half(weights.z) * casGain * sqrt(amp), half(-0.20));
         half sharpY = clamp((y + k * (n + so + e + w)) / (half(1.0) + half(4.0) * k), mn, mx);
@@ -578,6 +590,8 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
     float2 uvCenter = (float2(base) + 1.0f) * invFull;
     uint qualityFlags = uint(weights.w + 0.5f);
     uint hdrMode = qualityFlags & 3u;
+    bool singleSideDetailDamp = (qualityFlags & 262144u) != 0u;
+    bool unverifiedCASDamp = (qualityFlags & 524288u) != 0u;
     bool bt2020 = hdrMode >= 1u;
     constexpr bool hudDehalo = true;
     constexpr bool iconEnvelope = true;
@@ -932,7 +946,9 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
                     bool verifiedHUDY = false;
                     if (hudDehalo) {
                         if (pwB > half(0.70) && pwA < half(0.05)) {
-                            half pull = half(0.0);
+                            half pull = singleSideDetailDamp
+                                ? half(0.0)
+                                : (pwB * (half(1.0) - smoothstep(half(0.04), half(0.12), abs(midY - baseBY))) * half(0.45));
                             if (staticContourGuard && (!motionOOBGuard || uvInBounds(uvA))) {
                                 half occA = abs(lowA.sample(linearSampler, uvA).r - lowB.sample(linearSampler, uvA).r)
                                     * half(255.0 / 219.0);
@@ -969,7 +985,9 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
                             }
                             baseY = mix(midY, baseBY, pull);
                         } else if (pwA > half(0.70) && pwB < half(0.05)) {
-                            half pull = half(0.0);
+                            half pull = singleSideDetailDamp
+                                ? half(0.0)
+                                : (pwA * (half(1.0) - smoothstep(half(0.04), half(0.12), abs(midY - baseAY))) * half(0.45));
                             if (staticContourGuard && (!motionOOBGuard || uvInBounds(uvB))) {
                                 half occB = abs(lowA.sample(linearSampler, uvB).r - lowB.sample(linearSampler, uvB).r)
                                     * half(255.0 / 219.0);
@@ -1010,11 +1028,18 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
                     if ((needsA || needsB) && !rejectUncontaminatedY) {
                         half detailY = (hiAY * pwa + hiBY * pwb) * pInvWAB;
                         half lumaDetailGain = half(1.0);
-                        if (haloSuppress && !verifiedHUDY && min(pwA, pwB) < half(0.12)) {
-                            half biRamp = smoothstep(half(0.02), half(0.12), min(pwA, pwB));
+                        if (singleSideDetailDamp) {
+                            if (haloSuppress && !verifiedHUDY && min(pwA, pwB) < half(0.12)) {
+                                half biRamp = smoothstep(half(0.02), half(0.12), min(pwA, pwB));
+                                half singleBaseY = pwb > pwa ? baseBY : baseAY;
+                                half tightSingleAgree = reverseSmoothstep(half(0.028), half(0.008), abs(midY - singleBaseY)) * half(0.65);
+                                lumaDetailGain = mix(tightSingleAgree, half(1.0), biRamp);
+                            }
+                        } else if (haloSuppress && !verifiedHUDY && min(pwA, pwB) < half(0.25)) {
+                            half bilateralW = smoothstep(half(0.05), half(0.25), min(pwA, pwB));
                             half singleBaseY = pwb > pwa ? baseBY : baseAY;
-                            half tightSingleAgree = reverseSmoothstep(half(0.028), half(0.008), abs(midY - singleBaseY)) * half(0.65);
-                            lumaDetailGain = mix(tightSingleAgree, half(1.0), biRamp);
+                            half singleAgree = half(1.0) - smoothstep(half(0.04), half(0.10), abs(midY - singleBaseY));
+                            lumaDetailGain = mix(singleAgree, half(1.0), bilateralW);
                         }
                         half envMinY = min(phaseMidY, min(pwA > half(0.1) ? srcAY : phaseMidY, pwB > half(0.1) ? srcBY : phaseMidY));
                         half envMaxY = max(phaseMidY, max(pwA > half(0.1) ? srcAY : phaseMidY, pwB > half(0.1) ? srcBY : phaseMidY));
@@ -1159,9 +1184,13 @@ kernel void mergeNV12Out(texture2d<half, access::sample> a [[texture(0)]],
                     half haloW = lowConf
                         * smoothstep(half(0.045), half(0.14), frameDiff)
                         * smoothstep(half(0.025), half(0.075), midEscape);
-                    bool failedMovingMV = abs(md.x) >= half(1e-4) || abs(md.y) >= half(1e-4);
-                    half unverifiedDamp = lowConf * (failedMovingMV ? half(1.0) : smoothstep(half(0.040), half(0.095), frameDiff));
-                    casGain *= (half(1.0) - max(half(0.88) * haloW, half(0.55) * unverifiedDamp));
+                    if (unverifiedCASDamp) {
+                        bool failedMovingMV = abs(md.x) >= half(1e-4) || abs(md.y) >= half(1e-4);
+                        half unverifiedDamp = lowConf * (failedMovingMV ? half(1.0) : smoothstep(half(0.040), half(0.095), frameDiff));
+                        casGain *= (half(1.0) - max(half(0.88) * haloW, half(0.55) * unverifiedDamp));
+                    } else {
+                        casGain *= (half(1.0) - half(0.88) * haloW);
+                    }
                 }
                 half kCas = max(-half(weights.z) * casGain * sqrt(amp), half(-0.20));
                 y = clamp((y + kCas * (n + so + e + w)) / (half(1.0) + half(4.0) * kCas), mn, mx);

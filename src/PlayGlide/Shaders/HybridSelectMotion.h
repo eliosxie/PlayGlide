@@ -27,6 +27,9 @@
     const bool hd1080SharpnessRescue = !PG_SELECT_SAMPLE_MID;
     constexpr bool chromaStaticAnchor = true;
     bool preVTActive = (motionFlags & 32768u) != 0u;
+    bool lowStaticPanGuard = (motionFlags & 262144u) != 0u;
+    bool fastPanRescue96 = (motionFlags & 524288u) != 0u;
+    bool inlineAnchorChroma = (motionFlags & 1048576u) != 0u;
     bool lowStatic = false;
     if (PG_SELECT_RESTORE_STATIC) {
         half3 la = lowBlur(lowA, lowAChroma, uv, hdrMode);
@@ -62,7 +65,7 @@
     float sy = gridFrac.y < 0.5f ? -1.0f : 1.0f;
     if (staticContourGuard && lowStatic) {
         float maxLocalMV = centerFinite ? length(centerV) : 0.0f;
-        if (PG_SELECT_HAS_FORWARD && isFiniteMotion(centerFwdRaw, centerFwdV, safeFinite)) {
+        if (lowStaticPanGuard && PG_SELECT_HAS_FORWARD && isFiniteMotion(centerFwdRaw, centerFwdV, safeFinite)) {
             maxLocalMV = max(maxLocalMV, length(centerFwdV));
         }
         const float2 localMVOffsets[4] = {
@@ -78,17 +81,16 @@
         half lmY = PG_SELECT_SAMPLE_MID ? lowMid.sample(linearSampler, uv).r : lowMid.read(gid).r;
         half laY = lowA.sample(linearSampler, uv).r;
         half midDiff = abs(lmY - laY) * half(255.0 / 219.0);
-        if (PG_SELECT_CHROMATIC_RESCUE) {
+        if (inlineAnchorChroma && PG_SELECT_CHROMATIC_RESCUE) {
             half2 lmC = lowMidChroma.sample(linearSampler, uv).rg;
             half2 laC = lowAChroma.sample(linearSampler, uv).rg;
             midDiff = max(midDiff, max(abs(lmC.x - laC.x), abs(lmC.y - laC.y)) * half(255.0 / 224.0));
         }
         // On actively panning frames (720p fast-pan or Pre-VT panning), enforce static-contrast
-        // anchor verification on BOTH precomputed and inline selectMotion paths so flat skies with
-        // MV=0 aperture ambiguity (including isoluminant moving poles/masts under finer 1056p fwd ME)
-        // never false-lock as blocky 32x32 static islands on inline fallback.
-        bool needsAnchorCheck = PG_SELECT_SAMPLE_MID || preVTActive
-            || maxLocalMV >= 2.0f
+        // anchor verification on BOTH precomputed and inline selectMotion paths when enabled so
+        // flat skies with MV=0 aperture ambiguity never false-lock as blocky 32x32 static islands.
+        bool needsAnchorCheck = ((inlineAnchorChroma ? true : PG_SELECT_USE_ANCHOR_MAP) && (PG_SELECT_SAMPLE_MID || preVTActive))
+            || (lowStaticPanGuard && maxLocalMV >= 2.0f)
             || midDiff >= half(0.024);
         if (!needsAnchorCheck && maxLocalMV >= 1.25f) {
             if (midDiff >= half(0.010)) {
@@ -118,7 +120,7 @@
                 chromaAnchorHit = anchorKind == 2u;
             }
         }
-        if (preVTActive && lowStatic && !persistentHUD && !chromaAnchorHit && midDiff >= half(0.035)
+        if (lowStaticPanGuard && preVTActive && lowStatic && !persistentHUD && !chromaAnchorHit && midDiff >= half(0.035)
             && (PG_SELECT_SAMPLE_MID || maxLocalMV >= 2.5f)) {
             // Once Pre-VT HUD persistence is active, reject single-pair achromatic accidental
             // coincidences on panning scenes (e.g. a moving dark shadow or textured background
@@ -785,7 +787,7 @@
         float motionWidth = 1.0f / max(motionScale.x, 1e-6f);
         float scaleFactor = motionWidth / 1920.0f;
         float maxRescueMag = 36.0f * scaleFactor;
-        float maxFastRescueMag = 96.0f * scaleFactor;
+        float maxFastRescueMag = fastPanRescue96 ? (96.0f * scaleFactor) : maxRescueMag;
         float fastCenterThresh = 48.0f * scaleFactor;
         float minFastCenterMag = 7.5f * scaleFactor;
         float centerMag = centerFinite ? length(centerV) : 0.0f;

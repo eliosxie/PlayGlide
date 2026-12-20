@@ -175,6 +175,7 @@ final class PreviewImageRenderer {
     private var hybridMotionDetailFrameID: UUID?
     private var hybridMotionDetailHasForward = false
     private var hybridMotionDetailExactPhase = false
+    private var hybridMotionDetailFlags = 0
     private(set) var selectMotionDispatches = 0
     private(set) var precomputedMotionUses = 0
     private(set) var pipelineCreations = 0
@@ -207,6 +208,11 @@ final class PreviewImageRenderer {
     var spatialSymmetricSharpenOverride: Bool?
     var windowMotionEstimationOverride: Bool?
     var tripleExactPhaseOverride: Bool?
+    var lowStaticPanGuardOverride: Bool?
+    var fastPanRescue96Override: Bool?
+    var inlineAnchorChromaOverride: Bool?
+    var singleSideDetailDampOverride: Bool?
+    var unverifiedCASDampOverride: Bool?
     private var resolvedReferencePQ: Bool { hdr10ReferencePQOverride ?? Self.hdr10ReferencePQEnabled }
     private var resolvedRCASHDRTextGuard: Bool {
         rcasHDRTextGuardOverride ?? Self.rcasHDRTextGuardEnabled
@@ -265,6 +271,7 @@ final class PreviewImageRenderer {
         spatialKey = nil
         hybridMotionDetailTexture = nil
         hybridMotionDetailFrameID = nil
+        hybridMotionDetailFlags = 0
         textureCacheFlushCounter = 0
         if let textureCache { CVMetalTextureCacheFlush(textureCache, 0) }
     }
@@ -998,7 +1005,19 @@ final class PreviewImageRenderer {
         let effectiveVTBorderGuard = (recipe.lowSize.height & 15) != 0
         let effectiveExactPhase = HybridInterpolator.needsExactPhaseCorrection(
             phase: recipe.phase, enabled: tripleExactPhaseOverride ?? recipe.exactPhaseCorrection)
-        let canUsePrecomputed = tripleExactPhaseOverride == nil || effectiveExactPhase == recipe.exactPhaseCorrection
+        let effectiveSelectFlags = HybridInterpolator.selectMotionFeatureFlags(
+            lowStaticPanGuard: lowStaticPanGuardOverride ?? HybridInterpolator.lowStaticPanGuardEnabled,
+            fastPanRescue96: fastPanRescue96Override ?? HybridInterpolator.fastPanRescue96Enabled,
+            inlineAnchorChroma: inlineAnchorChromaOverride ?? HybridInterpolator.inlineAnchorChromaEnabled)
+        let effectiveComposeFlags = HybridInterpolator.composeFeatureFlags(
+            singleSideDetailDamp: singleSideDetailDampOverride ?? HybridInterpolator.singleSideDetailDampEnabled,
+            unverifiedCASDamp: unverifiedCASDampOverride ?? HybridInterpolator.unverifiedCASDampEnabled)
+        let hasSelectOverride =
+            lowStaticPanGuardOverride != nil || fastPanRescue96Override != nil
+            || inlineAnchorChromaOverride != nil
+        let canUsePrecomputed =
+            !hasSelectOverride
+            && (tripleExactPhaseOverride == nil || effectiveExactPhase == recipe.exactPhaseCorrection)
         func makeHybridSpec(hasMotion: Bool) -> HybridSpecialization? {
             guard !recipe.isBGRA else { return nil }
             let sameMotionLowSize =
@@ -1067,11 +1086,15 @@ final class PreviewImageRenderer {
                     desc.usage = [.shaderRead, .shaderWrite]
                     hybridMotionDetailTexture = device.makeTexture(descriptor: desc)
                     hybridMotionDetailFrameID = nil
+                    hybridMotionDetailFlags = 0
                 }
                 let hasForward = forwardMotionTexture != nil
+                let hdrBits = recipe.isHDR10PQ ? Self.hdr10ShaderModeBits(referencePQ: resolvedReferencePQ) : 0
+                let motionFlags = hdrBits | (effectiveExactPhase ? 131072 : 0) | effectiveSelectFlags
                 if hybridMotionDetailTexture != nil,
                     hybridMotionDetailFrameID == frame.id, hybridMotionDetailHasForward == hasForward,
-                    hybridMotionDetailExactPhase == effectiveExactPhase
+                    hybridMotionDetailExactPhase == effectiveExactPhase,
+                    hybridMotionDetailFlags == motionFlags
                 {
                     activeMotionDetailTexture = hybridMotionDetailTexture
                     useMotion = true
@@ -1083,8 +1106,6 @@ final class PreviewImageRenderer {
                         hasForwardMotion: hasForward, sampleMid: recipe.selectSize != recipe.lowSize),
                     let select = command.makeComputeCommandEncoder()
                 {
-                    let hdrBits = recipe.isHDR10PQ ? Self.hdr10ShaderModeBits(referencePQ: resolvedReferencePQ) : 0
-                    let motionFlags = hdrBits | (effectiveExactPhase ? 131072 : 0)
                     var weights = SIMD4<Float>(
                         recipe.phase, recipe.restoresStaticPixels ? 1 : 0, recipe.sharpenStrength,
                         Float(recipe.motionSize.width))
@@ -1136,6 +1157,7 @@ final class PreviewImageRenderer {
                     hybridMotionDetailFrameID = frame.id
                     hybridMotionDetailHasForward = hasForward
                     hybridMotionDetailExactPhase = effectiveExactPhase
+                    hybridMotionDetailFlags = motionFlags
                     selectMotionDispatches += 1
                     activeMotionDetailTexture = detailTex
                     useMotion = true
@@ -1160,6 +1182,7 @@ final class PreviewImageRenderer {
         let qualityFlags =
             (stabilizesSpatialDetail ? 8 : 0) | (identityLow ? 64 : 0) | (effectiveVTBorderGuard ? 8192 : 0)
             | (recipe.preVTHUDInpaintApplied ? 65536 : 0) | (effectiveExactPhase ? 131072 : 0)
+            | effectiveComposeFlags
         let effectiveSharpenStrength = Self.effectiveHybridSharpenStrength(
             recipeSharpen: recipe.sharpenStrength, suppressCAS: suppressCAS)
         var uniforms = HybridPreviewUniforms(

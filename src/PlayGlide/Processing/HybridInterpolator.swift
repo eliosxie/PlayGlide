@@ -293,6 +293,61 @@ final class HybridInterpolator {
         ProcessInfo.processInfo.environment["PLAYGLIDE_PREVT_BATCH_CMD"] != "0"
     var preVTBatchCommandOverride: Bool?
     var isPreVTBatchCommandEnabled: Bool { preVTBatchCommandOverride ?? Self.preVTBatchCommandEnabled }
+    /// Opt-in Phase 9 (`dce2385`) Fix 1: folds `centerFwdV` into `maxLocalMV`, checks static anchors for
+    /// `maxLocalMV >= 2.0`, and rejects single-pair achromatic coincidences when Pre-VT is active
+    /// (`PLAYGLIDE_LOWSTATIC_PAN_GUARD=1` opts in; default OFF restores `v1.6.8` static pixel coverage).
+    static let lowStaticPanGuardEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_LOWSTATIC_PAN_GUARD"] == "1"
+    /// Opt-in Phase 9 (`dce2385`) Fix 4: raises 720p bilateral flow rescue ceiling from `36 px` to `96 px`
+    /// (`PLAYGLIDE_FAST_PAN_RESCUE_96=1` opts in; default OFF restores `v1.6.8` `36 px` cap).
+    static let fastPanRescue96Enabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_FAST_PAN_RESCUE_96"] == "1"
+    /// Phase 10 (`9d54621`) inline anchor symmetry & chroma `midDiff` check
+    /// (`PLAYGLIDE_INLINE_ANCHOR_CHROMA=0` restores exact `v1.6.8` behavior).
+    static let inlineAnchorChromaEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_INLINE_ANCHOR_CHROMA"] != "0"
+    /// Opt-in Phase 9 (`dce2385`) Fix 2: removes non-HUD single-side `pull = 0.45` and damps single-side 4K
+    /// detail gain to `0.65×` (`0.008..0.028`) (`PLAYGLIDE_SINGLE_SIDE_DETAIL_DAMP=1` opts in; default OFF
+    /// restores crisp `v1.6.8` single-side detail transfer).
+    static let singleSideDetailDampEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_SINGLE_SIDE_DETAIL_DAMP"] == "1"
+    /// Opt-in Phase 9 (`dce2385`) Fix 3: slashes `adaptiveCAS` by 55% on low-confidence moving VT fallback
+    /// regions (`PLAYGLIDE_UNVERIFIED_CAS_DAMP=1` opts in; default OFF restores crisp `v1.6.8` `adaptiveCAS`).
+    static let unverifiedCASDampEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_UNVERIFIED_CAS_DAMP"] == "1"
+    /// Opt-in Phase 10 (`9d54621`) full-resolution forward ME (`1920×1056 @ 16×16`)
+    /// (`PLAYGLIDE_FULL_RES_FORWARD_ME=1` opts in; default OFF restores `v1.6.8` half-resolution forward ME).
+    static let fullResForwardMotionEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_FULL_RES_FORWARD_ME"] == "1"
+
+    static func selectMotionFeatureFlags(
+        lowStaticPanGuard: Bool,
+        fastPanRescue96: Bool,
+        inlineAnchorChroma: Bool
+    ) -> Int {
+        (lowStaticPanGuard ? 262144 : 0)
+            | (fastPanRescue96 ? 524288 : 0)
+            | (inlineAnchorChroma ? 1_048_576 : 0)
+    }
+
+    static func composeFeatureFlags(
+        singleSideDetailDamp: Bool,
+        unverifiedCASDamp: Bool
+    ) -> Int {
+        (singleSideDetailDamp ? 262144 : 0)
+            | (unverifiedCASDamp ? 524288 : 0)
+    }
+
+    static func resolvedForwardMotionSize(
+        for motionSize: VideoSize,
+        fullResolution: Bool = fullResForwardMotionEnabled
+    ) -> VideoSize {
+        let halfForward =
+            !fullResolution
+            && motionSize.width >= 1280 && motionSize.height >= 720
+            && motionSize.width.isMultiple(of: 32) && motionSize.height.isMultiple(of: 4)
+        return halfForward ? VideoSize(width: motionSize.width / 2, height: motionSize.height / 2) : motionSize
+    }
 
     let input: VideoSize
     let low: VideoSize
@@ -431,6 +486,22 @@ final class HybridInterpolator {
     var preVTHUDInpaintOverride: Bool?
     var hudPersistMinAgeOverride: UInt32?
     var tripleExactPhaseOverride: Bool?
+    var lowStaticPanGuardOverride: Bool?
+    var fastPanRescue96Override: Bool?
+    var inlineAnchorChromaOverride: Bool?
+    var singleSideDetailDampOverride: Bool?
+    var unverifiedCASDampOverride: Bool?
+    var effectiveSelectMotionFeatureFlags: Int {
+        Self.selectMotionFeatureFlags(
+            lowStaticPanGuard: lowStaticPanGuardOverride ?? Self.lowStaticPanGuardEnabled,
+            fastPanRescue96: fastPanRescue96Override ?? Self.fastPanRescue96Enabled,
+            inlineAnchorChroma: inlineAnchorChromaOverride ?? Self.inlineAnchorChromaEnabled)
+    }
+    var effectiveComposeFeatureFlags: Int {
+        Self.composeFeatureFlags(
+            singleSideDetailDamp: singleSideDetailDampOverride ?? Self.singleSideDetailDampEnabled,
+            unverifiedCASDamp: unverifiedCASDampOverride ?? Self.unverifiedCASDampEnabled)
+    }
     /// Lock-free-friendly rolling tracker for asynchronous `precomputeMotionDetail` GPU completion lag
     /// (`commit -> completedHandler`), feeding `LivePresentationController` without blocking the producer.
     final class PrecomputeLatencyTracker: Sendable {
@@ -714,7 +785,8 @@ final class HybridInterpolator {
         enablesMotionEstimation: Bool? = nil,
         adaptiveScaleHD: Bool = adaptiveScaleHDEnabled,
         windowMotionEstimation: Bool = windowMotionEstimationEnabled,
-        highRefreshPacing: Bool = LivePresentationController.highRefreshPacingEnabled
+        highRefreshPacing: Bool = LivePresentationController.highRefreshPacingEnabled,
+        fullResForwardMotion: Bool = fullResForwardMotionEnabled
     ) throws {
         self.adaptiveScaleHDEnabled = adaptiveScaleHD
         self.windowMotionEstimationEnabled = windowMotionEstimation
@@ -743,10 +815,8 @@ final class HybridInterpolator {
         let upgradedLowMotion = low.height < 1024 && size.width == 3840 && size.height == 2160
         let motionSize = upgradedLowMotion ? VideoSize(width: size.width / 2, height: size.height / 2) : low
         let selectSize = upgradedLowMotion ? motionSize : low
-        // Keep forward ME at full motionSize (`1920×1056 @ 16×16` = `120×66` on 4K) to match backward ME
-        // 1:1 without half-res 64×64@4K block bleed or CPU 2:1 downscaling; Apple ME executes both passes
-        // inside VT's parallel shadow (~3.8–4.9 ms total vs ~11.3 ms 1056p VT) with 0 ms added latency.
-        let forwardMotionSize = motionSize
+        let forwardMotionSize = Self.resolvedForwardMotionSize(
+            for: motionSize, fullResolution: fullResForwardMotion)
         self.motionSize = motionSize
         self.forwardMotionSize = forwardMotionSize
         self.selectSize = selectSize
@@ -781,9 +851,12 @@ final class HybridInterpolator {
         guard VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &transfer) == noErr, let transfer
         else { throw PipelineError(AppText("无法创建缩图会话", "Could not create the downscaling session.")) }
         self.transfer = transfer
-        let motionRequirements = Self.mergePixelBufferRequirements(
-            motionSession?.sourcePixelBufferAttributes ?? [:],
-            with: forwardMotionSession?.sourcePixelBufferAttributes)
+        let motionRequirements =
+            forwardMotionSize == motionSize
+            ? Self.mergePixelBufferRequirements(
+                motionSession?.sourcePixelBufferAttributes ?? [:],
+                with: forwardMotionSession?.sourcePixelBufferAttributes)
+            : (motionSession?.sourcePixelBufferAttributes ?? [:])
         let sourceRequirements =
             motionSize == low
             ? Self.mergePixelBufferRequirements(
@@ -941,10 +1014,14 @@ final class HybridInterpolator {
         var prewarmedSelect: [SelectMotionSpecKey: any MTLComputePipelineState] = [:]
         let hdrModeBits = PreviewImageRenderer.hdr10ShaderModeBits(
             referencePQ: PreviewImageRenderer.hdr10ReferencePQEnabled)
+        let featureFlags = Self.selectMotionFeatureFlags(
+            lowStaticPanGuard: Self.lowStaticPanGuardEnabled,
+            fastPanRescue96: Self.fastPanRescue96Enabled,
+            inlineAnchorChroma: Self.inlineAnchorChromaEnabled)
         for hdrBits in [0, hdrModeBits] {
             for sampledMid in [false, true] {
                 for preVTBit in [0, 32768] {
-                    let flags = UInt32(hdrBits | preVTBit)
+                    let flags = UInt32(hdrBits | preVTBit | featureFlags)
                     let key = SelectMotionSpecKey(
                         hasForwardMotion: true, sampleMid: sampledMid, useAnchorMap: true,
                         restoresStatic: true, motionFlags: flags)

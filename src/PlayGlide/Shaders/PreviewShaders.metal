@@ -593,6 +593,8 @@ fragment half4 previewHybridFragment(
     constexpr bool bilateralFlowRescue = true;
     bool vtBorderGuard = previewUseSpec ? previewSpecVTBorderGuard : ((qualityFlags & 8192u) != 0u);
     bool exactPhaseActive = (qualityFlags & 131072u) != 0u;
+    bool singleSideDetailDamp = (qualityFlags & 262144u) != 0u;
+    bool unverifiedCASDamp = (qualityFlags & 524288u) != 0u;
     constexpr bool chromaStaticAnchor = true;
     half4 md = half4(0.0);
     bool lowStatic = false;
@@ -908,7 +910,9 @@ fragment half4 previewHybridFragment(
             bool verifiedHUDDisocc = false;
             if (hudDehalo) {
                 if (wB > half(0.70) && wA < half(0.05)) {
-                    half pull = half(0.0);
+                    half pull = singleSideDetailDamp
+                        ? half(0.0)
+                        : (wB * (half(1.0) - smoothstep(half(0.04), half(0.12), abs(midY - baseBY))) * half(0.45));
                     if (staticContourGuard && inBoundsA) {
                         half occA = abs(lowATex.sample(previewSampler, uvA).r - lowBTex.sample(previewSampler, uvA).r)
                             * half(255.0 / 219.0);
@@ -982,7 +986,9 @@ fragment half4 previewHybridFragment(
                     }
                     baseY = mix(midY, baseBY, pull);
                 } else if (wA > half(0.70) && wB < half(0.05)) {
-                    half pull = half(0.0);
+                    half pull = singleSideDetailDamp
+                        ? half(0.0)
+                        : (wA * (half(1.0) - smoothstep(half(0.04), half(0.12), abs(midY - baseAY))) * half(0.45));
                     if (staticContourGuard && inBoundsB) {
                         half occB = abs(lowATex.sample(previewSampler, uvB).r - lowBTex.sample(previewSampler, uvB).r)
                             * half(255.0 / 219.0);
@@ -1057,11 +1063,17 @@ fragment half4 previewHybridFragment(
             if ((needsA || needsB) && !rejectUncontaminatedDisocc) {
                 half detailY = (hiAY * wa + hiBY * wb) * invWAB;
                 half lumaDetailGain = half(1.0);
-                if (haloSuppress && !verifiedHUDDisocc && min(wA, wB) < half(0.12)) {
-                    half biRamp = smoothstep(half(0.02), half(0.12), min(wA, wB));
+                if (singleSideDetailDamp) {
+                    if (haloSuppress && !verifiedHUDDisocc && min(wA, wB) < half(0.12)) {
+                        half biRamp = smoothstep(half(0.02), half(0.12), min(wA, wB));
+                        half singleBaseY = wb > wa ? baseBY : baseAY;
+                        half tightSingleAgree = reverseSmoothstep(half(0.028), half(0.008), abs(midY - singleBaseY)) * half(0.65);
+                        lumaDetailGain = mix(tightSingleAgree, half(1.0), biRamp);
+                    }
+                } else if (singleSideBilateral < half(0.999)) {
                     half singleBaseY = wb > wa ? baseBY : baseAY;
-                    half tightSingleAgree = reverseSmoothstep(half(0.028), half(0.008), abs(midY - singleBaseY)) * half(0.65);
-                    lumaDetailGain = mix(tightSingleAgree, half(1.0), biRamp);
+                    half singleAgree = half(1.0) - smoothstep(half(0.04), half(0.10), abs(midY - singleBaseY));
+                    lumaDetailGain = mix(singleAgree, half(1.0), singleSideBilateral);
                 }
                 half envMinY = min(phaseMidY, min(wA > half(0.1) ? srcAY : phaseMidY, wB > half(0.1) ? srcBY : phaseMidY));
                 half envMaxY = max(phaseMidY, max(wA > half(0.1) ? srcAY : phaseMidY, wB > half(0.1) ? srcBY : phaseMidY));
@@ -1263,8 +1275,10 @@ fragment half4 previewHybridFragment(
         haloSuppressW = lowConf
             * smoothstep(half(0.045), half(0.14), frameDiff)
             * smoothstep(half(0.025), half(0.075), midEscape);
-        bool failedMovingMV = abs(md.x) >= half(1e-4) || abs(md.y) >= half(1e-4);
-        unverifiedMotionCASDamp = lowConf * (failedMovingMV ? half(1.0) : smoothstep(half(0.040), half(0.095), frameDiff));
+        if (unverifiedCASDamp) {
+            bool failedMovingMV = abs(md.x) >= half(1e-4) || abs(md.y) >= half(1e-4);
+            unverifiedMotionCASDamp = lowConf * (failedMovingMV ? half(1.0) : smoothstep(half(0.040), half(0.095), frameDiff));
+        }
     }
     // Static-HUD non-static temporal-spatial color-box dehalo (Karis SIGGRAPH 2014 / Salvi GDC 2016):
     // Strict !lowStatic && staticW < 0.5 guard keeps static minimap icons/HUD strokes 100% untouched.
@@ -1568,6 +1582,7 @@ fragment half4 previewHybridBGRAFragment(
     float2 normalized = (px - src.fitRect.xy) * src.fitRect.zw;
     float2 uv = clamp(fma(normalized, src.uvRect.zw, src.uvRect.xy), src.clampRect.xy, src.clampRect.zw);
     uint qualityFlags = uint(u.weights.w + 0.5f);
+    bool unverifiedCASDamp = (qualityFlags & 524288u) != 0u;
     constexpr bool edgeRefine = true;
     constexpr bool iconEnvelope = true;
     constexpr bool adaptiveCAS = true;
@@ -1904,8 +1919,10 @@ fragment half4 previewHybridBGRAFragment(
         haloSuppressW = lowConf
             * smoothstep(half(0.045), half(0.14), frameDiff)
             * smoothstep(half(0.025), half(0.075), midEscape);
-        bool failedMovingMV = abs(md.x) >= half(1e-4) || abs(md.y) >= half(1e-4);
-        unverifiedMotionCASDamp = lowConf * (failedMovingMV ? half(1.0) : smoothstep(half(0.040), half(0.095), frameDiff));
+        if (unverifiedCASDamp) {
+            bool failedMovingMV = abs(md.x) >= half(1e-4) || abs(md.y) >= half(1e-4);
+            unverifiedMotionCASDamp = lowConf * (failedMovingMV ? half(1.0) : smoothstep(half(0.040), half(0.095), frameDiff));
+        }
     }
     half casGain = adaptiveCAS ? half(1.45) * (half(1.0) - half(0.65) * motionConf) : half(1.0);
     casGain *= (half(1.0) - max(half(0.88) * haloSuppressW, half(0.55) * unverifiedMotionCASDamp)) * (half(1.0) - vtBorderCorruptW);

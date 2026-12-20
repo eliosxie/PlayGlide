@@ -83,7 +83,9 @@ extension HybridInterpolator {
         lastPrecomputedHDRModeBits = hdrBits
         let exactPhase = Self.needsExactPhaseCorrection(
             phase: phase, enabled: tripleExactPhaseOverride ?? Self.tripleExactPhaseEnabled)
-        let motionFlags = hdrBits | (preVTHUDInpaintApplied ? 32768 : 0) | (exactPhase ? 131072 : 0)
+        let motionFlags =
+            hdrBits | (preVTHUDInpaintApplied ? 32768 : 0) | (exactPhase ? 131072 : 0)
+            | effectiveSelectMotionFeatureFlags
         var weights = SIMD4<Float>(
             phase, restoresStaticPixels ? 1 : 0, sharpenStrength ?? detailMode.sharpenStrength,
             Float(motionSize.width))
@@ -361,10 +363,12 @@ extension HybridInterpolator {
                     ? PreviewImageRenderer.hdr10ShaderModeBits(referencePQ: resolvedReferencePQ) : 0
                 let exactPhase = Self.needsExactPhaseCorrection(
                     phase: phase, enabled: tripleExactPhaseOverride ?? Self.tripleExactPhaseEnabled)
-                let motionFlags = hdrBits | (preVTHUDInpaintApplied ? 32768 : 0) | (exactPhase ? 131072 : 0)
+                let motionFlags =
+                    hdrBits | (preVTHUDInpaintApplied ? 32768 : 0) | (exactPhase ? 131072 : 0)
+                    | effectiveSelectMotionFeatureFlags
                 let composeFlags =
                     hdrBits | (stabilizesSpatialDetail ? 8 : 0) | (identityLow ? 64 : 0)
-                    | (exactPhase ? 131072 : 0)
+                    | (exactPhase ? 131072 : 0) | effectiveComposeFeatureFlags
                 var weights = SIMD4<Float>(
                     phase, restoresStaticPixels ? 1 : 0,
                     sharpenStrength ?? detailMode.sharpenStrength,
