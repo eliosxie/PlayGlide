@@ -165,6 +165,67 @@ struct CaptureLinkDiagnosticsTests {
         let unknownReport = CaptureLinkDiagnostics.report(
             device: unknownDevice, selectedFormat: fmt5994, isActive: false, contentFPS: 0)
         #expect(unknownReport.usbLinkLabel.english == "Unknown")
+        #expect(unknownReport.displayHDRLabel == nil)
         #expect(unknownReport.advisories.isEmpty)
+
+        // Optional DisplayHDRStatus populates displayHDRLabel only when passed
+        let withHDR = CaptureLinkDiagnostics.report(
+            device: device3, selectedFormat: fmt5994, isActive: false, contentFPS: 0,
+            displayHDRStatus: .systemHDROff)
+        #expect(withHDR.displayHDRLabel?.english == "HDR Ready (Off)")
+        #expect(withHDR.displayHDRLabel?.chinese == "支持 HDR（当前未开）")
+    }
+
+    @Test func classifiesDisplayHDRStatusesAndColorModeHints() {
+        // Real-hardware matrix observed on MPG321UX OLED + Built-in Retina Display
+        let oledOff = DisplayHDRStatus.classify(
+            currentEDR: 1.0, potentialEDR: 1.0, hasHDRModes: true, preferHDRModes: false)
+        #expect(oledOff == .systemHDROff)
+        #expect(oledOff.label.english == "HDR Ready (Off)")
+        #expect(oledOff.label.chinese == "支持 HDR（当前未开）")
+
+        let oledActiveWithHeadroom = DisplayHDRStatus.classify(
+            currentEDR: 4.0, potentialEDR: 4.0, hasHDRModes: true, preferHDRModes: true)
+        #expect(oledActiveWithHeadroom == .activeHDR(headroom: 4.0))
+        #expect(oledActiveWithHeadroom.label.english == "Active (4.0×)")
+        #expect(oledActiveWithHeadroom.label.chinese == "已开启 (4.0×)")
+
+        let oledActiveNoHeadroom = DisplayHDRStatus.classify(
+            currentEDR: 1.0, potentialEDR: 1.0, hasHDRModes: true, preferHDRModes: true)
+        #expect(oledActiveNoHeadroom == .activeHDR(headroom: nil))
+        #expect(oledActiveNoHeadroom.label.english == "Active")
+        #expect(oledActiveNoHeadroom.label.chinese == "已开启")
+
+        let builtInEDR = DisplayHDRStatus.classify(
+            currentEDR: 1.0, potentialEDR: 16.0, hasHDRModes: false, preferHDRModes: false)
+        #expect(builtInEDR == .edrReady)
+        #expect(builtInEDR.label.english == "EDR Ready")
+
+        let sdrOnly = DisplayHDRStatus.classify(
+            currentEDR: 1.0, potentialEDR: 1.0, hasHDRModes: false, preferHDRModes: false)
+        #expect(sdrOnly == .sdrOnly)
+        #expect(sdrOnly.label.english == "SDR Only")
+
+        // Color mode guidance hints
+        let fmt420v = CaptureFormatDescriptor(
+            id: "0:1001:60000", index: 0, size: VideoSize(width: 3840, height: 2160), subtype: 0x3432_3076,
+            duration: CMTime(value: 1001, timescale: 60_000))
+        let fmt10Bit = CaptureFormatDescriptor(
+            id: "1:1001:60000", index: 1, size: VideoSize(width: 3840, height: 2160), subtype: 0x7834_3230,  // x420
+            duration: CMTime(value: 1001, timescale: 60_000))
+
+        let hdrHint = CaptureLinkDiagnostics.colorModeHint(colorMode: .hdr10PQ, selectedFormat: fmt420v)
+        #expect(hdrHint?.chinese.contains("HDR 自动映射") == true)
+        #expect(hdrHint?.english.contains("HDR tone mapping") == true)
+
+        let auto8BitHint = CaptureLinkDiagnostics.colorModeHint(colorMode: .automatic, selectedFormat: fmt420v)
+        #expect(auto8BitHint?.chinese.contains("420v") == true)
+        #expect(auto8BitHint?.chinese.contains("HDR 自动映射") == true)
+        #expect(auto8BitHint?.english.contains("420v") == true)
+        #expect(auto8BitHint?.english.contains("HDR tone mapping") == true)
+
+        #expect(CaptureLinkDiagnostics.colorModeHint(colorMode: .automatic, selectedFormat: fmt10Bit) == nil)
+        #expect(CaptureLinkDiagnostics.colorModeHint(colorMode: .automatic, selectedFormat: nil) == nil)
+        #expect(CaptureLinkDiagnostics.colorModeHint(colorMode: .sdrRec709, selectedFormat: fmt420v) == nil)
     }
 }

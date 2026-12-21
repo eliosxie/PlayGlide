@@ -119,6 +119,7 @@ final class WorkspaceModel {
     private(set) var waitingForInput = false
     private(set) var waitingForPresentation = false
     private(set) var displayEDRHeadroom: Double = 1.0
+    private(set) var displayHDRStatus: DisplayHDRStatus = .sdrOnly
     private(set) var displayMaximumFPS: Double = 120
     private(set) var updateStatus: UpdateCheckStatus = .idle
     private(set) var dismissedUpdateTag: String?
@@ -668,7 +669,11 @@ final class WorkspaceModel {
         let label = CaptureLinkDiagnostics.report(
             device: device, selectedFormat: selectedFormat, isActive: active, contentFPS: telemetry.contentFPS
         ).usbLinkLabel.localized(in: language)
-        return "\n" + language.text("USB 链路：", "USB link: ") + label
+        var line = "\n" + language.text("USB 链路：", "USB link: ") + label
+        if CaptureLinkDiagnostics.hdrGuidanceEnabled {
+            line += "\n" + language.text("当前屏幕 HDR：", "Screen HDR: ") + displayHDRStatus.label.localized(in: language)
+        }
+        return line
     }
 
     func refreshDevices() async {
@@ -676,6 +681,7 @@ final class WorkspaceModel {
         let discoveredAudio = await catalog.audioDevices()
         let discoveredOutputs = await catalog.audioOutputDevices()
         applyDiscoveredDevices(video: result, audio: discoveredAudio, audioOutputs: discoveredOutputs)
+        refreshDisplayHDRStatus()
     }
 
     func refreshAudioOutputDevices() async {
@@ -950,17 +956,39 @@ final class WorkspaceModel {
         guard previewDisplayID != displayID else { return }
         previewDisplayID = displayID
         syncSystemHDRMode()
+        refreshDisplayHDRStatus()
     }
     func setDisplayEDRHeadroom(_ headroom: Double) {
         let clamped = headroom.isFinite && headroom >= 1.0 ? headroom : 1.0
         if abs(displayEDRHeadroom - clamped) > 0.01 {
             displayEDRHeadroom = clamped
         }
+        refreshDisplayHDRStatus()
     }
     func setDisplayMaximumFPS(_ fps: Double) {
         guard fps.isFinite, fps >= 1 else { return }
         if abs(displayMaximumFPS - fps) > 0.5 {
             displayMaximumFPS = fps
+        }
+    }
+    func refreshDisplayHDRStatus() {
+        guard defaults === UserDefaults.standard else { return }
+        let screen =
+            previewDisplayID.flatMap { id in
+                NSScreen.screens.first {
+                    ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.intValue == id
+                }
+            } ?? NSApp.keyWindow?.screen ?? NSApp.mainWindow?.screen
+        guard let screen else { return }
+        let screenID = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.intValue
+        let descriptor = SystemDisplayHDRController.shared.descriptor(for: screenID)
+        let status = DisplayHDRStatus.classify(
+            currentEDR: Double(screen.maximumExtendedDynamicRangeColorComponentValue),
+            potentialEDR: Double(screen.maximumPotentialExtendedDynamicRangeColorComponentValue),
+            hasHDRModes: descriptor?.hasHDRModes ?? false,
+            preferHDRModes: descriptor?.preferHDRModes ?? false)
+        if displayHDRStatus != status {
+            displayHDRStatus = status
         }
     }
     func refreshDisplayEDRHeadroom() {
@@ -979,6 +1007,7 @@ final class WorkspaceModel {
         if screen.maximumFramesPerSecond > 0 {
             setDisplayMaximumFPS(Double(screen.maximumFramesPerSecond))
         }
+        refreshDisplayHDRStatus()
     }
     var displaySupportsActiveEDR: Bool {
         displayEDRHeadroom > 1.01
@@ -993,6 +1022,7 @@ final class WorkspaceModel {
             displayID: previewDisplayID
         )
         refreshDisplayEDRHeadroom()
+        refreshDisplayHDRStatus()
     }
     func stop() {
         // Increment stop intent unconditionally (even when already stopping during a restart) so

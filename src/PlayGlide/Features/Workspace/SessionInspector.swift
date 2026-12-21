@@ -62,7 +62,8 @@ struct SessionInspector: View {
     private func captureLinkDiagnosticsView(for device: CaptureDeviceDescriptor) -> some View {
         let report = CaptureLinkDiagnostics.report(
             device: device, selectedFormat: model.selectedFormat,
-            isActive: model.active, contentFPS: model.telemetry.contentFPS)
+            isActive: model.active, contentFPS: model.telemetry.contentFPS,
+            displayHDRStatus: CaptureLinkDiagnostics.hdrGuidanceEnabled ? model.displayHDRStatus : nil)
         return VStack(alignment: .leading, spacing: 5) {
             diagnosticRow(
                 language.text("USB 链路", "USB Link"),
@@ -76,6 +77,11 @@ struct SessionInspector: View {
             diagnosticRow(
                 language.text("内容帧率", "Content Rate"),
                 value: report.contentRateLabel.localized(in: language))
+            if let displayHDRLabel = report.displayHDRLabel {
+                diagnosticRow(
+                    language.text("当前屏幕 HDR", "Screen HDR"),
+                    value: displayHDRLabel.localized(in: language))
+            }
             ForEach(report.advisories) { advisory in
                 HStack(alignment: .top, spacing: 5) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -92,8 +98,8 @@ struct SessionInspector: View {
         }
         .help(
             language.text(
-                "显示实测 USB 协商链路速率、当前 UVC 采集格式、传输帧率与会话检测到的内容帧率，不推断 HDMI 源信号或色域。",
-                "Shows measured USB negotiated link speed, selected UVC capture format, transport rate, and live detected content rate. Does not infer HDMI source metadata."
+                "显示实测 USB 协商链路速率、当前 UVC 采集格式、传输帧率、会话检测到的内容帧率与当前显示器 HDR/EDR 状态，不推断 HDMI 源信号或色域。",
+                "Shows measured USB negotiated link speed, selected UVC capture format, transport rate, live detected content rate, and current display HDR/EDR state. Does not infer HDMI source metadata."
             ))
     }
 
@@ -184,14 +190,25 @@ struct SessionInspector: View {
                 }
 
                 InspectorField(language.text("色彩模式", "Color Mode")) {
-                    StudioSegmentedControl(
-                        selection: $model.draft.colorMode,
-                        options: [
-                            (.sdrRec709, "SDR"),
-                            (.hdr10PQ, "HDR10"),
-                            (.automatic, language.text("自动", "Auto")),
-                        ]
-                    )
+                    VStack(alignment: .leading, spacing: 5) {
+                        StudioSegmentedControl(
+                            selection: $model.draft.colorMode,
+                            options: [
+                                (.sdrRec709, "SDR"),
+                                (.hdr10PQ, "HDR10"),
+                                (.automatic, language.text("自动", "Auto")),
+                            ]
+                        )
+                        if CaptureLinkDiagnostics.hdrGuidanceEnabled,
+                            let hint = CaptureLinkDiagnostics.colorModeHint(
+                                colorMode: model.draft.colorMode, selectedFormat: model.selectedFormat)
+                        {
+                            Text(hint.localized(in: language))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                 }
 
                 if model.draft.colorMode != .sdrRec709 {

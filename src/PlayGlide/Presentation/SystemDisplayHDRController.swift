@@ -191,6 +191,11 @@ final class SystemDisplayHDRController {
         return Self.safeValue(forKey: "displays", on: manager) ?? []
     }
 
+    func descriptor(for displayID: Int?) -> SystemDisplayHDRDescriptor? {
+        guard let displayID else { return nil }
+        return currentDisplays().first(where: { $0.displayID == displayID })
+    }
+
     private func currentDisplays() -> [SystemDisplayHDRDescriptor] {
         if let listDisplays { return listDisplays() }
         let setSelector = NSSelectorFromString("setPreferHDRModes:")

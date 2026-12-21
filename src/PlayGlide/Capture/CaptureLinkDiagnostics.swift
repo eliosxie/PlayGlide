@@ -46,17 +46,93 @@ struct CaptureLinkAdvisory: Sendable, Equatable, Identifiable {
     var id: Kind { kind }
 }
 
+enum DisplayHDRStatus: Sendable, Equatable {
+    case activeHDR(headroom: Double?)
+    case systemHDROff
+    case edrReady
+    case sdrOnly
+
+    static func classify(
+        currentEDR: Double, potentialEDR: Double, hasHDRModes: Bool, preferHDRModes: Bool
+    ) -> Self {
+        let validCurrent = currentEDR.isFinite && currentEDR > 1.01 ? currentEDR : nil
+        if validCurrent != nil || preferHDRModes {
+            return .activeHDR(headroom: validCurrent)
+        }
+        if hasHDRModes {
+            return .systemHDROff
+        }
+        if potentialEDR.isFinite && potentialEDR > 1.01 {
+            return .edrReady
+        }
+        return .sdrOnly
+    }
+
+    var label: AppText {
+        switch self {
+        case .activeHDR(let headroom):
+            if let headroom {
+                AppText(
+                    "已开启 (\(String(format: "%.1f×", headroom)))",
+                    "Active (\(String(format: "%.1f×", headroom)))")
+            } else {
+                AppText("已开启", "Active")
+            }
+        case .systemHDROff:
+            AppText("支持 HDR（当前未开）", "HDR Ready (Off)")
+        case .edrReady:
+            AppText("EDR 就绪", "EDR Ready")
+        case .sdrOnly:
+            AppText("仅 SDR", "SDR Only")
+        }
+    }
+}
+
 struct CaptureLinkReport: Sendable, Equatable {
     let usbLinkLabel: AppText
     let captureFormatLabel: AppText
     let transportRateLabel: AppText
     let contentRateLabel: AppText
+    let displayHDRLabel: AppText?
     let advisories: [CaptureLinkAdvisory]
+
+    init(
+        usbLinkLabel: AppText, captureFormatLabel: AppText, transportRateLabel: AppText,
+        contentRateLabel: AppText, displayHDRLabel: AppText? = nil, advisories: [CaptureLinkAdvisory]
+    ) {
+        self.usbLinkLabel = usbLinkLabel
+        self.captureFormatLabel = captureFormatLabel
+        self.transportRateLabel = transportRateLabel
+        self.contentRateLabel = contentRateLabel
+        self.displayHDRLabel = displayHDRLabel
+        self.advisories = advisories
+    }
 }
 
 enum CaptureLinkDiagnostics {
     /// Cached once per process; set `PLAYGLIDE_SIGNAL_DIAGNOSTICS=0` for exact baseline rollback.
     static let isEnabled = ProcessInfo.processInfo.environment["PLAYGLIDE_SIGNAL_DIAGNOSTICS"] != "0"
+    /// Cached once per process; set `PLAYGLIDE_HDR_GUIDANCE=0` to restore the pre-guidance B2 baseline.
+    static let hdrGuidanceEnabled = ProcessInfo.processInfo.environment["PLAYGLIDE_HDR_GUIDANCE"] != "0"
+
+    static func colorModeHint(colorMode: InputColorMode, selectedFormat: CaptureFormatDescriptor?) -> AppText? {
+        switch colorMode {
+        case .hdr10PQ:
+            return AppText(
+                "请在采集卡官方工具中关闭 HDR 自动映射（HDR Tonemapping），避免画面偏暗或色彩异常。",
+                "Turn off HDR tone mapping in your capture card's utility to avoid dim or inaccurate colors.")
+        case .automatic:
+            guard let format = selectedFormat,
+                !CaptureSampleGate.carriesReliableHDRTransferMetadata(pixelFormat: format.subtype)
+            else { return nil }
+            return AppText(
+                "macOS 8-bit UVC（如 \(fourCC(format.subtype))）不携带 HDR 元数据；主机开启 HDR 时请手动选 HDR10 并关闭采集卡 HDR 自动映射。",
+                "8-bit UVC (\(fourCC(format.subtype))) on macOS omits HDR metadata. For HDR consoles, select HDR10 and turn off capture-card HDR tone mapping."
+            )
+        case .sdrRec709:
+            return nil
+        }
+    }
 
     /// `kIOAudioDeviceTransportTypeUSB` (`'usb '`, `IOKit/audio/IOAudioTypes.h:476`).
     static let usbTransportType: UInt32 = 0x7573_6220
@@ -155,7 +231,7 @@ enum CaptureLinkDiagnostics {
 
     static func report(
         device: CaptureDeviceDescriptor, selectedFormat: CaptureFormatDescriptor?,
-        isActive: Bool, contentFPS: Double
+        isActive: Bool, contentFPS: Double, displayHDRStatus: DisplayHDRStatus? = nil
     ) -> CaptureLinkReport {
         let usbLinkLabel: AppText
         if let formatted = formatLinkSpeed(bps: device.usbLink?.linkSpeedBps) {
@@ -224,6 +300,7 @@ enum CaptureLinkDiagnostics {
             captureFormatLabel: captureFormatLabel,
             transportRateLabel: transportRateLabel,
             contentRateLabel: contentRateLabel,
+            displayHDRLabel: displayHDRStatus?.label,
             advisories: advisories)
     }
 
