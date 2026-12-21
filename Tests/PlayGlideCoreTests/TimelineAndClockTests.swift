@@ -8,6 +8,34 @@ import Testing
 
 /// Pure timing logic: no capture device, GPU, or display is required.
 struct TimelineAndClockTests {
+    @Test func holdRespectsLiveSixtyToOneTwentySettingsOnlyWhenEnabled() {
+        var settings = SessionDraft()
+        settings.interpolation = .double
+        for enabled in [false, true, false] {
+            settings.allowSixtyToOneTwenty = enabled
+            for override in [nil, false, true] as [Bool?] {
+                let active = PipelineSession.sixtyToOneTwentyForHold(
+                    settings: settings, followSettings: true, envOverride: override)
+                let legacy = PipelineSession.sixtyToOneTwentyForHold(
+                    settings: settings, followSettings: false, envOverride: override)
+                #expect(legacy == (override == true))
+                #expect(active == (override ?? enabled))
+                for tick in [1.0 / 60, 1001.0 / 60_000] {
+                    func passthrough(_ preset: InputPreset, _ quality: HybridQuality, transport: Double) -> Bool {
+                        FrameProcessor.shouldPassthroughHighRefresh(
+                            deltaSeconds: tick, schedulingSeconds: tick, transportSeconds: transport,
+                            multiplier: 2, inputSize: preset.size, source: .captureCard,
+                            contentMode: .automatic, hybridQuality: quality, sixtyToOneTwentyOnSixtyHz: active)
+                    }
+                    #expect(passthrough(.hd1080, .hd1080, transport: tick) == !active)
+                    #expect(passthrough(.uhd4K, .fast720, transport: tick) == !active)
+                    #expect(passthrough(.uhd4K, .hd1080, transport: tick))
+                    #expect(!passthrough(.hd1080, .hd1080, transport: tick / 2))
+                }
+            }
+        }
+    }
+
     @Test func backwardAndInvalidTimestampsResetOrRejectHistory() {
         var cadence = ContentCadence()
         let tick = CMTime(value: 1, timescale: 30)

@@ -404,9 +404,12 @@ struct SessionInspector: View {
                         .foregroundStyle(colorScheme.workspaceAccent)
                     }
                 }
-                Slider(value: $model.draft.rcasSharpness, in: 0...1, step: 0.05)
-                    .disabled(rcasEnvLocked)
-                    .accessibilityLabel(language.text("画质锐化", "RCAS Sharpening"))
+                Slider(
+                    value: rcasEnvLocked ? .constant(effectiveRCAS) : $model.draft.rcasSharpness,
+                    in: 0...1, step: 0.05
+                )
+                .disabled(rcasEnvLocked)
+                .accessibilityLabel(language.text("画质锐化", "RCAS Sharpening"))
             }
             .help(
                 language.text(
@@ -650,7 +653,7 @@ struct SessionInspector: View {
                                     .font(.callout)
                                 Spacer()
                                 StudioSwitch(
-                                    isOn: $model.draft.allowSixtyToOneTwenty,
+                                    isOn: sixtyEnvLocked ? .constant(sixtyActive) : $model.draft.allowSixtyToOneTwenty,
                                     label: language.text("60→120 高刷补帧", "60→120 Interpolation")
                                 )
                                 .disabled(sixtyEnvLocked)

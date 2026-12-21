@@ -4,6 +4,19 @@ import Foundation
 import Synchronization
 
 actor PipelineSession {
+    /// Opt in during power and pacing QA. OFF preserves the environment-only hold decision.
+    static let holdFollowsSixtyToOneTwenty =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_HOLD_FOLLOWS_60_TO_120"] == "1"
+
+    static func sixtyToOneTwentyForHold(
+        settings: SessionDraft, followSettings: Bool = holdFollowsSixtyToOneTwenty,
+        envOverride: Bool? = SixtyToOneTwentyPolicy.envOverride
+    ) -> Bool {
+        followSettings
+            ? SixtyToOneTwentyPolicy.isEnabled(for: settings, envOverride: envOverride)
+            : envOverride == true
+    }
+
     static func inputResetReason(
         previousSize: VideoSize?, size: VideoSize,
         previousEpoch: UInt64?, epoch: UInt64?,
@@ -328,7 +341,8 @@ actor PipelineSession {
                         hybridQuality: activeSettings.hybridQuality,
                         dynamicCadenceCap: true,
                         interactiveSixtyGuard: true,
-                        allow120HzCapture: allow120HzCapture)
+                        allow120HzCapture: allow120HzCapture,
+                        sixtyToOneTwentyOnSixtyHz: Self.sixtyToOneTwentyForHold(settings: activeSettings))
                     if let hold, !passthroughNativeRate || cadence.prewarmingReturnToThirty,
                         mailbox.presentationSurfaceIsStable(
                             generation, for: performanceHoldSettle, now: mediaHostTime())
