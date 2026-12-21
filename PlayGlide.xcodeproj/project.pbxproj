@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		00C47F398E8D8630AC62139A /* HybridInterpolator+CPUShrink.swift in Sources */ = {isa = PBXBuildFile; fileRef = B98F9B3EF3A94837F13D453A /* HybridInterpolator+CPUShrink.swift */; };
 		183BC87DD1F0FA5EA31EEFF8 /* FastPanPreSwitch.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0E6487882723574A0852D5AB /* FastPanPreSwitch.swift */; };
+		1AB9A26EB4245F59554EAE4C /* IOKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 4F7E2E299CBA42EF7040E159 /* IOKit.framework */; };
 		205D109400BB2CF8BCDEA3BE /* VideoProcessingStage.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA723595662F78EF00F60EDA /* VideoProcessingStage.swift */; };
 		2666261D127CB3CD60908C3C /* WindowCaptureSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = 96BDE2D170B8B9D461477B33 /* WindowCaptureSource.swift */; };
 		27AF76B31BE25C5373FCDB21 /* AVFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 829C8453FB3A6CE316A5D5F6 /* AVFoundation.framework */; };
@@ -43,6 +44,7 @@
 		B75D6971BA0FAF423819F8E1 /* AppLanguage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C8960D487544BFACFB7FC96 /* AppLanguage.swift */; };
 		B800DEF1365AE30173EEF70F /* PreviewImageRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 21C67C6DB26FC531369CBC89 /* PreviewImageRenderer.swift */; };
 		C142B7B222712E6B106E5670 /* AppUpdate.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6C22452ACB6665AD3EDFDC8 /* AppUpdate.swift */; };
+		C251225E99BDCF79F0A5DFC2 /* CaptureLinkDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10EF113549B9AE120FEEBBB4 /* CaptureLinkDiagnostics.swift */; };
 		C29A4F7305C0E31436A662E7 /* VideoToolbox.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = E6DCE074D60C715A22F96C4C /* VideoToolbox.framework */; };
 		C59F822DD4CED36800F2E42C /* PipelineSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6AD9001F955862AB7BEAD81 /* PipelineSession.swift */; };
 		C7DC1B3A46EB0CF1B4DBFFA4 /* HybridInterpolator+PreVT.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C026EAC0181D87E0B211DDB /* HybridInterpolator+PreVT.swift */; };
@@ -59,6 +61,7 @@
 		0B2CE0DABCB6CD50C1651DB3 /* WorkspaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceView.swift; sourceTree = "<group>"; };
 		0C029EDCF94380D180F8ACF9 /* VideoFrame.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoFrame.swift; sourceTree = "<group>"; };
 		0E6487882723574A0852D5AB /* FastPanPreSwitch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FastPanPreSwitch.swift; sourceTree = "<group>"; };
+		10EF113549B9AE120FEEBBB4 /* CaptureLinkDiagnostics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureLinkDiagnostics.swift; sourceTree = "<group>"; };
 		12825E0B0E150A3B4781231F /* Shaders */ = {isa = PBXFileReference; lastKnownFileType = folder; name = Shaders; path = src/PlayGlide/Shaders; sourceTree = SOURCE_ROOT; };
 		16E2C23BCCDB2CFCFF40E8C7 /* ContentCadence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentCadence.swift; sourceTree = "<group>"; };
 		21C67C6DB26FC531369CBC89 /* PreviewImageRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewImageRenderer.swift; sourceTree = "<group>"; };
@@ -73,6 +76,7 @@
 		4545D9E929704C3953FD0C2C /* MetalLibraryLoader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetalLibraryLoader.swift; sourceTree = "<group>"; };
 		49C2EBD5129E4225F9B610CC /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = System/Library/Frameworks/Metal.framework; sourceTree = SDKROOT; };
 		4C8960D487544BFACFB7FC96 /* AppLanguage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppLanguage.swift; sourceTree = "<group>"; };
+		4F7E2E299CBA42EF7040E159 /* IOKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = IOKit.framework; path = System/Library/Frameworks/IOKit.framework; sourceTree = SDKROOT; };
 		53621D19BDAFEA4B29A8B4F9 /* QuartzCore.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = QuartzCore.framework; path = System/Library/Frameworks/QuartzCore.framework; sourceTree = SDKROOT; };
 		5B33D0C79221B3130759D2B8 /* PixelBuffers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PixelBuffers.swift; sourceTree = "<group>"; };
 		6E03EF26CF9C011E2C943FDF /* SyntheticVideoSource.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyntheticVideoSource.swift; sourceTree = "<group>"; };
@@ -119,6 +123,7 @@
 				C29A4F7305C0E31436A662E7 /* VideoToolbox.framework in Frameworks */,
 				CC09EA1D3D7A5CB5CE97B1A2 /* Vision.framework in Frameworks */,
 				B14534A3F048CC930E6C1E8E /* ScreenCaptureKit.framework in Frameworks */,
+				1AB9A26EB4245F59554EAE4C /* IOKit.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -222,6 +227,7 @@
 				E30BFDDDD0C451BE2F6AB941 /* CoreImage.framework */,
 				EE74E5823CC6B42DD1F26802 /* CoreMedia.framework */,
 				E53800AE3D2E8A4FA4FB1C2C /* CoreVideo.framework */,
+				4F7E2E299CBA42EF7040E159 /* IOKit.framework */,
 				49C2EBD5129E4225F9B610CC /* Metal.framework */,
 				AEBCF79A7F3428FAAC9B6599 /* MetalFX.framework */,
 				53621D19BDAFEA4B29A8B4F9 /* QuartzCore.framework */,
@@ -274,6 +280,7 @@
 			children = (
 				8C194E383891639F8C5B9973 /* AVFoundationCaptureSource.swift */,
 				2388C73D9E41EC4AF8FB0BEA /* CaptureAudioMonitor.swift */,
+				10EF113549B9AE120FEEBBB4 /* CaptureLinkDiagnostics.swift */,
 				6E03EF26CF9C011E2C943FDF /* SyntheticVideoSource.swift */,
 				425C388A6968A90CC1467CCC /* VideoCaptureSource.swift */,
 				96BDE2D170B8B9D461477B33 /* WindowCaptureSource.swift */,
@@ -311,7 +318,7 @@
 			isa = PBXProject;
 			attributes = {
 				BuildIndependentTargetsInParallel = YES;
-				LastUpgradeCheck = 1430;
+				LastUpgradeCheck = 1600;
 				TargetAttributes = {
 					830AAF94E1FECAD28C86F0ED = {
 						ProvisioningStyle = Automatic;
@@ -387,6 +394,7 @@
 				B75D6971BA0FAF423819F8E1 /* AppLanguage.swift in Sources */,
 				C142B7B222712E6B106E5670 /* AppUpdate.swift in Sources */,
 				AA82CA51FD43C1D1C7767141 /* CaptureAudioMonitor.swift in Sources */,
+				C251225E99BDCF79F0A5DFC2 /* CaptureLinkDiagnostics.swift in Sources */,
 				2F58678A4851054110FFBD5E /* ContentCadence.swift in Sources */,
 				183BC87DD1F0FA5EA31EEFF8 /* FastPanPreSwitch.swift in Sources */,
 				40124F9180DF161549606292 /* FlowInterpolator.swift in Sources */,

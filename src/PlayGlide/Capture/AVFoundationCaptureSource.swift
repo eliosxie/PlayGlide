@@ -246,7 +246,8 @@ actor CaptureCatalog {
     }
 
     func devices(allow120Hz: Bool = true) -> [CaptureDeviceDescriptor] {
-        AVCaptureDevice.DiscoverySession(deviceTypes: [.external], mediaType: .video, position: .unspecified)
+        let usbSnapshots = CaptureLinkDiagnostics.isEnabled ? CaptureLinkDiagnostics.snapshotUSBHostDevices() : []
+        return AVCaptureDevice.DiscoverySession(deviceTypes: [.external], mediaType: .video, position: .unspecified)
             .devices.map { device in
                 var choices: [CaptureFormatDescriptor] = []
                 for (index, format) in device.formats.enumerated() {
@@ -292,9 +293,14 @@ actor CaptureCatalog {
                         }
                     }
                 }
+                let usbLink =
+                    CaptureLinkDiagnostics.isEnabled
+                    ? CaptureLinkDiagnostics.matchUSBLink(
+                        uniqueID: device.uniqueID, transportType: device.transportType, usbDevices: usbSnapshots)
+                    : nil
                 return CaptureDeviceDescriptor(
                     id: device.uniqueID, name: device.localizedName, formats: choices,
-                    hasBuiltInAudio: device.hasMediaType(.audio))
+                    hasBuiltInAudio: device.hasMediaType(.audio), usbLink: usbLink)
             }
     }
 }

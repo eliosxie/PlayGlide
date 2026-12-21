@@ -59,6 +59,57 @@ struct SessionInspector: View {
         }
     }
 
+    private func captureLinkDiagnosticsView(for device: CaptureDeviceDescriptor) -> some View {
+        let report = CaptureLinkDiagnostics.report(
+            device: device, selectedFormat: model.selectedFormat,
+            isActive: model.active, contentFPS: model.telemetry.contentFPS)
+        return VStack(alignment: .leading, spacing: 5) {
+            diagnosticRow(
+                language.text("USB 链路", "USB Link"),
+                value: report.usbLinkLabel.localized(in: language))
+            diagnosticRow(
+                language.text("采集格式", "Capture Format"),
+                value: report.captureFormatLabel.localized(in: language))
+            diagnosticRow(
+                language.text("传输帧率", "Transport Rate"),
+                value: report.transportRateLabel.localized(in: language))
+            diagnosticRow(
+                language.text("内容帧率", "Content Rate"),
+                value: report.contentRateLabel.localized(in: language))
+            ForEach(report.advisories) { advisory in
+                HStack(alignment: .top, spacing: 5) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(colorScheme.workspaceWarning)
+                        .padding(.top, 1)
+                    Text(advisory.message.localized(in: language))
+                        .font(.caption)
+                        .foregroundStyle(colorScheme.workspaceWarning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.top, 2)
+            }
+        }
+        .help(
+            language.text(
+                "显示实测 USB 协商链路速率、当前 UVC 采集格式、传输帧率与会话检测到的内容帧率，不推断 HDMI 源信号或色域。",
+                "Shows measured USB negotiated link speed, selected UVC capture format, transport rate, and live detected content rate. Does not infer HDMI source metadata."
+            ))
+    }
+
+    private func diagnosticRow(_ title: String, value: String) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Text(value)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+        }
+    }
+
     private func shortSourceTitle(_ source: InputSource) -> String {
         switch source {
         case .captureCard: language.text("采集卡", "Capture Card")
@@ -167,6 +218,13 @@ struct SessionInspector: View {
                             }
                         )
                     }
+                }
+
+                if CaptureLinkDiagnostics.isEnabled, let device = model.selectedDevice {
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.06))
+                        .frame(height: 1)
+                    captureLinkDiagnosticsView(for: device)
                 }
             } else if model.draft.source == .window {
                 HStack(spacing: 8) {

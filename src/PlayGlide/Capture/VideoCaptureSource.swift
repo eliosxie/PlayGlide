@@ -44,11 +44,16 @@ struct CaptureDeviceDescriptor: Identifiable, Sendable, Equatable {
     let name: String
     let formats: [CaptureFormatDescriptor]
     let hasBuiltInAudio: Bool
+    let usbLink: CaptureUSBLinkInfo?
 
-    init(id: String, name: String, formats: [CaptureFormatDescriptor], hasBuiltInAudio: Bool = false) {
+    init(
+        id: String, name: String, formats: [CaptureFormatDescriptor], hasBuiltInAudio: Bool = false,
+        usbLink: CaptureUSBLinkInfo? = nil
+    ) {
         self.id = id
         self.name = name
         self.hasBuiltInAudio = hasBuiltInAudio
+        self.usbLink = usbLink
         var unique: [CaptureFormatDescriptor] = []
         for candidate in formats.sorted(by: CaptureFormatDescriptor.precedes) {
             if !unique.contains(where: {

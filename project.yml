@@ -80,6 +80,7 @@ targets:
       - sdk: VideoToolbox.framework
       - sdk: Vision.framework
       - sdk: ScreenCaptureKit.framework
+      - sdk: IOKit.framework
     settings:
       base:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

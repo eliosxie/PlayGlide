@@ -281,7 +281,7 @@ final class WorkspaceModel {
         }
     }
 
-    private var selectedDevice: CaptureDeviceDescriptor? { devices.first { $0.id == draft.deviceID } }
+    var selectedDevice: CaptureDeviceDescriptor? { devices.first { $0.id == draft.deviceID } }
     var formats: [CaptureFormatDescriptor] { selectedDevice?.formats ?? [] }
     var active: Bool { state != .idle }
     var previewOnly: Bool { immersive || previewExpanded }
@@ -622,7 +622,7 @@ final class WorkspaceModel {
             \(language.text("采集 / 内容 / 生成 / 呈现：", "Capture / content / generated / presented: "))\(String(format: "%.1f / %.1f / %.1f / %.1f fps", inputFPS, contentFPS, generatedFPS, presentedFPS))
             \(language.text("处理 p50 / p95：", "Processing p50 / p95: "))\(String(format: "%.1f / %.1f ms", statistics.p50, statistics.p95))
             \(language.text("采集入口直拷 / 转换：", "Capture ingest copies / conversions: "))\(statistics.captureIngestCopies) / \(statistics.captureIngestConversions) · \(language.text("耗时 p50 / p95：", "Time p50 / p95: "))\(values(statistics.captureIngestLatency))
-            \(language.text("采集表面：", "Capture surface: "))\(statistics.captureSurface.localized(in: language))
+            \(language.text("采集表面：", "Capture surface: "))\(statistics.captureSurface.localized(in: language))\(usbLinkDiagnosticsLine(language: language))
             \(language.text("启动阶段（授权 / 会话启动 / 启动超时）：", "Startup (auth / session start / stalled): "))\(statistics.videoAuthSeconds.map { String(format: "%.1f ms", $0 * 1000) } ?? "—") / \(statistics.captureSessionStartSeconds.map { String(format: "%.1f ms", $0 * 1000) } ?? "—") / \(statistics.startupSessionStalled ? language.text("是", "Yes") : language.text("否", "No"))
             \(language.text("原始视频回调 / 缓冲覆盖：", "Raw video callbacks / stream overwrites: "))\(statistics.rawVideoCallbacks) / \(statistics.inputOverwrites)
             \(language.text("采集丢弃分类（didDrop / 入口过滤）：", "Capture drop breakdown (didDrop / gate): "))\(Self.formatReasonCounts(statistics.ingressDropReasons)) · \(Self.formatReasonCounts(statistics.gateDropReasons))
@@ -659,6 +659,16 @@ final class WorkspaceModel {
             \(language.text("不含交给App前的采集卡/浏览器缓冲和显示面板响应。", "The latency clock starts when the app receives the frame and ends at presentation."))
             \(language.text("音频偏差来自系统播放时钟，不是扬声器出声与屏幕出光的实测误差。", "Audio offset is measured using the system playback clock."))
             """
+    }
+
+    private func usbLinkDiagnosticsLine(language: AppLanguage) -> String {
+        guard CaptureLinkDiagnostics.isEnabled, draft.source == .captureCard, let device = selectedDevice else {
+            return ""
+        }
+        let label = CaptureLinkDiagnostics.report(
+            device: device, selectedFormat: selectedFormat, isActive: active, contentFPS: telemetry.contentFPS
+        ).usbLinkLabel.localized(in: language)
+        return "\n" + language.text("USB 链路：", "USB link: ") + label
     }
 
     func refreshDevices() async {
