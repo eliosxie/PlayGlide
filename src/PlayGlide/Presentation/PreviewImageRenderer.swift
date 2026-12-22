@@ -87,6 +87,7 @@ final class PreviewImageRenderer {
         let primaryIsNV12: Bool
         let hdr10Deband: Bool
         let ditherEnabled: Bool
+        let chromaJBU: Bool
     }
     private struct PreviewPipelineKey: Hashable {
         let format: UInt
@@ -104,6 +105,7 @@ final class PreviewImageRenderer {
         let identityLow: Bool
         let vtBorderGuard: Bool
         let sameMotionLowSize: Bool
+        let chromaJBU: Bool
     }
     private struct HybridPipelineKey: Hashable {
         let format: UInt
@@ -155,6 +157,10 @@ final class PreviewImageRenderer {
     /// (`PLAYGLIDE_SPATIAL_SYMMETRIC_SHARPEN=0` restores legacy pre-MetalFX CAS for single-binary ABBA).
     static let spatialSymmetricSharpenEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_SPATIAL_SYMMETRIC_SHARPEN"] != "0"
+    /// Luma-guided 2×2 Joint Bilateral 4:2:0 → 4:4:4 chroma upsampling (Kopf et al. SIGGRAPH 2007)
+    /// with 8×-scaled FP16 2×2 hull-escape CCLM; default ON (`PLAYGLIDE_CHROMA_JBU=0` restores exact
+    /// bilinear baseline for single-binary ABBA).
+    static let chromaJBUEnabled = ProcessInfo.processInfo.environment["PLAYGLIDE_CHROMA_JBU"] != "0"
 
     static func effectiveHybridSharpenStrength(recipeSharpen: Float, suppressCAS: Bool) -> Float {
         suppressCAS ? 0 : recipeSharpen
@@ -204,6 +210,7 @@ final class PreviewImageRenderer {
     /// Optional overrides for deterministic GPU tests without mutating process environment variables.
     var globalRCASOverride: Float?
     var rcasHDRTextGuardOverride: Bool?
+    var chromaJBUOverride: Bool?
     var hdr10ReferencePQOverride: Bool?
     var spatialSymmetricSharpenOverride: Bool?
     var windowMotionEstimationOverride: Bool?
@@ -217,6 +224,7 @@ final class PreviewImageRenderer {
     private var resolvedRCASHDRTextGuard: Bool {
         rcasHDRTextGuardOverride ?? Self.rcasHDRTextGuardEnabled
     }
+    private var resolvedChromaJBU: Bool { chromaJBUOverride ?? Self.chromaJBUEnabled }
     /// The frame whose MetalFX output is still in the upscaler's output texture.
     private var spatialKey: Key?
     private var reusedSpatialOutput = false
@@ -812,7 +820,8 @@ final class PreviewImageRenderer {
                 colorMode: UInt32(primaryUniforms.flags.y.rounded()),
                 primaryIsNV12: primaryUniforms.flags.x > 0.5,
                 hdr10Deband: hdr10Deband,
-                ditherEnabled: ditherScale > 0)
+                ditherEnabled: ditherScale > 0,
+                chromaJBU: resolvedChromaJBU)
         } else {
             previewSpec = nil
         }
@@ -826,7 +835,8 @@ final class PreviewImageRenderer {
         guard let encoder = command.makeRenderCommandEncoder(descriptor: descriptor) else {
             throw PipelineError(AppText("无法编码 Metal 预览渲染", "Could not encode Metal preview rendering."))
         }
-        let postFlags: Float = Float((hdr10Deband ? 2 : 0) | (resolvedRCASHDRTextGuard ? 4 : 0))
+        let postFlags: Float = Float(
+            (hdr10Deband ? 2 : 0) | (resolvedRCASHDRTextGuard ? 4 : 0) | (resolvedChromaJBU ? 8 : 0))
         var uniforms = PreviewUniforms(
             primary: primaryUniforms, original: originalUniforms,
             split: SIMD4<Float>(compare ? 1 : 0, floor(Float(destination.width) * 0.5), ditherScale, 0),
@@ -996,7 +1006,8 @@ final class PreviewImageRenderer {
         let stabilizesSpatialDetail = frame.spatial
         let rcasStrength = suppressRCAS ? 0 : min(1, max(0, globalRCASOverride ?? Self.globalRCASStrength))
         let hdr10Deband = !suppressDeband
-        let postFlags: Float = Float((hdr10Deband ? 2 : 0) | (resolvedRCASHDRTextGuard ? 4 : 0))
+        let postFlags: Float = Float(
+            (hdr10Deband ? 2 : 0) | (resolvedRCASHDRTextGuard ? 4 : 0) | (resolvedChromaJBU ? 8 : 0))
         let identityLow = recipe.lowSize == recipe.inputSize
         let windowAA = primaryUniforms.fitMax.z > 0
         let hdrMode: UInt32 =
@@ -1033,7 +1044,8 @@ final class PreviewImageRenderer {
                 spatialMovingDetail: stabilizesSpatialDetail && hasMotion,
                 identityLow: identityLow,
                 vtBorderGuard: effectiveVTBorderGuard,
-                sameMotionLowSize: sameMotionLowSize)
+                sameMotionLowSize: sameMotionLowSize,
+                chromaJBU: resolvedChromaJBU)
         }
         let allowMotion =
             !recipe.isBGRA || (windowMotionEstimationOverride ?? HybridInterpolator.windowMotionEstimationEnabled)
@@ -1262,14 +1274,16 @@ final class PreviewImageRenderer {
             for mode in modes {
                 let pSpec = PreviewSpecialization(
                     windowAA: false, hasRCAS: hasRCAS, hdrMode: mode.hdrMode, colorMode: mode.colorMode,
-                    primaryIsNV12: true, hdr10Deband: true, ditherEnabled: ditherEnabled)
+                    primaryIsNV12: true, hdr10Deband: true, ditherEnabled: ditherEnabled,
+                    chromaJBU: Self.chromaJBUEnabled)
                 _ = try? renderPipeline(for: format, specialization: pSpec)
                 for borderGuard in [false, true] {
                     let hSpec = HybridSpecialization(
                         compare: false, windowAA: false, hasRCAS: hasRCAS, hdrMode: mode.hdrMode,
                         colorMode: mode.colorMode, hdr10Deband: true, ditherEnabled: ditherEnabled,
                         spatialMovingDetail: false, identityLow: false,
-                        vtBorderGuard: borderGuard, sameMotionLowSize: true)
+                        vtBorderGuard: borderGuard, sameMotionLowSize: true,
+                        chromaJBU: Self.chromaJBUEnabled)
                     _ = try? hybridRenderPipeline(for: format, hasMotion: true, specialization: hSpec)
                     _ = try? hybridRenderPipeline(
                         for: format, hasMotion: true, hasAnchorMap: true, specialization: hSpec)
@@ -1308,7 +1322,7 @@ final class PreviewImageRenderer {
         _ constants: MTLFunctionConstantValues,
         useSpec: Bool, compare: Bool, windowAA: Bool, hasRCAS: Bool,
         hdrMode: UInt32, colorMode: UInt32, primaryIsNV12: Bool,
-        hdr10Deband: Bool, ditherEnabled: Bool
+        hdr10Deband: Bool, ditherEnabled: Bool, chromaJBU: Bool
     ) {
         var cUseSpec = useSpec
         var cCompare = compare
@@ -1319,6 +1333,7 @@ final class PreviewImageRenderer {
         var cPrimaryIsNV12 = primaryIsNV12
         var cHDR10Deband = hdr10Deband
         var cDitherEnabled = ditherEnabled
+        var cChromaJBU = chromaJBU
         constants.setConstantValue(&cUseSpec, type: .bool, index: 3)
         constants.setConstantValue(&cCompare, type: .bool, index: 4)
         constants.setConstantValue(&cWindowAA, type: .bool, index: 5)
@@ -1328,6 +1343,7 @@ final class PreviewImageRenderer {
         constants.setConstantValue(&cPrimaryIsNV12, type: .bool, index: 9)
         constants.setConstantValue(&cHDR10Deband, type: .bool, index: 11)
         constants.setConstantValue(&cDitherEnabled, type: .bool, index: 14)
+        constants.setConstantValue(&cChromaJBU, type: .bool, index: 30)
     }
 
     private func hybridRenderPipeline(
@@ -1375,7 +1391,8 @@ final class PreviewImageRenderer {
                 colorMode: s?.colorMode ?? 0,
                 primaryIsNV12: true,
                 hdr10Deband: s?.hdr10Deband ?? false,
-                ditherEnabled: s?.ditherEnabled ?? false)
+                ditherEnabled: s?.ditherEnabled ?? false,
+                chromaJBU: s?.chromaJBU ?? false)
             var cSpatial = s?.spatialMovingDetail ?? false
             var cIdentityLow = s?.identityLow ?? false
             var cVTBorderGuard = s?.vtBorderGuard ?? false
@@ -1418,7 +1435,8 @@ final class PreviewImageRenderer {
             colorMode: s?.colorMode ?? 0,
             primaryIsNV12: s?.primaryIsNV12 ?? false,
             hdr10Deband: s?.hdr10Deband ?? false,
-            ditherEnabled: s?.ditherEnabled ?? false)
+            ditherEnabled: s?.ditherEnabled ?? false,
+            chromaJBU: s?.chromaJBU ?? false)
         let fragment = try renderLibrary.makeFunction(name: "previewFragment", constantValues: constants)
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = vertex

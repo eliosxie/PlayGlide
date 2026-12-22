@@ -120,6 +120,12 @@ struct MotionWaitTests {
         #expect(PreviewImageRenderer.effectiveHybridSharpenStrength(recipeSharpen: 0.0, suppressCAS: false) == 0)
     }
 
+    @Test func chromaJBUIsDefaultOnWithOptOutSwitch() {
+        if ProcessInfo.processInfo.environment["PLAYGLIDE_CHROMA_JBU"] != "0" {
+            #expect(PreviewImageRenderer.chromaJBUEnabled)
+        }
+    }
+
     @Test func windowMotionEstimationInputSupportRespectsToggle() {
         let nv12 = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         let bgra = kCVPixelFormatType_32BGRA
