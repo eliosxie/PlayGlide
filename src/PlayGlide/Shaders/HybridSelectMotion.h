@@ -27,8 +27,6 @@
     const bool hd1080SharpnessRescue = !PG_SELECT_SAMPLE_MID;
     constexpr bool chromaStaticAnchor = true;
     bool preVTActive = (motionFlags & 32768u) != 0u;
-    bool lowStaticPanGuard = (motionFlags & 262144u) != 0u;
-    bool fastPanRescue96 = (motionFlags & 524288u) != 0u;
     bool inlineAnchorChroma = (motionFlags & 1048576u) != 0u;
     bool lowStatic = false;
     bool hasCachedAnchorBits = false;
@@ -75,9 +73,6 @@
     float sy = gridFrac.y < 0.5f ? -1.0f : 1.0f;
     if (staticContourGuard && lowStatic) {
         float maxLocalMV = centerFinite ? length(centerV) : 0.0f;
-        if (lowStaticPanGuard && PG_SELECT_HAS_FORWARD && isFiniteMotion(centerFwdRaw, centerFwdV, safeFinite)) {
-            maxLocalMV = max(maxLocalMV, length(centerFwdV));
-        }
         const float2 localMVOffsets[4] = {
             float2(sx, 0.0f), float2(0.0f, sy), float2(-sx, 0.0f), float2(0.0f, -sy)
         };
@@ -100,7 +95,6 @@
         // anchor verification on BOTH precomputed and inline selectMotion paths when enabled so
         // flat skies with MV=0 aperture ambiguity never false-lock as blocky 32x32 static islands.
         bool needsAnchorCheck = ((inlineAnchorChroma ? true : PG_SELECT_USE_ANCHOR_MAP) && (PG_SELECT_SAMPLE_MID || preVTActive))
-            || (lowStaticPanGuard && maxLocalMV >= 2.0f)
             || midDiff >= half(0.024);
         if (!needsAnchorCheck && maxLocalMV >= 1.25f) {
             if (midDiff >= half(0.010)) {
@@ -129,15 +123,6 @@
                 lowStatic = anchorKind != 0u;
                 chromaAnchorHit = anchorKind == 2u;
             }
-        }
-        if (lowStaticPanGuard && preVTActive && lowStatic && !persistentHUD && !chromaAnchorHit && midDiff >= half(0.035)
-            && (PG_SELECT_SAMPLE_MID || maxLocalMV >= 2.5f)) {
-            // Once Pre-VT HUD persistence is active, reject single-pair achromatic accidental
-            // coincidences on panning scenes (e.g. a moving dark shadow or textured background
-            // temporarily matching frame A/B at uv while VT midpoint strongly disagrees): real
-            // persistent HUD (bit 3) and chromatic HUD (bit 2) remain locked, eliminating jagged
-            // static false-latch blotches without eroding un-warmed HUD digits before Pre-VT.
-            lowStatic = false;
         }
         if (persistentHUD) {
             // Exact UI/world conservation law: pixels stripped by Pre-VT inpainting (bit 3) are
@@ -797,7 +782,6 @@
         float motionWidth = 1.0f / max(motionScale.x, 1e-6f);
         float scaleFactor = motionWidth / 1920.0f;
         float maxRescueMag = 36.0f * scaleFactor;
-        float maxFastRescueMag = fastPanRescue96 ? (96.0f * scaleFactor) : maxRescueMag;
         float fastCenterThresh = 48.0f * scaleFactor;
         float minFastCenterMag = 7.5f * scaleFactor;
         float centerMag = centerFinite ? length(centerV) : 0.0f;
@@ -894,10 +878,7 @@
             float2 fv = (p == 0) ? centerV : float2(rV);
             if (!isFiniteMotion(rV, fv, safeFinite)) continue;
             float m = length(fv);
-            if (m < 0.5f || m > maxFastRescueMag) continue;
-            if (m > maxRescueMag) {
-                if (!centerFwdFinite || length(fv - centerFwdV) > max(6.0f * scaleFactor, 0.25f * m)) continue;
-            }
+            if (m < 0.5f || m > maxRescueMag) continue;
             bool dup = false;
             for (int q = 0; q < localCount; ++q) {
                 if (abs(fv.x - localCands[q].x) < 0.25f && abs(fv.y - localCands[q].y) < 0.25f) {
@@ -1132,8 +1113,7 @@
                         for (int d = 0; d < 4; ++d) {
                             float2 tv = baseV + diamondDirs[d] * stepPx;
                             float tm = length(tv);
-                            float curMaxMag = length(bestBiV) > maxRescueMag ? maxFastRescueMag : maxRescueMag;
-                            if (tm < 0.25f * scaleFactor || tm > curMaxMag) continue;
+                            if (tm < 0.25f * scaleFactor || tm > maxRescueMag) continue;
                             if (rejectSlow && tm < minFastCenterMag) continue;
                             float2 dUV = tv * motionScale.xy;
                             half pErr = half(1.0), biY = half(0.0), pCon = half(0.0), pLap = half(0.0);

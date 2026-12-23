@@ -295,32 +295,10 @@ final class HybridInterpolator {
         ProcessInfo.processInfo.environment["PLAYGLIDE_PREVT_BATCH_CMD"] != "0"
     var preVTBatchCommandOverride: Bool?
     var isPreVTBatchCommandEnabled: Bool { preVTBatchCommandOverride ?? Self.preVTBatchCommandEnabled }
-    /// Opt-in Phase 9 (`dce2385`) Fix 1: folds `centerFwdV` into `maxLocalMV`, checks static anchors for
-    /// `maxLocalMV >= 2.0`, and rejects single-pair achromatic coincidences when Pre-VT is active
-    /// (`PLAYGLIDE_LOWSTATIC_PAN_GUARD=1` opts in; default OFF restores `v1.6.8` static pixel coverage).
-    static let lowStaticPanGuardEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_LOWSTATIC_PAN_GUARD"] == "1"
-    /// Opt-in Phase 9 (`dce2385`) Fix 4: raises 720p bilateral flow rescue ceiling from `36 px` to `96 px`
-    /// (`PLAYGLIDE_FAST_PAN_RESCUE_96=1` opts in; default OFF restores `v1.6.8` `36 px` cap).
-    static let fastPanRescue96Enabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_FAST_PAN_RESCUE_96"] == "1"
     /// Phase 10 (`9d54621`) inline anchor symmetry & chroma `midDiff` check
     /// (`PLAYGLIDE_INLINE_ANCHOR_CHROMA=0` restores exact `v1.6.8` behavior).
     static let inlineAnchorChromaEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_INLINE_ANCHOR_CHROMA"] != "0"
-    /// Opt-in Phase 9 (`dce2385`) Fix 2: removes non-HUD single-side `pull = 0.45` and damps single-side 4K
-    /// detail gain to `0.65×` (`0.008..0.028`) (`PLAYGLIDE_SINGLE_SIDE_DETAIL_DAMP=1` opts in; default OFF
-    /// restores crisp `v1.6.8` single-side detail transfer).
-    static let singleSideDetailDampEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_SINGLE_SIDE_DETAIL_DAMP"] == "1"
-    /// Opt-in Phase 9 (`dce2385`) Fix 3: slashes `adaptiveCAS` by 55% on low-confidence moving VT fallback
-    /// regions (`PLAYGLIDE_UNVERIFIED_CAS_DAMP=1` opts in; default OFF restores crisp `v1.6.8` `adaptiveCAS`).
-    static let unverifiedCASDampEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_UNVERIFIED_CAS_DAMP"] == "1"
-    /// Opt-in Phase 10 (`9d54621`) full-resolution forward ME (`1920×1056 @ 16×16`)
-    /// (`PLAYGLIDE_FULL_RES_FORWARD_ME=1` opts in; default OFF restores `v1.6.8` half-resolution forward ME).
-    static let fullResForwardMotionEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_FULL_RES_FORWARD_ME"] == "1"
     /// Bit-exact compute fast-paths for `updateHUDPersistMap` (calm early-out, drop redundant `lowAChroma`/
     /// `lowBChroma` reads, pre-`sqrt` gate) and `selectMotion` (pre-read `anchorMap` early-out skipping `lowBlur`);
     /// default ON (`PLAYGLIDE_COMPUTE_FASTPATH=0` restores exact baseline kernels for single-binary ABBA).
@@ -332,33 +310,17 @@ final class HybridInterpolator {
     static let identityLowFixEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_IDENTITY_LOW_FIX"] != "0"
 
-    static func selectMotionFeatureFlags(
-        lowStaticPanGuard: Bool,
-        fastPanRescue96: Bool,
-        inlineAnchorChroma: Bool
-    ) -> Int {
-        (lowStaticPanGuard ? 262144 : 0)
-            | (fastPanRescue96 ? 524288 : 0)
-            | (inlineAnchorChroma ? 1_048_576 : 0)
+    static func selectMotionFeatureFlags(inlineAnchorChroma: Bool) -> Int {
+        inlineAnchorChroma ? 1_048_576 : 0
     }
 
-    static func composeFeatureFlags(
-        singleSideDetailDamp: Bool,
-        unverifiedCASDamp: Bool,
-        identityLowFix: Bool = false
-    ) -> Int {
-        (singleSideDetailDamp ? 262144 : 0)
-            | (unverifiedCASDamp ? 524288 : 0)
-            | (identityLowFix ? 1_048_576 : 0)
+    static func composeFeatureFlags(identityLowFix: Bool = false) -> Int {
+        identityLowFix ? 1_048_576 : 0
     }
 
-    static func resolvedForwardMotionSize(
-        for motionSize: VideoSize,
-        fullResolution: Bool = fullResForwardMotionEnabled
-    ) -> VideoSize {
+    static func resolvedForwardMotionSize(for motionSize: VideoSize) -> VideoSize {
         let halfForward =
-            !fullResolution
-            && motionSize.width >= 1280 && motionSize.height >= 720
+            motionSize.width >= 1280 && motionSize.height >= 720
             && motionSize.width.isMultiple(of: 32) && motionSize.height.isMultiple(of: 4)
         return halfForward ? VideoSize(width: motionSize.width / 2, height: motionSize.height / 2) : motionSize
     }
@@ -500,26 +462,17 @@ final class HybridInterpolator {
     var preVTHUDInpaintOverride: Bool?
     var hudPersistMinAgeOverride: UInt32?
     var tripleExactPhaseOverride: Bool?
-    var lowStaticPanGuardOverride: Bool?
-    var fastPanRescue96Override: Bool?
     var inlineAnchorChromaOverride: Bool?
-    var singleSideDetailDampOverride: Bool?
-    var unverifiedCASDampOverride: Bool?
     var computeFastPathOverride: Bool?
     var identityLowFixOverride: Bool?
     var resolvedComputeFastPath: Bool { computeFastPathOverride ?? computeFastPathEnabled }
     var resolvedIdentityLowFix: Bool { identityLowFixOverride ?? Self.identityLowFixEnabled }
     var effectiveSelectMotionFeatureFlags: Int {
         Self.selectMotionFeatureFlags(
-            lowStaticPanGuard: lowStaticPanGuardOverride ?? Self.lowStaticPanGuardEnabled,
-            fastPanRescue96: fastPanRescue96Override ?? Self.fastPanRescue96Enabled,
             inlineAnchorChroma: inlineAnchorChromaOverride ?? Self.inlineAnchorChromaEnabled)
     }
     var effectiveComposeFeatureFlags: Int {
-        Self.composeFeatureFlags(
-            singleSideDetailDamp: singleSideDetailDampOverride ?? Self.singleSideDetailDampEnabled,
-            unverifiedCASDamp: unverifiedCASDampOverride ?? Self.unverifiedCASDampEnabled,
-            identityLowFix: resolvedIdentityLowFix)
+        Self.composeFeatureFlags(identityLowFix: resolvedIdentityLowFix)
     }
     /// Lock-free-friendly rolling tracker for asynchronous `precomputeMotionDetail` GPU completion lag
     /// (`commit -> completedHandler`), feeding `LivePresentationController` without blocking the producer.
@@ -814,7 +767,6 @@ final class HybridInterpolator {
         highRefreshPacing: Bool = LivePresentationController.highRefreshPacingEnabled,
         sixtyToOneTwenty: Bool = false,
         highRefreshSizing: Bool = FrameMailbox.highRefreshSizingEnabled,
-        fullResForwardMotion: Bool = fullResForwardMotionEnabled,
         computeFastPath: Bool = HybridInterpolator.computeFastPathEnabled,
         identityLowFix: Bool? = nil
     ) throws {
@@ -849,8 +801,7 @@ final class HybridInterpolator {
         let upgradedLowMotion = low.height < 1024 && size.width == 3840 && size.height == 2160
         let motionSize = upgradedLowMotion ? VideoSize(width: size.width / 2, height: size.height / 2) : low
         let selectSize = upgradedLowMotion ? motionSize : low
-        let forwardMotionSize = Self.resolvedForwardMotionSize(
-            for: motionSize, fullResolution: fullResForwardMotion)
+        let forwardMotionSize = Self.resolvedForwardMotionSize(for: motionSize)
         self.motionSize = motionSize
         self.forwardMotionSize = forwardMotionSize
         self.selectSize = selectSize
@@ -968,14 +919,17 @@ final class HybridInterpolator {
     private static func resolvePipelines(device: any MTLDevice, useCache: Bool) throws -> (
         pipelines: HybridPipelines, reused: Bool
     ) {
-        if useCache, let cached = pipelineCache.withLock({ $0[device.registryID] }) {
-            return (cached, true)
+        guard useCache else {
+            return (try makePipelines(device: device), false)
         }
-        let compiled = try makePipelines(device: device)
-        if useCache {
-            pipelineCache.withLock { $0[device.registryID] = compiled }
+        return try pipelineCache.withLock { cache in
+            if let cached = cache[device.registryID] {
+                return (cached, true)
+            }
+            let compiled = try makePipelines(device: device)
+            cache[device.registryID] = compiled
+            return (compiled, false)
         }
-        return (compiled, false)
     }
 
     private static func makeSpecializedSelectMotionPipeline(
@@ -1065,10 +1019,7 @@ final class HybridInterpolator {
         var prewarmedSelect: [SelectMotionSpecKey: any MTLComputePipelineState] = [:]
         let hdrModeBits = PreviewImageRenderer.hdr10ShaderModeBits(
             referencePQ: PreviewImageRenderer.hdr10ReferencePQEnabled)
-        let featureFlags = Self.selectMotionFeatureFlags(
-            lowStaticPanGuard: Self.lowStaticPanGuardEnabled,
-            fastPanRescue96: Self.fastPanRescue96Enabled,
-            inlineAnchorChroma: Self.inlineAnchorChromaEnabled)
+        let featureFlags = Self.selectMotionFeatureFlags(inlineAnchorChroma: Self.inlineAnchorChromaEnabled)
         for hdrBits in [0, hdrModeBits] {
             for sampledMid in [false, true] {
                 for preVTBit in [0, 32768] {

@@ -190,48 +190,37 @@ struct MotionWaitTests {
         #expect(!HybridInterpolator.needsExactPhaseCorrection(phase: 2.0 / 3.0, enabled: false))
     }
 
-    @Test func phase9And10FeatureSwitchesAndForwardMotionSizeAreOrthogonal() {
+    @Test func activeFeatureSwitchesAndHalfResForwardMotionSizeAreOrthogonal() {
         let low1056 = HybridInterpolator.alignedHD1080Size
         let half1056 = VideoSize(width: 960, height: 528)
         let low1080 = InputPreset.hd1080.size
         let half1080 = VideoSize(width: 960, height: 540)
         let low720 = HybridInterpolator.adaptiveFlowScaleSize
         let half720 = VideoSize(width: 640, height: 360)
+        let small = VideoSize(width: 640, height: 360)
 
-        // Default OFF restores v1.6.8 half-resolution forward ME; ON enables full-resolution C8.
-        #expect(HybridInterpolator.resolvedForwardMotionSize(for: low1056, fullResolution: false) == half1056)
-        #expect(HybridInterpolator.resolvedForwardMotionSize(for: low1056, fullResolution: true) == low1056)
-        #expect(HybridInterpolator.resolvedForwardMotionSize(for: low1080, fullResolution: false) == half1080)
-        #expect(HybridInterpolator.resolvedForwardMotionSize(for: low1080, fullResolution: true) == low1080)
-        #expect(HybridInterpolator.resolvedForwardMotionSize(for: low720, fullResolution: false) == half720)
-        #expect(HybridInterpolator.resolvedForwardMotionSize(for: low720, fullResolution: true) == low720)
+        #expect(HybridInterpolator.resolvedForwardMotionSize(for: low1056) == half1056)
+        #expect(HybridInterpolator.resolvedForwardMotionSize(for: low1080) == half1080)
+        #expect(HybridInterpolator.resolvedForwardMotionSize(for: low720) == half720)
+        #expect(HybridInterpolator.resolvedForwardMotionSize(for: small) == small)
 
-        // Verify reserved selectMotion and compose/quality bits do not overlap existing bits (0..1, 3, 6, 13, 15, 16, 17).
         let existingSelectMask = (1 << 0) | (1 << 1) | (1 << 15) | (1 << 17)
-        let s1 = HybridInterpolator.selectMotionFeatureFlags(
-            lowStaticPanGuard: true, fastPanRescue96: false, inlineAnchorChroma: false)
-        let s2 = HybridInterpolator.selectMotionFeatureFlags(
-            lowStaticPanGuard: false, fastPanRescue96: true, inlineAnchorChroma: false)
-        let s3 = HybridInterpolator.selectMotionFeatureFlags(
-            lowStaticPanGuard: false, fastPanRescue96: false, inlineAnchorChroma: true)
-        #expect(s1 != 0 && s2 != 0 && s3 != 0)
-        #expect((s1 & s2) == 0 && (s1 & s3) == 0 && (s2 & s3) == 0)
-        #expect(((s1 | s2 | s3) & existingSelectMask) == 0)
+        let sInline = HybridInterpolator.selectMotionFeatureFlags(inlineAnchorChroma: true)
+        #expect(sInline == 1_048_576)
+        #expect(HybridInterpolator.selectMotionFeatureFlags(inlineAnchorChroma: false) == 0)
+        #expect((sInline & existingSelectMask) == 0)
 
         let existingComposeMask = (1 << 0) | (1 << 1) | (1 << 3) | (1 << 6) | (1 << 13) | (1 << 16) | (1 << 17)
-        let c1 = HybridInterpolator.composeFeatureFlags(singleSideDetailDamp: true, unverifiedCASDamp: false)
-        let c2 = HybridInterpolator.composeFeatureFlags(singleSideDetailDamp: false, unverifiedCASDamp: true)
-        #expect(c1 != 0 && c2 != 0)
-        #expect((c1 & c2) == 0)
-        #expect(((c1 | c2) & existingComposeMask) == 0)
+        let cFix = HybridInterpolator.composeFeatureFlags(identityLowFix: true)
+        #expect(cFix == 1_048_576)
+        #expect(HybridInterpolator.composeFeatureFlags(identityLowFix: false) == 0)
+        #expect((cFix & existingComposeMask) == 0)
 
-        // Defaults match v1.6.8 crisp baseline (#1..5 OFF, #6 inlineAnchorChroma ON).
-        #expect(!HybridInterpolator.lowStaticPanGuardEnabled)
-        #expect(!HybridInterpolator.fastPanRescue96Enabled)
-        #expect(HybridInterpolator.inlineAnchorChromaEnabled)
-        #expect(!HybridInterpolator.singleSideDetailDampEnabled)
-        #expect(!HybridInterpolator.unverifiedCASDampEnabled)
-        #expect(!HybridInterpolator.fullResForwardMotionEnabled)
+        if ProcessInfo.processInfo.environment["PLAYGLIDE_INLINE_ANCHOR_CHROMA"] != "0" {
+            #expect(HybridInterpolator.inlineAnchorChromaEnabled)
+        } else {
+            #expect(!HybridInterpolator.inlineAnchorChromaEnabled)
+        }
     }
 
     @Test func identityLowFixAndBGRAHybridParitySwitchesAreDefaultOnAndOrthogonal() {
@@ -246,12 +235,9 @@ struct MotionWaitTests {
             #expect(!PreviewImageRenderer.bgraHybridParityEnabled)
         }
         let existingComposeMask = (1 << 0) | (1 << 1) | (1 << 3) | (1 << 6) | (1 << 13) | (1 << 16) | (1 << 17)
-        let dampMask = HybridInterpolator.composeFeatureFlags(
-            singleSideDetailDamp: true, unverifiedCASDamp: true, identityLowFix: false)
-        let fixMask = HybridInterpolator.composeFeatureFlags(
-            singleSideDetailDamp: false, unverifiedCASDamp: false, identityLowFix: true)
+        let fixMask = HybridInterpolator.composeFeatureFlags(identityLowFix: true)
         #expect(fixMask == 1_048_576)
+        #expect(HybridInterpolator.composeFeatureFlags(identityLowFix: false) == 0)
         #expect((fixMask & existingComposeMask) == 0)
-        #expect((fixMask & dampMask) == 0)
     }
 }

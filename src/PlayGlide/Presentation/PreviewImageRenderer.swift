@@ -109,8 +109,6 @@ final class PreviewImageRenderer {
         let exactPhase: Bool
         let hasCAS: Bool
         let rcasHDRTextGuard: Bool
-        let singleSideDetailDamp: Bool
-        let unverifiedCASDamp: Bool
     }
     private struct HybridSpecialization: Hashable {
         let compare: Bool
@@ -181,9 +179,9 @@ final class PreviewImageRenderer {
     /// with 8×-scaled FP16 2×2 hull-escape CCLM; default ON (`PLAYGLIDE_CHROMA_JBU=0` restores exact
     /// bilinear baseline for single-binary ABBA).
     static let chromaJBUEnabled = ProcessInfo.processInfo.environment["PLAYGLIDE_CHROMA_JBU"] != "0"
-    /// Specializes `preVTApplied`, `exactPhaseActive`, `hasCAS`, `rcasHDRTextGuard`, `singleSideDetailDamp`,
-    /// and `unverifiedCASDamp` as MSL `function_constant(31..37)` in `previewHybridFragment` to shrink live
-    /// register pressure on Apple Silicon SIMD32 (`PLAYGLIDE_HYBRID_SHADER_SPEC=0` restores runtime flags).
+    /// Specializes `preVTApplied`, `exactPhaseActive`, `hasCAS`, and `rcasHDRTextGuard` as MSL
+    /// `function_constant(31..35)` in `previewHybridFragment` to shrink live register pressure on
+    /// Apple Silicon SIMD32 (`PLAYGLIDE_HYBRID_SHADER_SPEC=0` restores runtime flags).
     static let hybridShaderSpecEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_SHADER_SPEC"] != "0"
     /// Brings `previewHybridBGRAFragment` into parity with `previewHybridFragment` (reverts unintended
@@ -248,11 +246,7 @@ final class PreviewImageRenderer {
     var spatialSymmetricSharpenOverride: Bool?
     var windowMotionEstimationOverride: Bool?
     var tripleExactPhaseOverride: Bool?
-    var lowStaticPanGuardOverride: Bool?
-    var fastPanRescue96Override: Bool?
     var inlineAnchorChromaOverride: Bool?
-    var singleSideDetailDampOverride: Bool?
-    var unverifiedCASDampOverride: Bool?
     private var resolvedReferencePQ: Bool { hdr10ReferencePQOverride ?? Self.hdr10ReferencePQEnabled }
     private var resolvedRCASHDRTextGuard: Bool {
         rcasHDRTextGuardOverride ?? Self.rcasHDRTextGuardEnabled
@@ -1078,16 +1072,9 @@ final class PreviewImageRenderer {
         let effectiveExactPhase = HybridInterpolator.needsExactPhaseCorrection(
             phase: recipe.phase, enabled: tripleExactPhaseOverride ?? recipe.exactPhaseCorrection)
         let effectiveSelectFlags = HybridInterpolator.selectMotionFeatureFlags(
-            lowStaticPanGuard: lowStaticPanGuardOverride ?? HybridInterpolator.lowStaticPanGuardEnabled,
-            fastPanRescue96: fastPanRescue96Override ?? HybridInterpolator.fastPanRescue96Enabled,
             inlineAnchorChroma: inlineAnchorChromaOverride ?? HybridInterpolator.inlineAnchorChromaEnabled)
-        let effectiveComposeFlags = HybridInterpolator.composeFeatureFlags(
-            singleSideDetailDamp: singleSideDetailDampOverride ?? HybridInterpolator.singleSideDetailDampEnabled,
-            unverifiedCASDamp: unverifiedCASDampOverride ?? HybridInterpolator.unverifiedCASDampEnabled,
-            identityLowFix: resolvedIdentityLowFix)
-        let hasSelectOverride =
-            lowStaticPanGuardOverride != nil || fastPanRescue96Override != nil
-            || inlineAnchorChromaOverride != nil
+        let effectiveComposeFlags = HybridInterpolator.composeFeatureFlags(identityLowFix: resolvedIdentityLowFix)
+        let hasSelectOverride = inlineAnchorChromaOverride != nil
         let canUsePrecomputed =
             !hasSelectOverride
             && (tripleExactPhaseOverride == nil || effectiveExactPhase == recipe.exactPhaseCorrection)
@@ -1099,9 +1086,7 @@ final class PreviewImageRenderer {
                 preVTApplied: recipe.preVTHUDInpaintApplied,
                 exactPhase: effectiveExactPhase,
                 hasCAS: effectiveSharpenStrength > 0.0005,
-                rcasHDRTextGuard: resolvedRCASHDRTextGuard,
-                singleSideDetailDamp: (effectiveComposeFlags & 262144) != 0,
-                unverifiedCASDamp: (effectiveComposeFlags & 524288) != 0)
+                rcasHDRTextGuard: resolvedRCASHDRTextGuard)
             : nil
         func makeHybridSpec(hasMotion: Bool) -> HybridSpecialization? {
             guard !recipe.isBGRA || resolvedBGRAHybridParity else { return nil }
@@ -1354,14 +1339,10 @@ final class PreviewImageRenderer {
                     if resolvedHybridShaderSpec {
                         let baseExt = ExtendedHybridSpecialization(
                             preVTApplied: false, exactPhase: false, hasCAS: true,
-                            rcasHDRTextGuard: resolvedRCASHDRTextGuard,
-                            singleSideDetailDamp: HybridInterpolator.singleSideDetailDampEnabled,
-                            unverifiedCASDamp: HybridInterpolator.unverifiedCASDampEnabled)
+                            rcasHDRTextGuard: resolvedRCASHDRTextGuard)
                         let preVTExt = ExtendedHybridSpecialization(
                             preVTApplied: true, exactPhase: false, hasCAS: true,
-                            rcasHDRTextGuard: resolvedRCASHDRTextGuard,
-                            singleSideDetailDamp: HybridInterpolator.singleSideDetailDampEnabled,
-                            unverifiedCASDamp: HybridInterpolator.unverifiedCASDampEnabled)
+                            rcasHDRTextGuard: resolvedRCASHDRTextGuard)
                         let hSpec = HybridSpecialization(
                             compare: false, windowAA: false, hasRCAS: hasRCAS, hdrMode: mode.hdrMode,
                             colorMode: mode.colorMode, hdr10Deband: true, ditherEnabled: ditherEnabled,
@@ -1503,15 +1484,11 @@ final class PreviewImageRenderer {
         var cExactPhase = s?.extended?.exactPhase ?? false
         var cHasCAS = s?.extended?.hasCAS ?? false
         var cRCASHDRTextGuard = s?.extended?.rcasHDRTextGuard ?? false
-        var cSingleSideDetailDamp = s?.extended?.singleSideDetailDamp ?? false
-        var cUnverifiedCASDamp = s?.extended?.unverifiedCASDamp ?? false
         constants.setConstantValue(&cUseExtSpec, type: .bool, index: 31)
         constants.setConstantValue(&cPreVTApplied, type: .bool, index: 32)
         constants.setConstantValue(&cExactPhase, type: .bool, index: 33)
         constants.setConstantValue(&cHasCAS, type: .bool, index: 34)
         constants.setConstantValue(&cRCASHDRTextGuard, type: .bool, index: 35)
-        constants.setConstantValue(&cSingleSideDetailDamp, type: .bool, index: 36)
-        constants.setConstantValue(&cUnverifiedCASDamp, type: .bool, index: 37)
         let fragmentName = isBGRA ? "previewHybridBGRAFragment" : "previewHybridFragment"
         let fragment = try renderLibrary.makeFunction(name: fragmentName, constantValues: constants)
         let descriptor = MTLRenderPipelineDescriptor()
