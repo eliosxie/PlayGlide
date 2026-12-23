@@ -221,4 +221,25 @@ struct MotionWaitTests {
         #expect(!HybridInterpolator.unverifiedCASDampEnabled)
         #expect(!HybridInterpolator.fullResForwardMotionEnabled)
     }
+
+    @Test func identityLowFixAndBGRAHybridParitySwitchesAreDefaultOnAndOrthogonal() {
+        if ProcessInfo.processInfo.environment["PLAYGLIDE_IDENTITY_LOW_FIX"] != "0" {
+            #expect(HybridInterpolator.identityLowFixEnabled)
+        } else {
+            #expect(!HybridInterpolator.identityLowFixEnabled)
+        }
+        if ProcessInfo.processInfo.environment["PLAYGLIDE_BGRA_HYBRID_PARITY"] != "0" {
+            #expect(PreviewImageRenderer.bgraHybridParityEnabled)
+        } else {
+            #expect(!PreviewImageRenderer.bgraHybridParityEnabled)
+        }
+        let existingComposeMask = (1 << 0) | (1 << 1) | (1 << 3) | (1 << 6) | (1 << 13) | (1 << 16) | (1 << 17)
+        let dampMask = HybridInterpolator.composeFeatureFlags(
+            singleSideDetailDamp: true, unverifiedCASDamp: true, identityLowFix: false)
+        let fixMask = HybridInterpolator.composeFeatureFlags(
+            singleSideDetailDamp: false, unverifiedCASDamp: false, identityLowFix: true)
+        #expect(fixMask == 1_048_576)
+        #expect((fixMask & existingComposeMask) == 0)
+        #expect((fixMask & dampMask) == 0)
+    }
 }

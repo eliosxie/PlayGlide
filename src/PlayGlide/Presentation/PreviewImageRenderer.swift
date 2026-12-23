@@ -42,6 +42,16 @@ func fittedPreviewImage(_ image: CIImage, inputSize: VideoSize, contentRect: CGR
 /// framebufferOnly drawables via Metal without Core Image or intermediate 4K copies; downsampled
 /// or non-standard color inputs use bounded private Core Image caches presented via a RenderPass.
 final class PreviewImageRenderer {
+    private struct RenderStateKey: Equatable {
+        let chromaJBU: Bool
+        let suppressCAS: Bool
+        let hybridShaderSpec: Bool
+        let identityLowFix: Bool
+        let bgraHybridParity: Bool
+        let rcasHDRTextGuard: Bool
+        let globalRCAS: Float
+        let tripleExactPhase: Bool?
+    }
     private struct Key: Equatable {
         let frame: UUID
         let generation: UUID
@@ -49,6 +59,7 @@ final class PreviewImageRenderer {
         let size: VideoSize
         let format: UInt
         let hdrModeBits: Int
+        let renderState: RenderStateKey
     }
     private struct OriginalKey: Equatable {
         let generation: UUID
@@ -175,6 +186,11 @@ final class PreviewImageRenderer {
     /// register pressure on Apple Silicon SIMD32 (`PLAYGLIDE_HYBRID_SHADER_SPEC=0` restores runtime flags).
     static let hybridShaderSpecEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_SHADER_SPEC"] != "0"
+    /// Brings `previewHybridBGRAFragment` into parity with `previewHybridFragment` (reverts unintended
+    /// Phase 9 `0.65×` single-side damp, aligns CAS/RCAS/Catmull-Rom, and enables `function_constant`
+    /// specialization). Default ON (`PLAYGLIDE_BGRA_HYBRID_PARITY=0` restores legacy unspecialized BGRA path).
+    static let bgraHybridParityEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_BGRA_HYBRID_PARITY"] != "0"
 
     static func effectiveHybridSharpenStrength(recipeSharpen: Float, suppressCAS: Bool) -> Float {
         suppressCAS ? 0 : recipeSharpen
@@ -226,6 +242,8 @@ final class PreviewImageRenderer {
     var rcasHDRTextGuardOverride: Bool?
     var chromaJBUOverride: Bool?
     var hybridShaderSpecOverride: Bool?
+    var identityLowFixOverride: Bool?
+    var bgraHybridParityOverride: Bool?
     var hdr10ReferencePQOverride: Bool?
     var spatialSymmetricSharpenOverride: Bool?
     var windowMotionEstimationOverride: Bool?
@@ -242,6 +260,23 @@ final class PreviewImageRenderer {
     private var resolvedChromaJBU: Bool { chromaJBUOverride ?? Self.chromaJBUEnabled }
     private var resolvedHybridShaderSpec: Bool {
         hybridShaderSpecOverride ?? Self.hybridShaderSpecEnabled
+    }
+    private var resolvedIdentityLowFix: Bool {
+        identityLowFixOverride ?? HybridInterpolator.identityLowFixEnabled
+    }
+    private var resolvedBGRAHybridParity: Bool {
+        bgraHybridParityOverride ?? Self.bgraHybridParityEnabled
+    }
+    private func currentRenderStateKey(suppressCAS: Bool) -> RenderStateKey {
+        RenderStateKey(
+            chromaJBU: resolvedChromaJBU,
+            suppressCAS: suppressCAS,
+            hybridShaderSpec: resolvedHybridShaderSpec,
+            identityLowFix: resolvedIdentityLowFix,
+            bgraHybridParity: resolvedBGRAHybridParity,
+            rcasHDRTextGuard: resolvedRCASHDRTextGuard,
+            globalRCAS: globalRCASOverride ?? Self.globalRCASStrength,
+            tripleExactPhase: tripleExactPhaseOverride)
     }
     /// The frame whose MetalFX output is still in the upscaler's output texture.
     private var spatialKey: Key?
@@ -335,9 +370,12 @@ final class PreviewImageRenderer {
             frame.hybridRecipe?.isHDR10PQ
             ?? frame.video.pixelBuffer.withUnsafeBuffer { PixelConverter.isHDR10PQ($0) }
         let hdrBits = isHDR10Input ? Self.hdr10ShaderModeBits(referencePQ: resolvedReferencePQ) : 0
+        let suppressCASForKey =
+            frame.spatial && (spatialSymmetricSharpenOverride ?? Self.spatialSymmetricSharpenEnabled)
         let next = Key(
             frame: frame.id, generation: frame.generation, compare: compare, size: size,
-            format: destination.pixelFormat.rawValue, hdrModeBits: hdrBits)
+            format: destination.pixelFormat.rawValue, hdrModeBits: hdrBits,
+            renderState: currentRenderStateKey(suppressCAS: suppressCASForKey))
         var pendingViews: [CVMetalTexture] = []
         if let recipe = frame.hybridRecipe {
             if !frame.spatial,
@@ -579,9 +617,11 @@ final class PreviewImageRenderer {
             let resources = try spatial.prepare(input: frame.video.size, output: frame.outputSize)
             // Earlier command buffers on this serial queue wrote the output; Metal orders the read after them.
             let spatialHDRBits = rawVideo.isHDR10PQ ? Self.hdr10ShaderModeBits(referencePQ: resolvedReferencePQ) : 0
+            let suppressCASForKey = spatialSymmetricSharpenOverride ?? Self.spatialSymmetricSharpenEnabled
             let spatialNext = Key(
                 frame: frame.id, generation: frame.generation, compare: false, size: frame.outputSize,
-                format: resources.output.pixelFormat.rawValue, hdrModeBits: spatialHDRBits)
+                format: resources.output.pixelFormat.rawValue, hdrModeBits: spatialHDRBits,
+                renderState: currentRenderStateKey(suppressCAS: suppressCASForKey))
             reusedSpatialOutput = spatialKey == spatialNext
             if !reusedSpatialOutput {
                 spatialKey = nil
@@ -910,9 +950,11 @@ final class PreviewImageRenderer {
         }
         let resources = try spatial.prepare(input: recipe.inputSize, output: frame.outputSize)
         let spatialHDRBits = recipe.isHDR10PQ ? Self.hdr10ShaderModeBits(referencePQ: resolvedReferencePQ) : 0
+        let suppressCASForKey = spatialSymmetricSharpenOverride ?? Self.spatialSymmetricSharpenEnabled
         let spatialNext = Key(
             frame: frame.id, generation: frame.generation, compare: false, size: frame.outputSize,
-            format: resources.output.pixelFormat.rawValue, hdrModeBits: spatialHDRBits)
+            format: resources.output.pixelFormat.rawValue, hdrModeBits: spatialHDRBits,
+            renderState: currentRenderStateKey(suppressCAS: suppressCASForKey))
         reusedSpatialOutput = spatialKey == spatialNext
         var spatialInputViews: [CVMetalTexture] = []
         if !reusedSpatialOutput {
@@ -1025,7 +1067,8 @@ final class PreviewImageRenderer {
         let rcasStrength = suppressRCAS ? 0 : min(1, max(0, globalRCASOverride ?? Self.globalRCASStrength))
         let hdr10Deband = !suppressDeband
         let postFlags: Float = Float(
-            (hdr10Deband ? 2 : 0) | (resolvedRCASHDRTextGuard ? 4 : 0) | (resolvedChromaJBU ? 8 : 0))
+            (hdr10Deband ? 2 : 0) | (resolvedRCASHDRTextGuard ? 4 : 0) | (resolvedChromaJBU ? 8 : 0)
+                | (resolvedBGRAHybridParity ? 16 : 0))
         let identityLow = recipe.lowSize == recipe.inputSize
         let windowAA = primaryUniforms.fitMax.z > 0
         let hdrMode: UInt32 =
@@ -1040,7 +1083,8 @@ final class PreviewImageRenderer {
             inlineAnchorChroma: inlineAnchorChromaOverride ?? HybridInterpolator.inlineAnchorChromaEnabled)
         let effectiveComposeFlags = HybridInterpolator.composeFeatureFlags(
             singleSideDetailDamp: singleSideDetailDampOverride ?? HybridInterpolator.singleSideDetailDampEnabled,
-            unverifiedCASDamp: unverifiedCASDampOverride ?? HybridInterpolator.unverifiedCASDampEnabled)
+            unverifiedCASDamp: unverifiedCASDampOverride ?? HybridInterpolator.unverifiedCASDampEnabled,
+            identityLowFix: resolvedIdentityLowFix)
         let hasSelectOverride =
             lowStaticPanGuardOverride != nil || fastPanRescue96Override != nil
             || inlineAnchorChromaOverride != nil
@@ -1060,7 +1104,7 @@ final class PreviewImageRenderer {
                 unverifiedCASDamp: (effectiveComposeFlags & 524288) != 0)
             : nil
         func makeHybridSpec(hasMotion: Bool) -> HybridSpecialization? {
-            guard !recipe.isBGRA else { return nil }
+            guard !recipe.isBGRA || resolvedBGRAHybridParity else { return nil }
             let sameMotionLowSize =
                 hasMotion && recipe.selectSize == recipe.lowSize && !identityLow && !windowAA && !effectiveExactPhase
             return HybridSpecialization(
@@ -1069,13 +1113,13 @@ final class PreviewImageRenderer {
                 hasRCAS: rcasStrength > 0.001,
                 hdrMode: hdrMode,
                 colorMode: colorMode,
-                hdr10Deband: hdr10Deband,
+                hdr10Deband: recipe.isBGRA ? false : hdr10Deband,
                 ditherEnabled: ditherScale > 0,
-                spatialMovingDetail: stabilizesSpatialDetail && hasMotion,
+                spatialMovingDetail: recipe.isBGRA ? false : (stabilizesSpatialDetail && hasMotion),
                 identityLow: identityLow,
                 vtBorderGuard: effectiveVTBorderGuard,
                 sameMotionLowSize: sameMotionLowSize,
-                chromaJBU: resolvedChromaJBU,
+                chromaJBU: recipe.isBGRA ? false : resolvedChromaJBU,
                 extended: extendedSpec)
         }
         let allowMotion =
@@ -1416,7 +1460,7 @@ final class PreviewImageRenderer {
     )? {
         let resolvedMotion = hasMotion
         let resolvedAnchorMap = !isBGRA && resolvedMotion && hasAnchorMap
-        let resolvedSpec = isBGRA ? nil : specialization
+        let resolvedSpec = (isBGRA && !resolvedBGRAHybridParity) ? nil : specialization
         let key = HybridPipelineKey(
             format: pixelFormat.rawValue, hasMotion: resolvedMotion, hasAnchorMap: resolvedAnchorMap, isBGRA: isBGRA,
             specialization: resolvedSpec)
@@ -1424,63 +1468,52 @@ final class PreviewImageRenderer {
         guard let renderLibrary,
             let vertex = renderLibrary.makeFunction(name: "previewVertex")
         else { return nil }
-        let fragment: any MTLFunction
-        if isBGRA {
-            let constants = MTLFunctionConstantValues()
-            var motion = resolvedMotion
-            var fwd = false
-            var sampleMid = false
-            constants.setConstantValue(&motion, type: .bool, index: 0)
-            constants.setConstantValue(&fwd, type: .bool, index: 1)
-            constants.setConstantValue(&sampleMid, type: .bool, index: 2)
-            fragment = try renderLibrary.makeFunction(name: "previewHybridBGRAFragment", constantValues: constants)
-        } else {
-            let constants = MTLFunctionConstantValues()
-            var motion = resolvedMotion
-            var fwd = false
-            var sampleMid = false
-            constants.setConstantValue(&motion, type: .bool, index: 0)
-            constants.setConstantValue(&fwd, type: .bool, index: 1)
-            constants.setConstantValue(&sampleMid, type: .bool, index: 2)
-            let s = resolvedSpec
-            Self.populatePreviewConstants(
-                constants,
-                useSpec: s != nil,
-                compare: s?.compare ?? false,
-                windowAA: s?.windowAA ?? false,
-                hasRCAS: s?.hasRCAS ?? false,
-                hdrMode: s?.hdrMode ?? 0,
-                colorMode: s?.colorMode ?? 0,
-                primaryIsNV12: true,
-                hdr10Deband: s?.hdr10Deband ?? false,
-                ditherEnabled: s?.ditherEnabled ?? false,
-                chromaJBU: s?.chromaJBU ?? false)
-            var cSpatial = s?.spatialMovingDetail ?? false
-            var cIdentityLow = s?.identityLow ?? false
-            var cVTBorderGuard = s?.vtBorderGuard ?? false
-            var cSameMotionLowSize = s?.sameMotionLowSize ?? false
-            var cHasAnchorMap = resolvedAnchorMap
-            constants.setConstantValue(&cSpatial, type: .bool, index: 18)
-            constants.setConstantValue(&cIdentityLow, type: .bool, index: 21)
-            constants.setConstantValue(&cVTBorderGuard, type: .bool, index: 26)
-            constants.setConstantValue(&cSameMotionLowSize, type: .bool, index: 27)
-            constants.setConstantValue(&cHasAnchorMap, type: .bool, index: 28)
-            var cUseExtSpec = s?.extended != nil
-            var cPreVTApplied = s?.extended?.preVTApplied ?? false
-            var cExactPhase = s?.extended?.exactPhase ?? false
-            var cHasCAS = s?.extended?.hasCAS ?? false
-            var cRCASHDRTextGuard = s?.extended?.rcasHDRTextGuard ?? false
-            var cSingleSideDetailDamp = s?.extended?.singleSideDetailDamp ?? false
-            var cUnverifiedCASDamp = s?.extended?.unverifiedCASDamp ?? false
-            constants.setConstantValue(&cUseExtSpec, type: .bool, index: 31)
-            constants.setConstantValue(&cPreVTApplied, type: .bool, index: 32)
-            constants.setConstantValue(&cExactPhase, type: .bool, index: 33)
-            constants.setConstantValue(&cHasCAS, type: .bool, index: 34)
-            constants.setConstantValue(&cRCASHDRTextGuard, type: .bool, index: 35)
-            constants.setConstantValue(&cSingleSideDetailDamp, type: .bool, index: 36)
-            constants.setConstantValue(&cUnverifiedCASDamp, type: .bool, index: 37)
-            fragment = try renderLibrary.makeFunction(name: "previewHybridFragment", constantValues: constants)
-        }
+        let constants = MTLFunctionConstantValues()
+        var motion = resolvedMotion
+        var fwd = false
+        var sampleMid = false
+        constants.setConstantValue(&motion, type: .bool, index: 0)
+        constants.setConstantValue(&fwd, type: .bool, index: 1)
+        constants.setConstantValue(&sampleMid, type: .bool, index: 2)
+        let s = resolvedSpec
+        Self.populatePreviewConstants(
+            constants,
+            useSpec: s != nil,
+            compare: s?.compare ?? false,
+            windowAA: s?.windowAA ?? false,
+            hasRCAS: s?.hasRCAS ?? false,
+            hdrMode: s?.hdrMode ?? 0,
+            colorMode: s?.colorMode ?? 0,
+            primaryIsNV12: !isBGRA,
+            hdr10Deband: s?.hdr10Deband ?? false,
+            ditherEnabled: s?.ditherEnabled ?? false,
+            chromaJBU: s?.chromaJBU ?? false)
+        var cSpatial = s?.spatialMovingDetail ?? false
+        var cIdentityLow = s?.identityLow ?? false
+        var cVTBorderGuard = s?.vtBorderGuard ?? false
+        var cSameMotionLowSize = s?.sameMotionLowSize ?? false
+        var cHasAnchorMap = resolvedAnchorMap
+        constants.setConstantValue(&cSpatial, type: .bool, index: 18)
+        constants.setConstantValue(&cIdentityLow, type: .bool, index: 21)
+        constants.setConstantValue(&cVTBorderGuard, type: .bool, index: 26)
+        constants.setConstantValue(&cSameMotionLowSize, type: .bool, index: 27)
+        constants.setConstantValue(&cHasAnchorMap, type: .bool, index: 28)
+        var cUseExtSpec = s?.extended != nil
+        var cPreVTApplied = s?.extended?.preVTApplied ?? false
+        var cExactPhase = s?.extended?.exactPhase ?? false
+        var cHasCAS = s?.extended?.hasCAS ?? false
+        var cRCASHDRTextGuard = s?.extended?.rcasHDRTextGuard ?? false
+        var cSingleSideDetailDamp = s?.extended?.singleSideDetailDamp ?? false
+        var cUnverifiedCASDamp = s?.extended?.unverifiedCASDamp ?? false
+        constants.setConstantValue(&cUseExtSpec, type: .bool, index: 31)
+        constants.setConstantValue(&cPreVTApplied, type: .bool, index: 32)
+        constants.setConstantValue(&cExactPhase, type: .bool, index: 33)
+        constants.setConstantValue(&cHasCAS, type: .bool, index: 34)
+        constants.setConstantValue(&cRCASHDRTextGuard, type: .bool, index: 35)
+        constants.setConstantValue(&cSingleSideDetailDamp, type: .bool, index: 36)
+        constants.setConstantValue(&cUnverifiedCASDamp, type: .bool, index: 37)
+        let fragmentName = isBGRA ? "previewHybridBGRAFragment" : "previewHybridFragment"
+        let fragment = try renderLibrary.makeFunction(name: fragmentName, constantValues: constants)
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = vertex
         descriptor.fragmentFunction = fragment

@@ -326,6 +326,11 @@ final class HybridInterpolator {
     /// default ON (`PLAYGLIDE_COMPUTE_FASTPATH=0` restores exact baseline kernels for single-binary ABBA).
     static let computeFastPathEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_COMPUTE_FASTPATH"] != "0"
+    /// Fixes `1080p 2×` (`identityLow`) `bilateralFlowRescue`, `exactPhaseActive`, JBU chroma, and chroma siting
+    /// offsets in `previewHybridFragment`, `merge`, and `mergeNV12Out`; dead-code-eliminated on 4K `hd1080`.
+    /// Default ON (`PLAYGLIDE_IDENTITY_LOW_FIX=0` restores exact legacy behavior for single-binary ABBA).
+    static let identityLowFixEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_IDENTITY_LOW_FIX"] != "0"
 
     static func selectMotionFeatureFlags(
         lowStaticPanGuard: Bool,
@@ -339,10 +344,12 @@ final class HybridInterpolator {
 
     static func composeFeatureFlags(
         singleSideDetailDamp: Bool,
-        unverifiedCASDamp: Bool
+        unverifiedCASDamp: Bool,
+        identityLowFix: Bool = false
     ) -> Int {
         (singleSideDetailDamp ? 262144 : 0)
             | (unverifiedCASDamp ? 524288 : 0)
+            | (identityLowFix ? 1_048_576 : 0)
     }
 
     static func resolvedForwardMotionSize(
@@ -499,7 +506,9 @@ final class HybridInterpolator {
     var singleSideDetailDampOverride: Bool?
     var unverifiedCASDampOverride: Bool?
     var computeFastPathOverride: Bool?
+    var identityLowFixOverride: Bool?
     var resolvedComputeFastPath: Bool { computeFastPathOverride ?? computeFastPathEnabled }
+    var resolvedIdentityLowFix: Bool { identityLowFixOverride ?? Self.identityLowFixEnabled }
     var effectiveSelectMotionFeatureFlags: Int {
         Self.selectMotionFeatureFlags(
             lowStaticPanGuard: lowStaticPanGuardOverride ?? Self.lowStaticPanGuardEnabled,
@@ -509,7 +518,8 @@ final class HybridInterpolator {
     var effectiveComposeFeatureFlags: Int {
         Self.composeFeatureFlags(
             singleSideDetailDamp: singleSideDetailDampOverride ?? Self.singleSideDetailDampEnabled,
-            unverifiedCASDamp: unverifiedCASDampOverride ?? Self.unverifiedCASDampEnabled)
+            unverifiedCASDamp: unverifiedCASDampOverride ?? Self.unverifiedCASDampEnabled,
+            identityLowFix: resolvedIdentityLowFix)
     }
     /// Lock-free-friendly rolling tracker for asynchronous `precomputeMotionDetail` GPU completion lag
     /// (`commit -> completedHandler`), feeding `LivePresentationController` without blocking the producer.
@@ -797,12 +807,14 @@ final class HybridInterpolator {
         windowMotionEstimation: Bool = windowMotionEstimationEnabled,
         highRefreshPacing: Bool = LivePresentationController.highRefreshPacingEnabled,
         fullResForwardMotion: Bool = fullResForwardMotionEnabled,
-        computeFastPath: Bool = HybridInterpolator.computeFastPathEnabled
+        computeFastPath: Bool = HybridInterpolator.computeFastPathEnabled,
+        identityLowFix: Bool? = nil
     ) throws {
         self.adaptiveScaleHDEnabled = adaptiveScaleHD
         self.windowMotionEstimationEnabled = windowMotionEstimation
         self.highRefreshPacingEnabled = highRefreshPacing
         self.computeFastPathEnabled = computeFastPath
+        self.identityLowFixOverride = identityLowFix
         let clampedMultiplier = (multiplier == 3 || multiplier == 4) ? multiplier : 2
         let motionEnabled = enablesMotionEstimation ?? detailMode.usesMotion
         let format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
