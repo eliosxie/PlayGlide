@@ -790,4 +790,71 @@ struct TimelineAndClockTests {
         #expect(on60.stats.activeScanoutDrains == 0)
         #expect(on60.drainSteps.isEmpty)
     }
+
+    @Test func dynamicEDRHeadroomAlignsPeakLuminanceAndTightensSDRHeadroom() {
+        // MPG321UX OLED (potEDR=4.555): stays at 500 nits / headroom 5.0 and ignores curEDR jitter.
+        let mpgA = PreviewContainerPolicy.containerState(
+            hdr10Input: true, displayEDRHeadroom: 2.28, immersive: true, referencePQ: false,
+            potentialEDRHeadroom: 4.555, dynamicEDRHeadroom: true)
+        let mpgB = PreviewContainerPolicy.containerState(
+            hdr10Input: true, displayEDRHeadroom: 3.10, immersive: true, referencePQ: false,
+            potentialEDRHeadroom: 4.555, dynamicEDRHeadroom: true)
+        #expect(mpgA == mpgB)
+        #expect(!PreviewLayerContainerState.needsLayerUpdate(from: mpgA, to: mpgB))
+        #expect(
+            PreviewContainerPolicy.resolvedEDRPeakLuminance(
+                hdr10Content: mpgA.hdr10Content, referencePQ: mpgA.referencePQ,
+                potentialHeadroomHalfSteps: mpgA.potentialHeadroomHalfSteps, dynamicEnabled: true) == 500.0)
+        #expect(
+            PreviewContainerPolicy.resolvedContentsHeadroom(
+                wantsEDR: true, hdr10Content: mpgA.hdr10Content, referencePQ: mpgA.referencePQ,
+                potentialHeadroomHalfSteps: mpgA.potentialHeadroomHalfSteps, dynamicEnabled: true) == 5.0)
+        #expect(!mpgA.linearEDR)  // preserves fullscreen .bgr10a2Unorm PQ 1-refresh scanout
+
+        // Peak-1000 OLED (10.0) and XDR (16.0) unlock 1000 nits / headroom 10.0 in .enhanced.
+        for pot in [10.0, 16.0] {
+            let s = PreviewContainerPolicy.containerState(
+                hdr10Input: true, displayEDRHeadroom: pot, immersive: true, referencePQ: false,
+                potentialEDRHeadroom: pot, dynamicEDRHeadroom: true)
+            #expect(
+                PreviewContainerPolicy.resolvedEDRPeakLuminance(
+                    hdr10Content: s.hdr10Content, referencePQ: s.referencePQ,
+                    potentialHeadroomHalfSteps: s.potentialHeadroomHalfSteps, dynamicEnabled: true) == 1000.0)
+            #expect(
+                PreviewContainerPolicy.resolvedContentsHeadroom(
+                    wantsEDR: true, hdr10Content: s.hdr10Content, referencePQ: s.referencePQ,
+                    potentialHeadroomHalfSteps: s.potentialHeadroomHalfSteps, dynamicEnabled: true) == 10.0)
+        }
+
+        // SDR-in-PQ/EDR tightens contentsHeadroom to 1.0 and peak luminance to 100 nits.
+        let sdrPQ = PreviewContainerPolicy.containerState(
+            hdr10Input: false, displayEDRHeadroom: 2.28, immersive: true, referencePQ: false,
+            potentialEDRHeadroom: 4.555, dynamicEDRHeadroom: true)
+        #expect(
+            PreviewContainerPolicy.resolvedEDRPeakLuminance(
+                hdr10Content: sdrPQ.hdr10Content, referencePQ: sdrPQ.referencePQ,
+                potentialHeadroomHalfSteps: sdrPQ.potentialHeadroomHalfSteps, dynamicEnabled: true) == 100.0)
+        #expect(
+            PreviewContainerPolicy.resolvedContentsHeadroom(
+                wantsEDR: true, hdr10Content: sdrPQ.hdr10Content, referencePQ: sdrPQ.referencePQ,
+                potentialHeadroomHalfSteps: sdrPQ.potentialHeadroomHalfSteps, dynamicEnabled: true) == 1.0)
+        #expect(PreviewLayerContainerState.needsLayerUpdate(from: mpgA, to: sdrPQ))
+
+        // Rollback switch OFF restores exact legacy 500/1000 nits and 5.0/10.0 headroom even for SDR-in-PQ.
+        let sdrLegacy = PreviewContainerPolicy.containerState(
+            hdr10Input: false, displayEDRHeadroom: 2.28, immersive: true, referencePQ: false,
+            potentialEDRHeadroom: 4.555, dynamicEDRHeadroom: false)
+        #expect(
+            PreviewContainerPolicy.resolvedEDRPeakLuminance(
+                hdr10Content: sdrLegacy.hdr10Content, referencePQ: sdrLegacy.referencePQ,
+                potentialHeadroomHalfSteps: sdrLegacy.potentialHeadroomHalfSteps, dynamicEnabled: false) == 500.0)
+        #expect(
+            PreviewContainerPolicy.resolvedContentsHeadroom(
+                wantsEDR: true, hdr10Content: sdrLegacy.hdr10Content, referencePQ: sdrLegacy.referencePQ,
+                potentialHeadroomHalfSteps: sdrLegacy.potentialHeadroomHalfSteps, dynamicEnabled: false) == 5.0)
+        #expect(
+            PreviewContainerPolicy.resolvedContentsHeadroom(
+                wantsEDR: true, hdr10Content: false, referencePQ: true,
+                potentialHeadroomHalfSteps: 0, dynamicEnabled: false) == 10.0)
+    }
 }

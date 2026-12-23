@@ -27,6 +27,45 @@ enum PreviewSurfaceSizing {
 
 enum PreviewContainerPolicy {
     static let defaultPreviewPixelFormat: MTLPixelFormat = .bgr10a2Unorm
+    /// Aligns `.enhanced` HDR10 peak luminance & `contentsHeadroom` to quantized display potential EDR
+    /// (`500..1000 nits`, locking `MPG321UX OLED` at `500 nits`) and tightens SDR-in-PQ/EDR headroom to `1.0`
+    /// (`PLAYGLIDE_DYNAMIC_EDR_HEADROOM=0` restores legacy `500 / 1000 nits` and `5.0 / 10.0` headroom).
+    static let dynamicEDRHeadroomEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_DYNAMIC_EDR_HEADROOM"] != "0"
+
+    static func quantizedHeadroomHalfSteps(_ potentialEDRHeadroom: CGFloat) -> Int {
+        guard potentialEDRHeadroom.isFinite, potentialEDRHeadroom > 1.0 else { return 0 }
+        return max(2, Int((potentialEDRHeadroom * 2.0).rounded()))
+    }
+
+    static func resolvedEDRPeakLuminance(
+        hdr10Content: Bool,
+        referencePQ: Bool,
+        potentialHeadroomHalfSteps: Int,
+        dynamicEnabled: Bool = dynamicEDRHeadroomEnabled
+    ) -> Float {
+        guard dynamicEnabled else { return referencePQ ? 1000.0 : 500.0 }
+        guard hdr10Content else { return 100.0 }
+        if referencePQ { return 1000.0 }
+        let candidate = Float(potentialHeadroomHalfSteps) * 50.0
+        return min(1000.0, max(500.0, candidate))
+    }
+
+    static func resolvedContentsHeadroom(
+        wantsEDR: Bool,
+        hdr10Content: Bool,
+        referencePQ: Bool,
+        potentialHeadroomHalfSteps: Int,
+        dynamicEnabled: Bool = dynamicEDRHeadroomEnabled
+    ) -> CGFloat {
+        guard wantsEDR else { return 0 }
+        guard dynamicEnabled else { return referencePQ ? 10.0 : 5.0 }
+        guard hdr10Content else { return 1.0 }
+        return CGFloat(
+            resolvedEDRPeakLuminance(
+                hdr10Content: true, referencePQ: referencePQ,
+                potentialHeadroomHalfSteps: potentialHeadroomHalfSteps, dynamicEnabled: true) / 100.0)
+    }
 
     static func prefersPQContainer(
         hdr10Input: Bool,
@@ -49,7 +88,9 @@ enum PreviewContainerPolicy {
         immersive: Bool,
         referencePQ: Bool,
         unifiedEnabled: Bool = true,
-        compositedFullscreen: Bool = false
+        compositedFullscreen: Bool = false,
+        potentialEDRHeadroom: CGFloat? = nil,
+        dynamicEDRHeadroom: Bool = dynamicEDRHeadroomEnabled
     ) -> PreviewLayerContainerState {
         let wantsEDR = prefersPQContainer(
             hdr10Input: hdr10Input, displayEDRHeadroom: displayEDRHeadroom, unifiedEnabled: unifiedEnabled)
@@ -57,7 +98,12 @@ enum PreviewContainerPolicy {
             return PreviewLayerContainerState(pqActive: false, linearEDR: false, referencePQ: referencePQ)
         }
         return PreviewLayerContainerState(
-            pqActive: true, linearEDR: !immersive || compositedFullscreen, referencePQ: referencePQ)
+            pqActive: true,
+            linearEDR: !immersive || compositedFullscreen,
+            referencePQ: referencePQ,
+            hdr10Content: dynamicEDRHeadroom ? hdr10Input : false,
+            potentialHeadroomHalfSteps: dynamicEDRHeadroom
+                ? quantizedHeadroomHalfSteps(potentialEDRHeadroom ?? displayEDRHeadroom) : 0)
     }
 }
 
@@ -292,11 +338,17 @@ struct PreviewLayerContainerState: Sendable, Equatable {
     var pqActive = false
     var linearEDR = false
     var referencePQ = PreviewImageRenderer.hdr10ReferencePQEnabled
+    var hdr10Content = false
+    var potentialHeadroomHalfSteps = 0
 
     static func needsLayerUpdate(from current: Self, to target: Self) -> Bool {
-        current.pqActive != target.pqActive
+        let targetWantsEDR = target.pqActive || target.linearEDR
+        return current.pqActive != target.pqActive
             || current.linearEDR != target.linearEDR
             || (target.pqActive && current.referencePQ != target.referencePQ)
+            || (targetWantsEDR
+                && (current.hdr10Content != target.hdr10Content
+                    || current.potentialHeadroomHalfSteps != target.potentialHeadroomHalfSteps))
     }
 }
 
@@ -320,7 +372,8 @@ final class PreviewLayerContainerController: Sendable {
 
     @MainActor
     func applyOnMainThread(
-        _ target: PreviewLayerContainerState, to layer: CAMetalLayer, authoritative: Bool = true
+        _ target: PreviewLayerContainerState, to layer: CAMetalLayer, authoritative: Bool = true,
+        dynamicEDRHeadroom: Bool = PreviewContainerPolicy.dynamicEDRHeadroomEnabled
     ) {
         let resolvedTarget = state.withLock { state -> PreviewLayerContainerState? in
             // Authoritative main-thread UI/view switches (e.g. fullscreen toggle) override any stale
@@ -340,17 +393,27 @@ final class PreviewLayerContainerController: Sendable {
             layer.pixelFormat = targetPixelFormat
         }
         let wantsEDR = desired.pqActive || desired.linearEDR
+        let peakLuminance = PreviewContainerPolicy.resolvedEDRPeakLuminance(
+            hdr10Content: desired.hdr10Content, referencePQ: desired.referencePQ,
+            potentialHeadroomHalfSteps: desired.potentialHeadroomHalfSteps,
+            dynamicEnabled: dynamicEDRHeadroom)
         layer.wantsExtendedDynamicRangeContent = wantsEDR
         if #available(macOS 26.0, *) {
             layer.preferredDynamicRange = wantsEDR ? .high : .standard
-            layer.contentsHeadroom = wantsEDR ? (desired.referencePQ ? 10.0 : 5.0) : 0
+            layer.contentsHeadroom = PreviewContainerPolicy.resolvedContentsHeadroom(
+                wantsEDR: wantsEDR, hdr10Content: desired.hdr10Content,
+                referencePQ: desired.referencePQ,
+                potentialHeadroomHalfSteps: desired.potentialHeadroomHalfSteps,
+                dynamicEnabled: dynamicEDRHeadroom)
         }
         if desired.linearEDR {
             layer.colorspace = PixelConverter.extendedLinearITUR2020
-            layer.edrMetadata = MetalPreviewView.makeHDR10EDRMetadata(referencePQ: desired.referencePQ)
+            layer.edrMetadata = MetalPreviewView.makeHDR10EDRMetadata(
+                referencePQ: desired.referencePQ, maxLuminance: peakLuminance)
         } else if desired.pqActive {
             layer.colorspace = PixelConverter.itur2100PQ
-            layer.edrMetadata = MetalPreviewView.makeHDR10EDRMetadata(referencePQ: desired.referencePQ)
+            layer.edrMetadata = MetalPreviewView.makeHDR10EDRMetadata(
+                referencePQ: desired.referencePQ, maxLuminance: peakLuminance)
         } else {
             layer.colorspace = PixelConverter.sRGB
             layer.edrMetadata = nil

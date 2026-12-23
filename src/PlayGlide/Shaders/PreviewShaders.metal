@@ -43,6 +43,8 @@ constant bool previewSpecPreVTApplied [[function_constant(32)]];
 constant bool previewSpecExactPhase [[function_constant(33)]];
 constant bool previewSpecHasCAS [[function_constant(34)]];
 constant bool previewSpecRCASHDRTextGuard [[function_constant(35)]];
+constant bool previewSpecTPDFDither [[function_constant(36)]];
+constant bool previewSpecSmoothEnhancedHDR [[function_constant(37)]];
 constant bool previewChromaticRescueActive = previewSampleMid &&
     (is_function_constant_defined(previewChromaticRescue) ? previewChromaticRescue : false);
 struct PreviewVertex {
@@ -60,15 +62,18 @@ vertex PreviewVertex previewVertex(uint vid [[vertex_id]]) {
     out.position = float4(positions[vid], 0.0f, 1.0f);
     return out;
 }
-static inline half3 rec709ToSRGB(half3 value) {
-    float3 v = clamp(float3(value), 0.0f, 1.0f);
+static inline float3 rec709ToSRGBF32(float3 value) {
+    float3 v = clamp(value, 0.0f, 1.0f);
     // Match macOS CGColorSpace.itur_709 (BT.1886 gamma 2.4) -> sRGB to <= 1/255 across 0..255.
     float3 low = 12.92f * powr(v, 2.4f);
     float3 high = fma(1.055f, v, -0.055f);
-    return half3(saturate(select(high, low, v <= 0.0906066f)));
+    return saturate(select(high, low, v <= 0.0906066f));
 }
-static inline half3 encodeSDRToBT2020PQ(half3 rgb, bool fromRec709) {
-    float3 v = clamp(float3(rgb), 0.0f, 1.0f);
+static inline half3 rec709ToSRGB(half3 value) {
+    return half3(rec709ToSRGBF32(float3(value)));
+}
+static inline float3 encodeSDRToBT2020PQF32(float3 rgb, bool fromRec709) {
+    float3 v = clamp(rgb, 0.0f, 1.0f);
     float3 lin709;
     if (fromRec709) {
         lin709 = powr(v, float3(2.4f));
@@ -90,10 +95,13 @@ static inline half3 encodeSDRToBT2020PQ(half3 rgb, bool fromRec709) {
     constexpr float c3 = 18.6875f;
     float3 ym1 = powr(y, float3(m1));
     float3 pq = powr((c1 + c2 * ym1) / (1.0f + c3 * ym1), float3(m2));
-    return half3(saturate(select(pq, float3(0.0f), y <= 0.0f)));
+    return saturate(select(pq, float3(0.0f), y <= 0.0f));
 }
-static inline half3 decodeBT2020PQToSRGB(half3 pqRGB) {
-    float3 v = clamp(float3(pqRGB), 0.0f, 1.0f);
+static inline half3 encodeSDRToBT2020PQ(half3 rgb, bool fromRec709) {
+    return half3(encodeSDRToBT2020PQF32(float3(rgb), fromRec709));
+}
+static inline float3 decodeBT2020PQToSRGBF32(float3 pqRGB) {
+    float3 v = clamp(pqRGB, 0.0f, 1.0f);
     constexpr float invM1 = 1.0f / 0.1593017578125f;
     constexpr float invM2 = 1.0f / 78.84375f;
     constexpr float c1 = 0.8359375f;
@@ -116,10 +124,13 @@ static inline half3 decodeBT2020PQToSRGB(half3 pqRGB) {
         dot(lin2020, float3(-0.0181508f, -0.1005789f, 1.1187297f))));
     float3 low = lin709 * 12.92f;
     float3 high = fma(1.055f, powr(lin709, float3(1.0f / 2.4f)), -0.055f);
-    return half3(saturate(select(high, low, lin709 <= 0.0031308f)));
+    return saturate(select(high, low, lin709 <= 0.0031308f));
 }
-static inline half3 encodeSDRToLinearBT2020(half3 rgb, bool fromRec709) {
-    float3 v = clamp(float3(rgb), 0.0f, 1.0f);
+static inline half3 decodeBT2020PQToSRGB(half3 pqRGB) {
+    return half3(decodeBT2020PQToSRGBF32(float3(pqRGB)));
+}
+static inline float3 encodeSDRToLinearBT2020F32(float3 rgb, bool fromRec709) {
+    float3 v = clamp(rgb, 0.0f, 1.0f);
     float3 lin709;
     if (fromRec709) {
         lin709 = powr(v, float3(2.4f));
@@ -133,10 +144,13 @@ static inline half3 encodeSDRToLinearBT2020(half3 rgb, bool fromRec709) {
         dot(lin709, float3(0.6274039f, 0.3292830f, 0.0433131f)),
         dot(lin709, float3(0.0690973f, 0.9195404f, 0.0113623f)),
         dot(lin709, float3(0.0163914f, 0.0880133f, 0.8955953f)));
-    return half3(max(lin2020, 0.0f));
+    return max(lin2020, 0.0f);
 }
-static inline half3 decodeBT2020PQToLinear100(half3 pqRGB) {
-    float3 v = clamp(float3(pqRGB), 0.0f, 1.0f);
+static inline half3 encodeSDRToLinearBT2020(half3 rgb, bool fromRec709) {
+    return half3(encodeSDRToLinearBT2020F32(float3(rgb), fromRec709));
+}
+static inline float3 decodeBT2020PQToLinear100F32(float3 pqRGB) {
+    float3 v = clamp(pqRGB, 0.0f, 1.0f);
     constexpr float invM1 = 1.0f / 0.1593017578125f;
     constexpr float invM2 = 1.0f / 78.84375f;
     constexpr float c1 = 0.8359375f;
@@ -146,34 +160,79 @@ static inline half3 decodeBT2020PQToLinear100(half3 pqRGB) {
     float3 num = max(p - c1, 0.0f);
     float3 den = max(c2 - c3 * p, 1e-6f);
     // ST.2084 EOTF normalized to CAEDRMetadata opticalOutputScale = 100 nits (1.0 = 100 nits, 10.0 = 1000 nits).
-    return half3(min(powr(num / den, float3(invM1)) * 100.0f, float3(100.0f)));
+    return min(powr(num / den, float3(invM1)) * 100.0f, float3(100.0f));
 }
-static inline half3 finalizePreviewColor(half3 rgb, float colorMode) {
+static inline half3 decodeBT2020PQToLinear100(half3 pqRGB) {
+    return half3(decodeBT2020PQToLinear100F32(float3(pqRGB)));
+}
+static inline float3 finalizePreviewColorF32(float3 rgb, float colorMode) {
     if (colorMode > 6.5f) {
-        return encodeSDRToLinearBT2020(rgb, true);
+        return encodeSDRToLinearBT2020F32(rgb, true);
     }
     if (colorMode > 5.5f) {
-        return encodeSDRToLinearBT2020(rgb, false);
+        return encodeSDRToLinearBT2020F32(rgb, false);
     }
     if (colorMode > 4.5f) {
-        return decodeBT2020PQToLinear100(rgb);
+        return decodeBT2020PQToLinear100F32(rgb);
     }
     if (colorMode > 3.5f) {
-        return decodeBT2020PQToSRGB(rgb);
+        return decodeBT2020PQToSRGBF32(rgb);
     }
     if (colorMode > 2.5f) {
-        return encodeSDRToBT2020PQ(rgb, true);
+        return encodeSDRToBT2020PQF32(rgb, true);
     }
     if (colorMode > 1.5f) {
-        return encodeSDRToBT2020PQ(rgb, false);
+        return encodeSDRToBT2020PQF32(rgb, false);
     }
     if (colorMode > 0.5f) {
-        return rec709ToSRGB(rgb);
+        return rec709ToSRGBF32(rgb);
     }
     return rgb;
 }
+static inline half3 finalizePreviewColor(half3 rgb, float colorMode) {
+    return half3(finalizePreviewColorF32(float3(rgb), colorMode));
+}
 static inline half3 decodeYCbCr(half y, half2 cbcr, uint hdrMode) {
     return decodeLowYCbCr(y, cbcr, hdrMode);
+}
+// FP32 output decode preserving exact switch orthogonality: when smoothEnhanced is false,
+// enhanced HDR10 delegates to decodeLowYCbCr so PLAYGLIDE_TPDF_DITHER never shifts tone curves.
+// When smoothEnhanced is true, applies C2 quartic dark-toe (K=0.12, s0=0.25, max slope 1.1875,
+// Y16=0) + C1 smoothstep cBoost + exact BT.2100-2 NCL + FP32 powr(1.10f) eliminating FP16 double-steps.
+static inline float3 decodeOutputYCbCrF32(half y, half2 rawChroma, uint hdrMode, bool smoothEnhanced) {
+    constexpr float chromaZero = float(half(128.0 / 255.0));
+    constexpr float chromaScale = 255.0f / 224.0f;
+    if (hdrMode == 3u) {
+        float yClamped = saturate(float(y));
+        float2 c = (float2(rawChroma) - chromaZero) * chromaScale;
+        return saturate(float3(
+            fma(1.4746f, c.y, yClamped),
+            fma(-0.5713531f, c.y, fma(-0.1645531f, c.x, yClamped)),
+            fma(1.8814f, c.x, yClamped)));
+    }
+    if (hdrMode >= 1u) {
+        if (smoothEnhanced) {
+            float yPos = max(0.0f, float(y));
+            float u = saturate(yPos * (1.0f / 0.12f));
+            float om = 1.0f - u;
+            float yAnchored = yPos * (1.0f - 0.75f * om * om * om);
+            float2 c = (float2(rawChroma) - chromaZero) * chromaScale;
+            float2 cBoost = c * mix(0.75f, 1.12f, smoothstep(0.0f, 1.0f, u));
+            float3 rgb = saturate(float3(
+                fma(1.4746f, cBoost.y, yAnchored),
+                fma(-0.5713531f, cBoost.y, fma(-0.1645531f, cBoost.x, yAnchored)),
+                fma(1.8814f, cBoost.x, yAnchored)));
+            return saturate(powr(rgb, float3(1.10f)));
+        }
+        half2 cbcr = fma(rawChroma, half(255.0 / 224.0), half(-128.0 / 224.0));
+        return float3(decodeLowYCbCr(y, cbcr, hdrMode));
+    }
+    float yf = float(y);
+    float2 c = (float2(rawChroma) - chromaZero) * chromaScale;
+    return saturate(float3(
+        fma(1.5748f, c.y, yf),
+        fma(-0.468124f, c.y, fma(-0.187324f, c.x, yf)),
+        fma(1.8556f, c.x, yf)));
 }
 // Gradient-preserving 2-tap symmetric integer-offset luma debanding for 8-bit UVC HDR10 PQ inputs.
 // Uses two L1-coherent nearest texel taps (zero bilinear edge bleed, zero trig, branchless ALU) so
@@ -374,6 +433,119 @@ static inline half triangularDither(float2 px) {
     float n1 = fract(52.9829189f * fract(dot(px + float2(17.0f, 31.0f), float2(0.06711056f, 0.00583715f))));
     return half((n0 - n1) * 0.5f);
 }
+// Single-IGN Vlachos/Jimenez inverse-CDF 2-LSB TPDF (Lipshitz et al., JAES 1992 Theorem 1):
+// avoids phase-locking of offset IGN taps, achieving ~0.0005 LSB bias and constant 0.25 LSB^2 variance.
+static inline float triangularDitherTPDF(float2 px) {
+    float u = fract(52.9829189f * fract(dot(px, float2(0.06711056f, 0.00583715f))));
+    float r = fma(2.0f, u, -1.0f);
+    return copysign(1.0f - sqrt(max(0.0f, 1.0f - abs(r))), r);
+}
+static inline float3 applyPreviewDitherF32(float3 rgb, float2 px, float scale) {
+    float d = triangularDitherTPDF(px) * scale;
+    return select(rgb, saturate(rgb + float3(d)), (rgb > 0.0f) & (rgb < 1.0f));
+}
+static inline float4 finalizePreviewOutput(
+    half3 colorH, float colorMode, float2 px, float ditherScale, bool ditherActive,
+    bool useTPDFDither, bool smoothEnhancedHDR
+) {
+    if (useTPDFDither || smoothEnhancedHDR) {
+        float3 rgb = finalizePreviewColorF32(float3(colorH), colorMode);
+        if (ditherActive && ditherScale > 0.0f) {
+            rgb = useTPDFDither
+                ? applyPreviewDitherF32(rgb, px, ditherScale)
+                : saturate(rgb + float3(float(triangularDither(px)) * ditherScale));
+        }
+        return float4(rgb, 1.0f);
+    }
+    half3 rgb = finalizePreviewColor(colorH, colorMode);
+    if (ditherActive && ditherScale > 0.0f) {
+        rgb = saturate(rgb + half3(triangularDither(px) * half(ditherScale)));
+    }
+    return float4(float3(rgb), 1.0f);
+}
+static inline float4 finalizePreviewOutputF32(
+    float3 colorF, float colorMode, float2 px, float ditherScale, bool ditherActive,
+    bool useTPDFDither
+) {
+    float3 rgb = finalizePreviewColorF32(colorF, colorMode);
+    if (ditherActive && ditherScale > 0.0f) {
+        rgb = useTPDFDither
+            ? applyPreviewDitherF32(rgb, px, ditherScale)
+            : saturate(rgb + float3(float(triangularDither(px)) * ditherScale));
+    }
+    return float4(rgb, 1.0f);
+}
+static inline float4 finalizeNV12PreviewOutput(
+    half y, half2 rawChroma, uint hdrMode, float colorMode, float2 px, float ditherScale,
+    bool ditherActive, bool useTPDFDither, bool smoothEnhancedHDR
+) {
+    if (useTPDFDither || smoothEnhancedHDR) {
+        float3 decoded = decodeOutputYCbCrF32(y, rawChroma, hdrMode, smoothEnhancedHDR);
+        return finalizePreviewOutputF32(decoded, colorMode, px, ditherScale, ditherActive, useTPDFDither);
+    }
+    half2 cbcr = fma(rawChroma, half(255.0 / 224.0), half(-128.0 / 224.0));
+    half3 rgb = finalizePreviewColor(decodeYCbCr(y, cbcr, hdrMode), colorMode);
+    if (ditherActive && ditherScale > 0.0f) {
+        rgb = saturate(rgb + half3(triangularDither(px) * half(ditherScale)));
+    }
+    return float4(float3(rgb), 1.0f);
+}
+static inline float3 sampleSourcePreFinalizeF32(
+    texture2d<half, access::sample> primaryTex,
+    texture2d<half, access::sample> chromaTex,
+    SourceUniforms src,
+    float2 px,
+    bool hdr10Deband,
+    bool chromaJBU,
+    bool smoothEnhancedHDR,
+    bool useSpec = false,
+    bool specWindowAA = false,
+    bool specIsNV12 = false,
+    uint specHDRMode = 0u
+) {
+    if (px.x < src.fitRect.x || px.x >= src.fitMax.x || px.y < src.fitRect.y || px.y >= src.fitMax.y) {
+        return float3(0.0f);
+    }
+    float2 normalized = (px - src.fitRect.xy) * src.fitRect.zw;
+    float2 uv = clamp(fma(normalized, src.uvRect.zw, src.uvRect.xy), src.clampRect.xy, src.clampRect.zw);
+    uint hdrMode = useSpec ? specHDRMode : (src.flags.x > 1.5f ? uint(src.flags.x - 0.5f) : 0u);
+    bool downscaleAA = useSpec ? specWindowAA : (src.fitMax.z > 0.0f);
+    bool isNV12 = useSpec ? specIsNV12 : (src.flags.x > 0.5f);
+    if (downscaleAA) {
+        float2 d = src.fitMax.zw;
+        float2 uv0 = clamp(uv + float2(-d.x, -d.y), src.clampRect.xy, src.clampRect.zw);
+        float2 uv1 = clamp(uv + float2( d.x, -d.y), src.clampRect.xy, src.clampRect.zw);
+        float2 uv2 = clamp(uv + float2(-d.x,  d.y), src.clampRect.xy, src.clampRect.zw);
+        float2 uv3 = clamp(uv + float2( d.x,  d.y), src.clampRect.xy, src.clampRect.zw);
+        if (isNV12) {
+            half luma = (primaryTex.sample(previewSampler, uv0).r
+                       + primaryTex.sample(previewSampler, uv1).r
+                       + primaryTex.sample(previewSampler, uv2).r
+                       + primaryTex.sample(previewSampler, uv3).r) * half(0.25);
+            half2 chroma = (chromaTex.sample(previewSampler, uv0 + src.flags.zw).rg
+                          + chromaTex.sample(previewSampler, uv1 + src.flags.zw).rg
+                          + chromaTex.sample(previewSampler, uv2 + src.flags.zw).rg
+                          + chromaTex.sample(previewSampler, uv3 + src.flags.zw).rg) * half(0.25);
+            half y = fma(luma, half(255.0 / 219.0), half(-16.0 / 219.0));
+            return decodeOutputYCbCrF32(y, chroma, hdrMode, smoothEnhancedHDR);
+        }
+        return float3((primaryTex.sample(previewSampler, uv0).rgb
+                     + primaryTex.sample(previewSampler, uv1).rgb
+                     + primaryTex.sample(previewSampler, uv2).rgb
+                     + primaryTex.sample(previewSampler, uv3).rgb) * half(0.25));
+    } else if (isNV12) {
+        half rawY = primaryTex.sample(previewSampler, uv).r;
+        half2 chroma = chromaJBU
+            ? sampleChromaJBU(primaryTex, chromaTex, uv, src.flags.zw, src.clampRect, rawY)
+            : chromaTex.sample(previewSampler, uv + src.flags.zw).rg;
+        if (hdr10Deband && hdrMode >= 1u) {
+            rawY = debandHDR10Luma(primaryTex, uv, px, src.clampRect, rawY);
+        }
+        half y = fma(rawY, half(255.0 / 219.0), half(-16.0 / 219.0));
+        return decodeOutputYCbCrF32(y, chroma, hdrMode, smoothEnhancedHDR);
+    }
+    return float3(primaryTex.sample(previewSampler, uv).rgb);
+}
 // 5-tap overshoot-clamped RCAS with high-contrast static-text guard (zero ringing, zero white halos).
 static inline half previewRCASLuma(half3 rgb, bool bt2020) {
     return bt2020 ? dot(rgb, half3(0.2627, 0.6780, 0.0593))
@@ -444,7 +616,34 @@ static inline half3 sampleNV12ChromaJBUWithLumaRCAS(
     half2 cbcr = fma(chroma, half(255.0 / 224.0), half(-128.0 / 224.0));
     return decodeYCbCr(y, cbcr, hdrMode);
 }
-fragment half4 previewFragment(
+static inline float3 sampleNV12ChromaJBUWithLumaRCASF32(
+    texture2d<half, access::sample> primaryTex,
+    texture2d<half, access::sample> chromaTex,
+    SourceUniforms src,
+    float2 px,
+    half rcasStrength,
+    bool hdr10Deband,
+    bool rcasHDRTextGuard,
+    uint hdrMode,
+    bool smoothEnhancedHDR
+) {
+    float2 normalized = (px - src.fitRect.xy) * src.fitRect.zw;
+    float2 uv = clamp(fma(normalized, src.uvRect.zw, src.uvRect.xy), src.clampRect.xy, src.clampRect.zw);
+    float2 pxUVStep = src.fitRect.zw * src.uvRect.zw;
+    half rawY = primaryTex.sample(previewSampler, uv).r;
+    half2 chroma = sampleChromaJBU(primaryTex, chromaTex, uv, src.flags.zw, src.clampRect, rawY);
+    half yDeb = (hdr10Deband && hdrMode >= 1u)
+        ? debandHDR10Luma(primaryTex, uv, px, src.clampRect, rawY)
+        : rawY;
+    half y = saturate(nv12Luma(yDeb));
+    half yN = saturate(nv12Luma(primaryTex.sample(previewSampler, clamp(uv + float2(0.0f, -pxUVStep.y), src.clampRect.xy, src.clampRect.zw)).r));
+    half yS = saturate(nv12Luma(primaryTex.sample(previewSampler, clamp(uv + float2(0.0f,  pxUVStep.y), src.clampRect.xy, src.clampRect.zw)).r));
+    half yE = saturate(nv12Luma(primaryTex.sample(previewSampler, clamp(uv + float2( pxUVStep.x, 0.0f), src.clampRect.xy, src.clampRect.zw)).r));
+    half yW = saturate(nv12Luma(primaryTex.sample(previewSampler, clamp(uv + float2(-pxUVStep.x, 0.0f), src.clampRect.xy, src.clampRect.zw)).r));
+    y = previewApplyLumaRCAS(y, yN, yS, yE, yW, rcasStrength, (hdrMode >= 1u) && rcasHDRTextGuard);
+    return decodeOutputYCbCrF32(y, chroma, hdrMode, smoothEnhancedHDR);
+}
+fragment float4 previewFragment(
     PreviewVertex in [[stage_in]],
     texture2d<half, access::sample> primaryTex [[texture(0)]],
     texture2d<half, access::sample> primaryChroma [[texture(1)]],
@@ -457,6 +656,8 @@ fragment half4 previewFragment(
     bool hdr10Deband = previewUseSpec ? previewSpecHDR10Deband : ((postFlags & 2u) != 0u);
     bool rcasHDRTextGuard = (postFlags & 4u) != 0u;
     bool chromaJBU = previewUseSpec ? previewSpecChromaJBU : ((postFlags & 8u) != 0u);
+    bool useTPDFDither = previewUseSpec ? previewSpecTPDFDither : ((postFlags & 32u) != 0u);
+    bool smoothEnhancedHDR = previewUseSpec ? previewSpecSmoothEnhancedHDR : ((postFlags & 64u) != 0u);
     bool useOriginal = (!previewUseSpec || previewSpecCompare) && uniforms.split.x > 0.5f && px.x < uniforms.split.y;
     SourceUniforms activeSrc = useOriginal ? uniforms.original : uniforms.primary;
     bool sampleSpec = previewUseSpec && !previewSpecCompare;
@@ -465,6 +666,53 @@ fragment half4 previewFragment(
     bool activeIsNV12 = sampleSpec ? previewSpecPrimaryIsNV12 : (activeSrc.flags.x > 0.5f);
     bool activeWindowAA = sampleSpec ? previewSpecWindowAA : (activeSrc.fitMax.z > 0.0f);
     uint activeHDRMode = sampleSpec ? previewSpecHDRMode : (activeSrc.flags.x > 1.5f ? uint(activeSrc.flags.x - 0.5f) : 0u);
+    float colorMode = sampleSpec ? float(previewSpecColorMode) : activeSrc.flags.y;
+    bool ditherActive = !previewUseSpec || previewSpecDitherEnabled;
+    if (useTPDFDither || smoothEnhancedHDR) {
+        float3 rgbF;
+        if ((!previewUseSpec || previewSpecHasRCAS) && uniforms.post.x > 0.001f && chromaJBU
+            && inBounds && activeIsNV12 && !activeWindowAA) {
+            rgbF = useOriginal
+                ? sampleNV12ChromaJBUWithLumaRCASF32(
+                    originalTex, originalChroma, activeSrc, px, half(uniforms.post.x),
+                    hdr10Deband, rcasHDRTextGuard, activeHDRMode, smoothEnhancedHDR)
+                : sampleNV12ChromaJBUWithLumaRCASF32(
+                    primaryTex, primaryChroma, activeSrc, px, half(uniforms.post.x),
+                    hdr10Deband, rcasHDRTextGuard, activeHDRMode, smoothEnhancedHDR);
+        } else {
+            rgbF = useOriginal
+                ? sampleSourcePreFinalizeF32(
+                    originalTex, originalChroma, activeSrc, px, hdr10Deband, chromaJBU, smoothEnhancedHDR)
+                : sampleSourcePreFinalizeF32(
+                    primaryTex, primaryChroma, activeSrc, px, hdr10Deband, chromaJBU, smoothEnhancedHDR,
+                    sampleSpec, previewSpecWindowAA, previewSpecPrimaryIsNV12, previewSpecHDRMode);
+            if ((!previewUseSpec || previewSpecHasRCAS) && uniforms.post.x > 0.001f && inBounds) {
+                half3 n = half3(useOriginal
+                    ? sampleSourcePreFinalizeF32(originalTex, originalChroma, activeSrc, px + float2(0.0f, -1.0f), false, chromaJBU, smoothEnhancedHDR)
+                    : sampleSourcePreFinalizeF32(
+                        primaryTex, primaryChroma, activeSrc, px + float2(0.0f, -1.0f), false, chromaJBU, smoothEnhancedHDR,
+                        sampleSpec, previewSpecWindowAA, previewSpecPrimaryIsNV12, previewSpecHDRMode));
+                half3 s = half3(useOriginal
+                    ? sampleSourcePreFinalizeF32(originalTex, originalChroma, activeSrc, px + float2(0.0f, 1.0f), false, chromaJBU, smoothEnhancedHDR)
+                    : sampleSourcePreFinalizeF32(
+                        primaryTex, primaryChroma, activeSrc, px + float2(0.0f, 1.0f), false, chromaJBU, smoothEnhancedHDR,
+                        sampleSpec, previewSpecWindowAA, previewSpecPrimaryIsNV12, previewSpecHDRMode));
+                half3 e = half3(useOriginal
+                    ? sampleSourcePreFinalizeF32(originalTex, originalChroma, activeSrc, px + float2(1.0f, 0.0f), false, chromaJBU, smoothEnhancedHDR)
+                    : sampleSourcePreFinalizeF32(
+                        primaryTex, primaryChroma, activeSrc, px + float2(1.0f, 0.0f), false, chromaJBU, smoothEnhancedHDR,
+                        sampleSpec, previewSpecWindowAA, previewSpecPrimaryIsNV12, previewSpecHDRMode));
+                half3 w = half3(useOriginal
+                    ? sampleSourcePreFinalizeF32(originalTex, originalChroma, activeSrc, px + float2(-1.0f, 0.0f), false, chromaJBU, smoothEnhancedHDR)
+                    : sampleSourcePreFinalizeF32(
+                        primaryTex, primaryChroma, activeSrc, px + float2(-1.0f, 0.0f), false, chromaJBU, smoothEnhancedHDR,
+                        sampleSpec, previewSpecWindowAA, previewSpecPrimaryIsNV12, previewSpecHDRMode));
+                bool bt2020 = activeSrc.flags.x > 1.5f || activeSrc.flags.x < -0.5f;
+                rgbF = float3(previewApplyRCAS(half3(rgbF), n, s, e, w, half(uniforms.post.x), bt2020, rcasHDRTextGuard));
+            }
+        }
+        return finalizePreviewOutputF32(rgbF, colorMode, px, uniforms.split.z, ditherActive, useTPDFDither);
+    }
     half3 rgb;
     if ((!previewUseSpec || previewSpecHasRCAS) && uniforms.post.x > 0.001f && chromaJBU
         && inBounds && activeIsNV12 && !activeWindowAA) {
@@ -506,11 +754,11 @@ fragment half4 previewFragment(
             rgb = previewApplyRCAS(rgb, n, s, e, w, half(uniforms.post.x), bt2020, rcasHDRTextGuard);
         }
     }
-    rgb = finalizePreviewColor(rgb, sampleSpec ? float(previewSpecColorMode) : activeSrc.flags.y);
-    if ((!previewUseSpec || previewSpecDitherEnabled) && uniforms.split.z > 0.0f) {
+    rgb = finalizePreviewColor(rgb, colorMode);
+    if (ditherActive && uniforms.split.z > 0.0f) {
         rgb = saturate(rgb + half3(triangularDither(px) * half(uniforms.split.z)));
     }
-    return half4(rgb, half(1.0));
+    return float4(float3(rgb), 1.0f);
 }
 static inline void sampleStaticPlane(
     texture2d<half, access::sample> lumaTex,
@@ -690,7 +938,7 @@ static inline half previewVTVerticalBorderGuard(
     }
     return corruptW;
 }
-fragment half4 previewHybridFragment(
+fragment float4 previewHybridFragment(
     PreviewVertex in [[stage_in]],
     texture2d<half, access::sample> aTex [[texture(0)]],
     texture2d<half, access::sample> aChroma [[texture(1)]],
@@ -709,14 +957,39 @@ fragment half4 previewHybridFragment(
     float2 px = in.position.xy;
     SourceUniforms src = u.primary;
     if (px.x < src.fitRect.x || px.x >= src.fitMax.x || px.y < src.fitRect.y || px.y >= src.fitMax.y) {
-        return half4(half3(0.0h), half(1.0));
+        return float4(0.0f, 0.0f, 0.0f, 1.0f);
     }
     uint postFlags = uint(u.post.y + 0.5f);
     bool extSpec = previewUseSpec && previewUseExtSpec;
     bool hdr10Deband = previewUseSpec ? previewSpecHDR10Deband : ((postFlags & 2u) != 0u);
     bool rcasHDRTextGuard = extSpec ? previewSpecRCASHDRTextGuard : ((postFlags & 4u) != 0u);
     bool chromaJBU = previewUseSpec ? previewSpecChromaJBU : ((postFlags & 8u) != 0u);
+    bool useTPDFDither = previewUseSpec ? previewSpecTPDFDither : ((postFlags & 32u) != 0u);
+    bool smoothEnhancedHDR = previewUseSpec ? previewSpecSmoothEnhancedHDR : ((postFlags & 64u) != 0u);
+    bool ditherActive = !previewUseSpec || previewSpecDitherEnabled;
     if ((!previewUseSpec || previewSpecCompare) && u.split.x > 0.5f && px.x < u.split.y) {
+        float cmpColorMode = previewUseSpec ? float(previewSpecColorMode) : src.flags.y;
+        if (useTPDFDither || smoothEnhancedHDR) {
+            float3 origF;
+            if ((!previewUseSpec || previewSpecHasRCAS) && u.post.x > 0.001f
+                && chromaJBU && src.flags.x > 0.5f && src.fitMax.z <= 0.0f) {
+                uint splitHDRMode = src.flags.x > 1.5f ? uint(src.flags.x - 0.5f) : 0u;
+                origF = sampleNV12ChromaJBUWithLumaRCASF32(
+                    aTex, aChroma, src, px, half(u.post.x), hdr10Deband, rcasHDRTextGuard, splitHDRMode,
+                    smoothEnhancedHDR);
+            } else {
+                origF = sampleSourcePreFinalizeF32(aTex, aChroma, src, px, hdr10Deband, chromaJBU, smoothEnhancedHDR);
+                if ((!previewUseSpec || previewSpecHasRCAS) && u.post.x > 0.001f) {
+                    half3 n = half3(sampleSourcePreFinalizeF32(aTex, aChroma, src, px + float2(0.0f, -1.0f), false, chromaJBU, smoothEnhancedHDR));
+                    half3 s = half3(sampleSourcePreFinalizeF32(aTex, aChroma, src, px + float2(0.0f, 1.0f), false, chromaJBU, smoothEnhancedHDR));
+                    half3 e = half3(sampleSourcePreFinalizeF32(aTex, aChroma, src, px + float2(1.0f, 0.0f), false, chromaJBU, smoothEnhancedHDR));
+                    half3 w = half3(sampleSourcePreFinalizeF32(aTex, aChroma, src, px + float2(-1.0f, 0.0f), false, chromaJBU, smoothEnhancedHDR));
+                    origF = float3(previewApplyRCAS(
+                        half3(origF), n, s, e, w, half(u.post.x), src.flags.x > 1.5f || src.flags.x < -0.5f, rcasHDRTextGuard));
+                }
+            }
+            return finalizePreviewOutputF32(origF, cmpColorMode, px, u.split.z, ditherActive, useTPDFDither);
+        }
         half3 orig;
         if ((!previewUseSpec || previewSpecHasRCAS) && u.post.x > 0.001f
             && chromaJBU && src.flags.x > 0.5f && src.fitMax.z <= 0.0f) {
@@ -734,11 +1007,11 @@ fragment half4 previewHybridFragment(
                     orig, n, s, e, w, half(u.post.x), src.flags.x > 1.5f || src.flags.x < -0.5f, rcasHDRTextGuard);
             }
         }
-        orig = finalizePreviewColor(orig, previewUseSpec ? float(previewSpecColorMode) : src.flags.y);
-        if ((!previewUseSpec || previewSpecDitherEnabled) && u.split.z > 0.0f) {
+        orig = finalizePreviewColor(orig, cmpColorMode);
+        if (ditherActive && u.split.z > 0.0f) {
             orig = saturate(orig + half3(triangularDither(px) * half(u.split.z)));
         }
-        return half4(orig, half(1.0));
+        return float4(float3(orig), 1.0f);
     }
     float2 normalized = (px - src.fitRect.xy) * src.fitRect.zw;
     float2 uv = clamp(fma(normalized, src.uvRect.zw, src.uvRect.xy), src.clampRect.xy, src.clampRect.zw);
@@ -856,12 +1129,9 @@ fragment half4 previewHybridFragment(
                     tHalf)));
                 yStatic = previewApplyLumaRCAS(yStatic, yN, yS, yE, yW, rcasStrength, applyHDRTextGuard);
             }
-            half2 cbcrStatic = fma(rawStaticUV, half(255.0 / 224.0), half(-128.0 / 224.0));
-            half3 rgb = finalizePreviewColor(decodeYCbCr(yStatic, cbcrStatic, hdrMode), colorMode);
-            if ((!previewUseSpec || previewSpecDitherEnabled) && u.split.z > 0.0f) {
-                rgb = saturate(rgb + half3(triangularDither(px) * half(u.split.z)));
-            }
-            return half4(rgb, half(1.0));
+            return finalizeNV12PreviewOutput(
+                yStatic, rawStaticUV, hdrMode, colorMode, px, u.split.z, ditherActive,
+                useTPDFDither, smoothEnhancedHDR);
         }
     }
     half midY;
@@ -1740,12 +2010,9 @@ fragment half4 previewHybridFragment(
             y, saturate(y + (rN - rC)), saturate(y + (rS - rC)),
             saturate(y + (rE - rC)), saturate(y + (rW - rC)), effectiveRCAS, applyHDRTextGuard);
     }
-    half2 cbcr = fma(outChroma, half(255.0 / 224.0), half(-128.0 / 224.0));
-    half3 rgb = finalizePreviewColor(decodeYCbCr(y, cbcr, hdrMode), colorMode);
-    if ((!previewUseSpec || previewSpecDitherEnabled) && u.split.z > 0.0f) {
-        rgb = saturate(rgb + half3(triangularDither(px) * half(u.split.z)));
-    }
-    return half4(rgb, half(1.0));
+    return finalizeNV12PreviewOutput(
+        y, outChroma, hdrMode, colorMode, px, u.split.z, ditherActive,
+        useTPDFDither, smoothEnhancedHDR);
 }
 static inline half3 sampleBGRAPixels(
     texture2d<half, access::sample> tex, float2 uv, SourceUniforms src, bool windowAA
@@ -1766,7 +2033,7 @@ static inline half3 sampleBGRAPixels(
 // Opt-in EXP-4: fused single-pass hybrid midpoint decode for 32BGRA sources (window capture),
 // eliminating the full-resolution 32BGRA intermediate write/readback and CPU waitUntilCompleted()
 // while leaving the 4K 420v previewHybridFragment hot path bit-exact untouched.
-fragment half4 previewHybridBGRAFragment(
+fragment float4 previewHybridBGRAFragment(
     PreviewVertex in [[stage_in]],
     texture2d<half, access::sample> aTex [[texture(0)]],
     texture2d<half, access::sample> bTex [[texture(1)]],
@@ -1782,7 +2049,7 @@ fragment half4 previewHybridBGRAFragment(
     float2 px = in.position.xy;
     SourceUniforms src = u.primary;
     if (px.x < src.fitRect.x || px.x >= src.fitMax.x || px.y < src.fitRect.y || px.y >= src.fitMax.y) {
-        return half4(half3(0.0h), half(1.0));
+        return float4(0.0f, 0.0f, 0.0f, 1.0f);
     }
     bool bt2020 = src.flags.x < -0.5f;
     uint lowHDRMode = bt2020 ? 3u : 0u;
@@ -1790,6 +2057,9 @@ fragment half4 previewHybridBGRAFragment(
     bool bgraParity = previewUseSpec || ((postFlags & 16u) != 0u);
     bool extSpec = previewUseSpec && previewUseExtSpec;
     bool rcasHDRTextGuard = extSpec ? previewSpecRCASHDRTextGuard : ((postFlags & 4u) != 0u);
+    bool useTPDFDither = previewUseSpec ? previewSpecTPDFDither : ((postFlags & 32u) != 0u);
+    bool smoothEnhancedHDR = previewUseSpec ? previewSpecSmoothEnhancedHDR : ((postFlags & 64u) != 0u);
+    bool ditherActive = !previewUseSpec || previewSpecDitherEnabled;
     bool applyHDRTextGuard = bt2020 && rcasHDRTextGuard;
     float colorMode = previewUseSpec ? float(previewSpecColorMode) : src.flags.y;
     half rcasStrength = (!previewUseSpec || previewSpecHasRCAS) ? half(u.post.x) : half(0.0);
@@ -1802,11 +2072,7 @@ fragment half4 previewHybridBGRAFragment(
             half3 w = sampleSourcePreFinalize(aTex, aTex, src, px + float2(-1.0f, 0.0f), false);
             orig = previewApplyRCAS(orig, n, s, e, w, rcasStrength, bt2020, rcasHDRTextGuard);
         }
-        orig = finalizePreviewColor(orig, colorMode);
-        if ((!previewUseSpec || previewSpecDitherEnabled) && u.split.z > 0.0f) {
-            orig = saturate(orig + half3(triangularDither(px) * half(u.split.z)));
-        }
-        return half4(orig, half(1.0));
+        return finalizePreviewOutput(orig, colorMode, px, u.split.z, ditherActive, useTPDFDither, smoothEnhancedHDR);
     }
     float2 normalized = (px - src.fitRect.xy) * src.fitRect.zw;
     float2 uv = clamp(fma(normalized, src.uvRect.zw, src.uvRect.xy), src.clampRect.xy, src.clampRect.zw);
@@ -1877,11 +2143,8 @@ fragment half4 previewHybridBGRAFragment(
                     tHalf);
                 outStatic = previewApplyRCAS(outStatic, cN, cS, cE, cW, rcasStrength, bt2020, rcasHDRTextGuard);
             }
-            half3 rgb = finalizePreviewColor(outStatic, colorMode);
-            if ((!previewUseSpec || previewSpecDitherEnabled) && u.split.z > 0.0f) {
-                rgb = saturate(rgb + half3(triangularDither(px) * half(u.split.z)));
-            }
-            return half4(rgb, half(1.0));
+            return finalizePreviewOutput(
+                outStatic, colorMode, px, u.split.z, ditherActive, useTPDFDither, smoothEnhancedHDR);
         }
     }
 
@@ -1983,11 +2246,8 @@ fragment half4 previewHybridBGRAFragment(
                 color = mix(color, staticRGB, staticW);
             }
         }
-        half3 rgb = finalizePreviewColor(color, colorMode);
-        if ((!previewUseSpec || previewSpecDitherEnabled) && u.split.z > 0.0f) {
-            rgb = saturate(rgb + half3(triangularDither(px) * half(u.split.z)));
-        }
-        return half4(rgb, half(1.0));
+        return finalizePreviewOutput(
+            color, colorMode, px, u.split.z, ditherActive, useTPDFDither, smoothEnhancedHDR);
     }
 
     // Motion-guided BGRA detail transfer (M6a: PLAYGLIDE_WINDOW_HYBRID_ME).
@@ -2302,9 +2562,6 @@ fragment half4 previewHybridBGRAFragment(
             color = saturate(color + half3(lumaOut - midY));
         }
     }
-    half3 rgb = finalizePreviewColor(color, colorMode);
-    if ((!previewUseSpec || previewSpecDitherEnabled) && u.split.z > 0.0f) {
-        rgb = saturate(rgb + half3(triangularDither(px) * half(u.split.z)));
-    }
-    return half4(rgb, half(1.0));
+    return finalizePreviewOutput(
+        color, colorMode, px, u.split.z, ditherActive, useTPDFDither, smoothEnhancedHDR);
 }

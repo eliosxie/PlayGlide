@@ -49,6 +49,8 @@ final class PreviewImageRenderer {
         let identityLowFix: Bool
         let bgraHybridParity: Bool
         let rcasHDRTextGuard: Bool
+        let tpdfDither: Bool
+        let hdr10SmoothToe: Bool
         let globalRCAS: Float
         let tripleExactPhase: Bool?
     }
@@ -99,6 +101,8 @@ final class PreviewImageRenderer {
         let hdr10Deband: Bool
         let ditherEnabled: Bool
         let chromaJBU: Bool
+        let tpdfDither: Bool
+        let hdr10SmoothToe: Bool
     }
     private struct PreviewPipelineKey: Hashable {
         let format: UInt
@@ -123,6 +127,8 @@ final class PreviewImageRenderer {
         let vtBorderGuard: Bool
         let sameMotionLowSize: Bool
         let chromaJBU: Bool
+        let tpdfDither: Bool
+        let hdr10SmoothToe: Bool
         let extended: ExtendedHybridSpecialization?
     }
     private struct HybridPipelineKey: Hashable {
@@ -189,6 +195,13 @@ final class PreviewImageRenderer {
     /// specialization). Default ON (`PLAYGLIDE_BGRA_HYBRID_PARITY=0` restores legacy unspecialized BGRA path).
     static let bgraHybridParityEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_BGRA_HYBRID_PARITY"] != "0"
+    /// Single-IGN Vlachos/Jimenez inverse-CDF 2-LSB TPDF dither with exact 0.0/1.0 endpoint masking,
+    /// FP32 finalization/output, and 8-bit `.bgra8Unorm` non-integer output dithering
+    /// (`PLAYGLIDE_TPDF_DITHER=0` restores legacy phase-locked half-LSB dither and 8-bit gating).
+    static let tpdfDitherEnabled = ProcessInfo.processInfo.environment["PLAYGLIDE_TPDF_DITHER"] != "0"
+    /// C² quartic dark-toe (`K=0.12`, `s0=0.25`) + C¹ `smoothstep` chroma boost + FP32 `powr(1.10)`
+    /// for `.enhanced` HDR10 output decode (`PLAYGLIDE_HDR10_SMOOTH_TOE=0` restores legacy FP16 C⁰ curve).
+    static let hdr10SmoothToeEnabled = ProcessInfo.processInfo.environment["PLAYGLIDE_HDR10_SMOOTH_TOE"] != "0"
 
     static func effectiveHybridSharpenStrength(recipeSharpen: Float, suppressCAS: Bool) -> Float {
         suppressCAS ? 0 : recipeSharpen
@@ -242,6 +255,8 @@ final class PreviewImageRenderer {
     var hybridShaderSpecOverride: Bool?
     var identityLowFixOverride: Bool?
     var bgraHybridParityOverride: Bool?
+    var tpdfDitherOverride: Bool?
+    var hdr10SmoothToeOverride: Bool?
     var hdr10ReferencePQOverride: Bool?
     var spatialSymmetricSharpenOverride: Bool?
     var windowMotionEstimationOverride: Bool?
@@ -261,6 +276,8 @@ final class PreviewImageRenderer {
     private var resolvedBGRAHybridParity: Bool {
         bgraHybridParityOverride ?? Self.bgraHybridParityEnabled
     }
+    private var resolvedTPDFDither: Bool { tpdfDitherOverride ?? Self.tpdfDitherEnabled }
+    private var resolvedHDR10SmoothToe: Bool { hdr10SmoothToeOverride ?? Self.hdr10SmoothToeEnabled }
     private func currentRenderStateKey(suppressCAS: Bool) -> RenderStateKey {
         RenderStateKey(
             chromaJBU: resolvedChromaJBU,
@@ -269,6 +286,8 @@ final class PreviewImageRenderer {
             identityLowFix: resolvedIdentityLowFix,
             bgraHybridParity: resolvedBGRAHybridParity,
             rcasHDRTextGuard: resolvedRCASHDRTextGuard,
+            tpdfDither: resolvedTPDFDither,
+            hdr10SmoothToe: resolvedHDR10SmoothToe,
             globalRCAS: globalRCASOverride ?? Self.globalRCASStrength,
             tripleExactPhase: tripleExactPhaseOverride)
     }
@@ -843,10 +862,17 @@ final class PreviewImageRenderer {
             original.map {
                 sourceUniforms(for: $0, outputSize: outputSize, pqOutput: pqOutput, linearEDROutput: linearEDROutput)
             } ?? primaryUniforms
+        let rcasStrength = suppressRCAS ? 0 : min(1, max(0, globalRCASOverride ?? Self.globalRCASStrength))
+        let tpdfDither = resolvedTPDFDither
+        let hdr10SmoothToe = resolvedHDR10SmoothToe
         let ditherScale: Float
+        let usesNonInteger8BitDither =
+            tpdfDither && destination.pixelFormat == .bgra8Unorm
+            && (rcasStrength > 0.001 || primaryUniforms.fitMax.z > 0)
         let usesDither =
             !suppressDither
             && (pqOutput || primary.needsRec709ToSRGB || primary.isHDR10PQ
+                || usesNonInteger8BitDither
                 || (compare && ((original?.needsRec709ToSRGB ?? false) || (original?.isHDR10PQ ?? false))))
         if usesDither {
             if destination.pixelFormat == .bgra8Unorm {
@@ -859,7 +885,6 @@ final class PreviewImageRenderer {
         } else {
             ditherScale = 0
         }
-        let rcasStrength = suppressRCAS ? 0 : min(1, max(0, globalRCASOverride ?? Self.globalRCASStrength))
         let hdr10Deband = !suppressDeband
         let previewSpec: PreviewSpecialization?
         if !compare {
@@ -873,7 +898,9 @@ final class PreviewImageRenderer {
                 primaryIsNV12: primaryUniforms.flags.x > 0.5,
                 hdr10Deband: hdr10Deband,
                 ditherEnabled: ditherScale > 0,
-                chromaJBU: resolvedChromaJBU)
+                chromaJBU: resolvedChromaJBU,
+                tpdfDither: tpdfDither,
+                hdr10SmoothToe: hdr10SmoothToe)
         } else {
             previewSpec = nil
         }
@@ -888,7 +915,8 @@ final class PreviewImageRenderer {
             throw PipelineError(AppText("无法编码 Metal 预览渲染", "Could not encode Metal preview rendering."))
         }
         let postFlags: Float = Float(
-            (hdr10Deband ? 2 : 0) | (resolvedRCASHDRTextGuard ? 4 : 0) | (resolvedChromaJBU ? 8 : 0))
+            (hdr10Deband ? 2 : 0) | (resolvedRCASHDRTextGuard ? 4 : 0) | (resolvedChromaJBU ? 8 : 0)
+                | (tpdfDither ? 32 : 0) | (hdr10SmoothToe ? 64 : 0))
         var uniforms = PreviewUniforms(
             primary: primaryUniforms, original: originalUniforms,
             split: SIMD4<Float>(compare ? 1 : 0, floor(Float(destination.width) * 0.5), ditherScale, 0),
@@ -1045,8 +1073,14 @@ final class PreviewImageRenderer {
         var activeMotionDetailTexture: (any MTLTexture)?
         let primaryUniforms = sourceUniforms(
             for: srcA, outputSize: size, pqOutput: pqOutput, linearEDROutput: linearEDROutput)
+        let tpdfDither = resolvedTPDFDither
+        let hdr10SmoothToe = resolvedHDR10SmoothToe
         let ditherScale: Float
-        if !suppressDither && (pqOutput || srcA.needsRec709ToSRGB || srcA.isHDR10PQ) {
+        let usesDither =
+            !suppressDither
+            && (pqOutput || srcA.needsRec709ToSRGB || srcA.isHDR10PQ
+                || (tpdfDither && destination.pixelFormat == .bgra8Unorm))
+        if usesDither {
             if destination.pixelFormat == .bgra8Unorm {
                 ditherScale = Float(1.0 / 255.0)
             } else if destination.pixelFormat == .bgr10a2Unorm || destination.pixelFormat == .rgb10a2Unorm {
@@ -1062,7 +1096,7 @@ final class PreviewImageRenderer {
         let hdr10Deband = !suppressDeband
         let postFlags: Float = Float(
             (hdr10Deband ? 2 : 0) | (resolvedRCASHDRTextGuard ? 4 : 0) | (resolvedChromaJBU ? 8 : 0)
-                | (resolvedBGRAHybridParity ? 16 : 0))
+                | (resolvedBGRAHybridParity ? 16 : 0) | (tpdfDither ? 32 : 0) | (hdr10SmoothToe ? 64 : 0))
         let identityLow = recipe.lowSize == recipe.inputSize
         let windowAA = primaryUniforms.fitMax.z > 0
         let hdrMode: UInt32 =
@@ -1105,6 +1139,8 @@ final class PreviewImageRenderer {
                 vtBorderGuard: effectiveVTBorderGuard,
                 sameMotionLowSize: sameMotionLowSize,
                 chromaJBU: recipe.isBGRA ? false : resolvedChromaJBU,
+                tpdfDither: tpdfDither,
+                hdr10SmoothToe: hdr10SmoothToe,
                 extended: extendedSpec)
         }
         let allowMotion =
@@ -1333,7 +1369,8 @@ final class PreviewImageRenderer {
                 let pSpec = PreviewSpecialization(
                     windowAA: false, hasRCAS: hasRCAS, hdrMode: mode.hdrMode, colorMode: mode.colorMode,
                     primaryIsNV12: true, hdr10Deband: true, ditherEnabled: ditherEnabled,
-                    chromaJBU: Self.chromaJBUEnabled)
+                    chromaJBU: Self.chromaJBUEnabled, tpdfDither: resolvedTPDFDither,
+                    hdr10SmoothToe: resolvedHDR10SmoothToe)
                 _ = try? renderPipeline(for: format, specialization: pSpec)
                 for borderGuard in [false, true] {
                     if resolvedHybridShaderSpec {
@@ -1348,13 +1385,15 @@ final class PreviewImageRenderer {
                             colorMode: mode.colorMode, hdr10Deband: true, ditherEnabled: ditherEnabled,
                             spatialMovingDetail: false, identityLow: false,
                             vtBorderGuard: borderGuard, sameMotionLowSize: true,
-                            chromaJBU: Self.chromaJBUEnabled, extended: baseExt)
+                            chromaJBU: Self.chromaJBUEnabled, tpdfDither: resolvedTPDFDither,
+                            hdr10SmoothToe: resolvedHDR10SmoothToe, extended: baseExt)
                         let hSpecPreVT = HybridSpecialization(
                             compare: false, windowAA: false, hasRCAS: hasRCAS, hdrMode: mode.hdrMode,
                             colorMode: mode.colorMode, hdr10Deband: true, ditherEnabled: ditherEnabled,
                             spatialMovingDetail: false, identityLow: false,
                             vtBorderGuard: borderGuard, sameMotionLowSize: true,
-                            chromaJBU: Self.chromaJBUEnabled, extended: preVTExt)
+                            chromaJBU: Self.chromaJBUEnabled, tpdfDither: resolvedTPDFDither,
+                            hdr10SmoothToe: resolvedHDR10SmoothToe, extended: preVTExt)
                         _ = try? hybridRenderPipeline(for: format, hasMotion: true, specialization: hSpec)
                         _ = try? hybridRenderPipeline(
                             for: format, hasMotion: true, hasAnchorMap: true, specialization: hSpec)
@@ -1366,7 +1405,8 @@ final class PreviewImageRenderer {
                             colorMode: mode.colorMode, hdr10Deband: true, ditherEnabled: ditherEnabled,
                             spatialMovingDetail: false, identityLow: false,
                             vtBorderGuard: borderGuard, sameMotionLowSize: true,
-                            chromaJBU: Self.chromaJBUEnabled, extended: nil)
+                            chromaJBU: Self.chromaJBUEnabled, tpdfDither: resolvedTPDFDither,
+                            hdr10SmoothToe: resolvedHDR10SmoothToe, extended: nil)
                         _ = try? hybridRenderPipeline(for: format, hasMotion: true, specialization: hSpec)
                         _ = try? hybridRenderPipeline(
                             for: format, hasMotion: true, hasAnchorMap: true, specialization: hSpec)
@@ -1409,7 +1449,8 @@ final class PreviewImageRenderer {
         _ constants: MTLFunctionConstantValues,
         useSpec: Bool, compare: Bool, windowAA: Bool, hasRCAS: Bool,
         hdrMode: UInt32, colorMode: UInt32, primaryIsNV12: Bool,
-        hdr10Deband: Bool, ditherEnabled: Bool, chromaJBU: Bool
+        hdr10Deband: Bool, ditherEnabled: Bool, chromaJBU: Bool,
+        tpdfDither: Bool, hdr10SmoothToe: Bool
     ) {
         var cUseSpec = useSpec
         var cCompare = compare
@@ -1421,6 +1462,8 @@ final class PreviewImageRenderer {
         var cHDR10Deband = hdr10Deband
         var cDitherEnabled = ditherEnabled
         var cChromaJBU = chromaJBU
+        var cTPDFDither = tpdfDither
+        var cSmoothEnhanced = hdr10SmoothToe
         constants.setConstantValue(&cUseSpec, type: .bool, index: 3)
         constants.setConstantValue(&cCompare, type: .bool, index: 4)
         constants.setConstantValue(&cWindowAA, type: .bool, index: 5)
@@ -1431,6 +1474,8 @@ final class PreviewImageRenderer {
         constants.setConstantValue(&cHDR10Deband, type: .bool, index: 11)
         constants.setConstantValue(&cDitherEnabled, type: .bool, index: 14)
         constants.setConstantValue(&cChromaJBU, type: .bool, index: 30)
+        constants.setConstantValue(&cTPDFDither, type: .bool, index: 36)
+        constants.setConstantValue(&cSmoothEnhanced, type: .bool, index: 37)
     }
 
     private func hybridRenderPipeline(
@@ -1468,7 +1513,9 @@ final class PreviewImageRenderer {
             primaryIsNV12: !isBGRA,
             hdr10Deband: s?.hdr10Deband ?? false,
             ditherEnabled: s?.ditherEnabled ?? false,
-            chromaJBU: s?.chromaJBU ?? false)
+            chromaJBU: s?.chromaJBU ?? false,
+            tpdfDither: s?.tpdfDither ?? false,
+            hdr10SmoothToe: s?.hdr10SmoothToe ?? false)
         var cSpatial = s?.spatialMovingDetail ?? false
         var cIdentityLow = s?.identityLow ?? false
         var cVTBorderGuard = s?.vtBorderGuard ?? false
@@ -1522,7 +1569,9 @@ final class PreviewImageRenderer {
             primaryIsNV12: s?.primaryIsNV12 ?? false,
             hdr10Deband: s?.hdr10Deband ?? false,
             ditherEnabled: s?.ditherEnabled ?? false,
-            chromaJBU: s?.chromaJBU ?? false)
+            chromaJBU: s?.chromaJBU ?? false,
+            tpdfDither: s?.tpdfDither ?? false,
+            hdr10SmoothToe: s?.hdr10SmoothToe ?? false)
         let fragment = try renderLibrary.makeFunction(name: "previewFragment", constantValues: constants)
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = vertex
