@@ -566,17 +566,23 @@ final class HybridInterpolator {
     let adaptiveScaleHDEnabled: Bool
     let windowMotionEstimationEnabled: Bool
     let highRefreshPacingEnabled: Bool
+    let sixtyToOneTwentyEnabled: Bool
+    let highRefreshSizingEnabled: Bool
     let computeFastPathEnabled: Bool
 
-    /// Lazily sizes the precomputed motion-detail texture pool so multi-phase 3×/4× bursts
-    /// (emitting 2–3 generated frames within ~7–11 ms) never exhaust slots and fall back to inline
-    /// `previewSelectMotion` on the 120 Hz display link, while keeping 2× strictly at 3 slots.
+    /// Lazily sizes the precomputed motion-detail texture pool so multi-phase 3×/4× and 60→120 bursts
+    /// never exhaust slots and fall back to inline `previewSelectMotion` on the 120 Hz display link,
+    /// while keeping 30→60 2× strictly at 3 slots.
     static func motionDetailPoolCapacity(
         multiplier: Int,
-        highRefreshPacing: Bool = LivePresentationController.highRefreshPacingEnabled
+        highRefreshPacing: Bool = LivePresentationController.highRefreshPacingEnabled,
+        sixtyToOneTwenty: Bool = false,
+        highRefreshSizing: Bool = FrameMailbox.highRefreshSizingEnabled
     ) -> Int {
-        guard highRefreshPacing, multiplier >= 3 else { return MotionDetailSlotPool.capacity }
-        return multiplier >= 4 ? 8 : 6
+        guard highRefreshPacing else { return MotionDetailSlotPool.capacity }
+        if multiplier >= 4 { return 8 }
+        if multiplier >= 3 || (highRefreshSizing && sixtyToOneTwenty) { return 6 }
+        return MotionDetailSlotPool.capacity
     }
 
     /// Queries VideoToolbox low-latency interpolation dimension limits on macOS 27+, falling back to macOS 26's
@@ -806,6 +812,8 @@ final class HybridInterpolator {
         adaptiveScaleHD: Bool = adaptiveScaleHDEnabled,
         windowMotionEstimation: Bool = windowMotionEstimationEnabled,
         highRefreshPacing: Bool = LivePresentationController.highRefreshPacingEnabled,
+        sixtyToOneTwenty: Bool = false,
+        highRefreshSizing: Bool = FrameMailbox.highRefreshSizingEnabled,
         fullResForwardMotion: Bool = fullResForwardMotionEnabled,
         computeFastPath: Bool = HybridInterpolator.computeFastPathEnabled,
         identityLowFix: Bool? = nil
@@ -813,6 +821,8 @@ final class HybridInterpolator {
         self.adaptiveScaleHDEnabled = adaptiveScaleHD
         self.windowMotionEstimationEnabled = windowMotionEstimation
         self.highRefreshPacingEnabled = highRefreshPacing
+        self.sixtyToOneTwentyEnabled = sixtyToOneTwenty
+        self.highRefreshSizingEnabled = highRefreshSizing
         self.computeFastPathEnabled = computeFastPath
         self.identityLowFixOverride = identityLowFix
         let clampedMultiplier = (multiplier == 3 || multiplier == 4) ? multiplier : 2

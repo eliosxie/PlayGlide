@@ -555,6 +555,7 @@ struct PipelineStatistics: Sendable {
     var noDueUpdates = 0
     var unpresented = 0  // First drawable reported no valid presentation time.
     var redrawRecovered = 0
+    var activeScanoutDrains = 0
     var targetPairDelayMilliseconds = 0.0
     var requiredPairDelayMilliseconds = 0.0
     var captureJitterMilliseconds = 0.0
@@ -777,6 +778,11 @@ final class FrameMailbox: Sendable {
         }
     }
 
+    static let highRefreshSizingEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_HIGH_REFRESH_SIZING"] != "0"
+    static let highRefreshScanoutDrainEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_HIGH_REFRESH_SCANOUT_DRAIN"] != "0"
+
     private static let sharedEventListener = MTLSharedEventListener()
 
     private struct PreviewWait: Sendable {
@@ -810,6 +816,24 @@ final class FrameMailbox: Sendable {
         var latestContentSequence: Int64?
         var lastPresentationTime: Double?
         var needsScanoutDrain = false
+        var consecutiveLateScanouts = 0
+        var lastActiveScanoutDrainAt: Double = 0
+        static let activeScanoutDrainConfirmationCount = 3
+
+        func shouldActivelyDrainSelected(
+            _ frame: PresentationFrame, refreshInterval: Double?, enabled: Bool
+        ) -> Bool {
+            guard enabled, needsScanoutDrain,
+                consecutiveLateScanouts >= Self.activeScanoutDrainConfirmationCount,
+                frame.generated,
+                let refresh = refreshInterval, refresh.isFinite, refresh > 0,
+                let outputInterval = frame.timing?.pair.outputInterval ?? frame.displayIntervalHint,
+                outputInterval.isFinite, outputInterval > 0,
+                outputInterval <= refresh * 1.25,
+                !(current?.presentation.canPrioritizeRedraw ?? false)
+            else { return false }
+            return true
+        }
         var targetPresentationMissCount = 0
         var lastTargetPresentationMissAt: Double = 0
         var surface = PresentationSurfaceStability()
@@ -852,6 +876,8 @@ final class FrameMailbox: Sendable {
             latestContentSequence = nil
             lastPresentationTime = nil
             needsScanoutDrain = false
+            consecutiveLateScanouts = 0
+            lastActiveScanoutDrainAt = 0
             trace?.resetPacing()
             statistics.presentationDropped += frames.count
             frames.removeAll()
@@ -884,6 +910,7 @@ final class FrameMailbox: Sendable {
     private let presentationRunLimit: Int?
     private let wakeHalfSlot: Bool
     private let steadySnapshotWarmupSeconds: Double
+    private let highRefreshScanoutDrain: Bool
 
     init(
         traceEnabled: Bool = BuildFeatures.developmentTools
@@ -892,12 +919,14 @@ final class FrameMailbox: Sendable {
             && ProcessInfo.processInfo.environment["PLAYGLIDE_PRESENTATION_RUN"] == "1"
             ? PresentationRun.capacity : nil,
         wakeHalfSlot: Bool = true,
-        steadySnapshotWarmupSeconds: Double = 5.0
+        steadySnapshotWarmupSeconds: Double = 5.0,
+        highRefreshScanoutDrain: Bool = FrameMailbox.highRefreshScanoutDrainEnabled
     ) {
         self.traceEnabled = traceEnabled
         self.presentationRunLimit = presentationRunLimit
         self.wakeHalfSlot = wakeHalfSlot
         self.steadySnapshotWarmupSeconds = steadySnapshotWarmupSeconds
+        self.highRefreshScanoutDrain = highRefreshScanoutDrain
     }
 
     func frameTrace(_ generation: UUID) -> [FrameTraceEvent] {
@@ -956,27 +985,39 @@ final class FrameMailbox: Sendable {
         state.withLock { $0.accepting && $0.generation == generation && $0.surface.isStable(for: seconds, now: now) }
     }
 
-    /// In-flight preview GPU command limit: stays at 2 for 1×/2× (60 fps) and expands to 3 for 3×/4× (up to 120 fps)
-    /// when `highRefreshPacing` is enabled, matching `CAMetalLayer.maximumDrawableCount = 3` (`QuartzCore/CAMetalLayer.h`).
+    var configuredQueueLimits: (maxInFlight: Int, timelineCapacity: Int) {
+        state.withLock { ($0.maxInFlight, $0.timelineCapacity) }
+    }
+
+    /// In-flight preview GPU command limit: stays at 2 for 1×/2× (60 fps) and expands to 3 for 3×/4×
+    /// and 60→120 (up to 120 fps) when `highRefreshPacing` is enabled, matching `CAMetalLayer.maximumDrawableCount = 3`
+    /// (`QuartzCore/CAMetalLayer.h`).
     static func maximumInFlight(
         multiplier: Int,
-        highRefreshPacing: Bool = LivePresentationController.highRefreshPacingEnabled
+        highRefreshPacing: Bool = LivePresentationController.highRefreshPacingEnabled,
+        sixtyToOneTwenty: Bool = false,
+        highRefreshSizing: Bool = FrameMailbox.highRefreshSizingEnabled
     ) -> Int {
-        (highRefreshPacing && multiplier >= 3) ? 3 : 2
+        (highRefreshPacing && (multiplier >= 3 || (highRefreshSizing && sixtyToOneTwenty))) ? 3 : 2
     }
 
     func configureAudioSynchronization(
         _ generation: UUID, enabled: Bool,
         highRefreshMultiplier: Int = 1,
-        highRefreshPacing: Bool = LivePresentationController.highRefreshPacingEnabled
+        highRefreshPacing: Bool = LivePresentationController.highRefreshPacingEnabled,
+        sixtyToOneTwenty: Bool = false,
+        highRefreshSizing: Bool = FrameMailbox.highRefreshSizingEnabled
     ) {
         state.withLock {
             guard $0.generation == generation, $0.frames.isEmpty else { return }
-            // Steady audio playback and 3×/4× high-refresh bursts at the 120 fps ceiling need more than 8 slots.
-            let needsExpandedQueue = enabled || (highRefreshPacing && highRefreshMultiplier >= 3)
+            // Steady audio playback and high-refresh bursts at the 120 fps ceiling need more than 8 slots.
+            let highRefreshActive =
+                highRefreshPacing && (highRefreshMultiplier >= 3 || (highRefreshSizing && sixtyToOneTwenty))
+            let needsExpandedQueue = enabled || highRefreshActive
             $0.timelineCapacity = needsExpandedQueue ? 16 : 8
             $0.maxInFlight = Self.maximumInFlight(
-                multiplier: highRefreshMultiplier, highRefreshPacing: highRefreshPacing)
+                multiplier: highRefreshMultiplier, highRefreshPacing: highRefreshPacing,
+                sixtyToOneTwenty: sixtyToOneTwenty, highRefreshSizing: highRefreshSizing)
             $0.timeline = FrameTimeline(capacity: $0.timelineCapacity)
         }
     }
@@ -1480,6 +1521,21 @@ final class FrameMailbox: Sendable {
             $0.statistics.presentationDropped += result.skipped.count
             $0.statistics.queueDepth = $0.frames.count
             if let id = result.selected, let frame = $0.frames.removeValue(forKey: id) {
+                if $0.shouldActivelyDrainSelected(
+                    frame, refreshInterval: refreshInterval, enabled: highRefreshScanoutDrain)
+                {
+                    $0.needsScanoutDrain = false
+                    $0.consecutiveLateScanouts = 0
+                    $0.lastActiveScanoutDrainAt = observed
+                    $0.statistics.activeScanoutDrains += 1
+                    $0.statistics.presentationDropped += 1
+                    $0.statistics.recordGeneratedDiscard(frame, at: observed)
+                    $0.trace?.append(
+                        FrameTraceEvent(
+                            .discarded, at: observed, frame: frame, target: target, schedulerTime: now))
+                    $0.statistics.queueDepth = $0.frames.count
+                    return nil
+                }
                 $0.trace?.append(
                     FrameTraceEvent(.selected, at: observed, frame: frame, target: target, schedulerTime: now))
                 $0.current = frame
@@ -1494,6 +1550,7 @@ final class FrameMailbox: Sendable {
                 if $0.needsScanoutDrain && !current.presentation.canPrioritizeRedraw {
                     // Drain a 1-refresh scanout FIFO backlog (+8.33 ms R9 offset) by skipping one redundant redraw.
                     $0.needsScanoutDrain = false
+                    $0.consecutiveLateScanouts = 0
                     return nil
                 }
                 return current
@@ -1594,11 +1651,27 @@ final class FrameMailbox: Sendable {
             $0.statistics.queueDepth = $0.frames.count
             let chosen: PresentationFrame?
             if let id = result.selected, let frame = $0.frames.removeValue(forKey: id) {
-                $0.trace?.append(
-                    FrameTraceEvent(.selected, at: callbackTime, frame: frame, target: target, schedulerTime: now))
-                $0.current = frame
-                $0.statistics.queueDepth = $0.frames.count
-                chosen = frame
+                if $0.shouldActivelyDrainSelected(
+                    frame, refreshInterval: refreshInterval, enabled: highRefreshScanoutDrain)
+                {
+                    $0.needsScanoutDrain = false
+                    $0.consecutiveLateScanouts = 0
+                    $0.lastActiveScanoutDrainAt = callbackTime
+                    $0.statistics.activeScanoutDrains += 1
+                    $0.statistics.presentationDropped += 1
+                    $0.statistics.recordGeneratedDiscard(frame, at: callbackTime)
+                    $0.trace?.append(
+                        FrameTraceEvent(
+                            .discarded, at: callbackTime, frame: frame, target: target, schedulerTime: now))
+                    $0.statistics.queueDepth = $0.frames.count
+                    chosen = nil
+                } else {
+                    $0.trace?.append(
+                        FrameTraceEvent(.selected, at: callbackTime, frame: frame, target: target, schedulerTime: now))
+                    $0.current = frame
+                    $0.statistics.queueDepth = $0.frames.count
+                    chosen = frame
+                }
             } else {
                 $0.statistics.noDueUpdates += 1
                 if let current = $0.current {
@@ -1608,6 +1681,7 @@ final class FrameMailbox: Sendable {
                         chosen = nil
                     } else if $0.needsScanoutDrain && !current.presentation.canPrioritizeRedraw {
                         $0.needsScanoutDrain = false
+                        $0.consecutiveLateScanouts = 0
                         chosen = nil
                     } else {
                         chosen = current
@@ -1708,10 +1782,20 @@ final class FrameMailbox: Sendable {
             if let target, target.isFinite, target > 0 {
                 let offset = time - target
                 let refresh = $0.statistics.displayInterval > 0 ? $0.statistics.displayInterval : (1.0 / 120)
+                let drainAt = $0.lastActiveScanoutDrainAt
+                let isPostDrain =
+                    drainAt <= 0
+                    || (submittedAt.map { $0 > drainAt } ?? (time > drainAt + refresh * 4))
                 if offset >= refresh * 0.72 && offset <= max(0.025, refresh * 3) {
-                    $0.needsScanoutDrain = true
+                    if isPostDrain {
+                        $0.needsScanoutDrain = true
+                        $0.consecutiveLateScanouts += 1
+                    }
                 } else if abs(offset) < refresh * 0.36 {
                     $0.needsScanoutDrain = false
+                    $0.consecutiveLateScanouts = 0
+                } else {
+                    $0.consecutiveLateScanouts = 0
                 }
             }
             if let targetPresentation, targetPresentation.isFinite, targetPresentation > 0 {

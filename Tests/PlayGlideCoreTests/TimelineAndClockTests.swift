@@ -630,4 +630,164 @@ struct TimelineAndClockTests {
         #expect(FrameMailbox.maximumInFlight(multiplier: 4, highRefreshPacing: true) == 3)
         #expect(FrameMailbox.maximumInFlight(multiplier: 4, highRefreshPacing: false) == 2)
     }
+
+    @Test func sixtyToOneTwentyHighRefreshSizingAndHoldDefaultAreOrthogonal() {
+        var draft = SessionDraft()
+        draft.source = .captureCard
+        draft.interpolation = .double
+        draft.hybridQuality = .hd1080
+        draft.allowSixtyToOneTwenty = false
+
+        // Canonical 4K/1080p 30→60 stays false; 120 Hz transport and opt-in <=1080p / fast720 return true.
+        #expect(
+            !SixtyToOneTwentyPolicy.targetsHighRefresh(
+                settings: draft, inputSize: InputPreset.uhd4K.size, transportIs120Hz: false, envOverride: nil))
+        #expect(
+            !SixtyToOneTwentyPolicy.targetsHighRefresh(
+                settings: draft, inputSize: InputPreset.hd1080.size, transportIs120Hz: false, envOverride: nil))
+        #expect(
+            SixtyToOneTwentyPolicy.targetsHighRefresh(
+                settings: draft, inputSize: InputPreset.qhd1440.size, transportIs120Hz: true, envOverride: nil))
+        #expect(
+            SixtyToOneTwentyPolicy.targetsHighRefresh(
+                settings: draft, inputSize: InputPreset.hd1080.size, transportIs120Hz: true, envOverride: nil))
+
+        draft.allowSixtyToOneTwenty = true
+        #expect(
+            SixtyToOneTwentyPolicy.targetsHighRefresh(
+                settings: draft, inputSize: InputPreset.hd1080.size, transportIs120Hz: false, envOverride: nil))
+        #expect(
+            !SixtyToOneTwentyPolicy.targetsHighRefresh(
+                settings: draft, inputSize: InputPreset.uhd4K.size, transportIs120Hz: false, envOverride: nil))
+        draft.hybridQuality = .fast720
+        #expect(
+            SixtyToOneTwentyPolicy.targetsHighRefresh(
+                settings: draft, inputSize: InputPreset.uhd4K.size, transportIs120Hz: false, envOverride: nil))
+        #expect(
+            !SixtyToOneTwentyPolicy.targetsHighRefresh(
+                settings: draft, inputSize: InputPreset.hd1080.size, transportIs120Hz: false, envOverride: false))
+        draft.source = .window
+        #expect(
+            !SixtyToOneTwentyPolicy.targetsHighRefresh(
+                settings: draft, inputSize: InputPreset.hd1080.size, transportIs120Hz: true, envOverride: true))
+
+        // Queue limits expand for 60→120 only when highRefreshSizing is ON.
+        #expect(
+            FrameMailbox.maximumInFlight(
+                multiplier: 2, highRefreshPacing: true, sixtyToOneTwenty: true, highRefreshSizing: true) == 3)
+        #expect(
+            FrameMailbox.maximumInFlight(
+                multiplier: 2, highRefreshPacing: true, sixtyToOneTwenty: true, highRefreshSizing: false) == 2)
+        #expect(
+            FrameMailbox.maximumInFlight(
+                multiplier: 2, highRefreshPacing: true, sixtyToOneTwenty: false, highRefreshSizing: true) == 2)
+
+        let mbOn = FrameMailbox(traceEnabled: false, presentationRunLimit: nil)
+        let genOn = UUID()
+        mbOn.begin(genOn)
+        mbOn.configureAudioSynchronization(
+            genOn, enabled: false, highRefreshMultiplier: 2, highRefreshPacing: true,
+            sixtyToOneTwenty: true, highRefreshSizing: true)
+        #expect(mbOn.configuredQueueLimits == (maxInFlight: 3, timelineCapacity: 16))
+
+        let mbOff = FrameMailbox(traceEnabled: false, presentationRunLimit: nil)
+        let genOff = UUID()
+        mbOff.begin(genOff)
+        mbOff.configureAudioSynchronization(
+            genOff, enabled: false, highRefreshMultiplier: 2, highRefreshPacing: true,
+            sixtyToOneTwenty: true, highRefreshSizing: false)
+        #expect(mbOff.configuredQueueLimits == (maxInFlight: 2, timelineCapacity: 8))
+
+        let expectedHoldDefault = ProcessInfo.processInfo.environment["PLAYGLIDE_HOLD_FOLLOWS_60_TO_120"] != "0"
+        #expect(PipelineSession.holdFollowsSixtyToOneTwenty == expectedHoldDefault)
+    }
+
+    @Test func highRefreshActiveScanoutDrainRecoversSustainedBacklogWithoutDroppingOriginalsOrTouchingSixtyFPS() throws
+    {
+        let size = VideoSize(width: 64, height: 36)
+        let pool = try PixelBufferPool(size: size, format: kCVPixelFormatType_32BGRA)
+        let pixels = CVReadOnlyPixelBuffer(try pool.makeMutable())
+        let refresh = 1.0 / 120.0
+
+        func makeTimedFrame(
+            gen: UUID, seq: Int64, pts: Double, outputInterval: Double, generated: Bool, deadline: Double
+        ) -> PresentationFrame {
+            let cmPTS = CMTime(seconds: pts, preferredTimescale: 120_000)
+            let cmDur = CMTime(seconds: outputInterval, preferredTimescale: 120_000)
+            let video = VideoFrame(
+                pixelBuffer: pixels, presentationTime: cmPTS, duration: cmDur, sequence: seq, arrivalTime: pts)
+            let pair = LivePairTiming(
+                sequence: seq, sourcePTS: pts, anchor: pts, interval: outputInterval * 2, multiplier: 2,
+                probe: false, evaluate: false, bootstrap: false, delay: 0.016,
+                resumesAfterHold: false, learnsCaptureBursts: false, requiredDelay: 0.012)
+            let timing = LiveFrameTiming(
+                pair: pair, deadline: deadline, requiredDelay: 0.012, queuePolicy: .ordered)
+            return PresentationFrame(
+                generation: gen, video: video, original: video, generated: generated, outputSize: size,
+                spatial: false, presentationDelay: 0.016, displayIntervalHint: outputInterval,
+                readyTime: deadline - 0.002, timing: timing)
+        }
+
+        func runScenario(outputInterval: Double, drainEnabled: Bool) -> (
+            stats: PipelineStatistics, drainSteps: [Int], droppedOriginal: Bool, events: [FrameTraceEvent]
+        ) {
+            let mb = FrameMailbox(
+                traceEnabled: true, presentationRunLimit: nil, highRefreshScanoutDrain: drainEnabled)
+            let gen = UUID()
+            mb.begin(gen)
+            var t = 10.0
+            var drainSteps: [Int] = []
+            var droppedOriginal = false
+            for step in 0..<8 {
+                let target = t + refresh
+                // Alternate real (even) and generated (odd) frames at exact outputInterval.
+                let isGen = step.isMultiple(of: 2) == false
+                let f = makeTimedFrame(
+                    gen: gen, seq: Int64(step), pts: t, outputInterval: outputInterval, generated: isGen, deadline: t)
+                mb.enqueue(f, countGenerated: isGen)
+                if let sel = mb.next(now: t, refreshInterval: refresh, observedAt: t, target: target) {
+                    if let sub = mb.preparePreviewSubmission(sel, at: t + 0.0005, encodingStarted: t, reused: false),
+                        let attempt = sub.attempt
+                    {
+                        // Simulate sustained +1 refresh (+8.33 ms) backlog starting at step 0.
+                        mb.recordPresentation(
+                            sel, at: target + refresh, submittedAt: t + 0.0005, attempt: attempt, target: target)
+                    }
+                } else {
+                    if !isGen { droppedOriginal = true }
+                    drainSteps.append(step)
+                    // Simulate pre-drain in-flight submission arriving late AFTER drain; must NOT re-arm.
+                    let stale = makeTimedFrame(
+                        gen: gen, seq: 999, pts: t - refresh, outputInterval: outputInterval,
+                        generated: true, deadline: t - refresh)
+                    mb.recordPresentation(
+                        stale, at: target + refresh, submittedAt: t - 0.002, attempt: .first, target: target)
+                }
+                t += outputInterval
+            }
+            let stats = mb.snapshot()
+            let events = mb.frameTrace(gen)
+            mb.finish(gen)
+            return (stats, drainSteps, droppedOriginal, events)
+        }
+
+        // 120 fps @ 120 Hz with drain ON: 3 late frames (steps 0,1,2) arm drain; step 3 (generated) is skipped.
+        // The stale pre-drain late presentation at step 3 is ignored, so the 2nd drain waits for 3 fresh
+        // post-drain late frames (steps 4,5,6) and triggers on step 7 (generated).
+        let on120 = runScenario(outputInterval: refresh, drainEnabled: true)
+        #expect(on120.stats.activeScanoutDrains == 2)
+        #expect(on120.drainSteps == [3, 7])
+        #expect(!on120.droppedOriginal)
+        #expect(on120.events.contains(where: { $0.kind == .discarded }))
+
+        // 120 fps @ 120 Hz with drain OFF: exact legacy behavior (0 active drains).
+        let off120 = runScenario(outputInterval: refresh, drainEnabled: false)
+        #expect(off120.stats.activeScanoutDrains == 0)
+        #expect(off120.drainSteps.isEmpty)
+
+        // 60 fps @ 120 Hz: NEVER actively drains even under late scanout offsets.
+        let on60 = runScenario(outputInterval: 1.0 / 60.0, drainEnabled: true)
+        #expect(on60.stats.activeScanoutDrains == 0)
+        #expect(on60.drainSteps.isEmpty)
+    }
 }

@@ -21,7 +21,8 @@ extension HybridInterpolator {
         let selectCurrBuffer = selectCurrentLow ?? currentLow
         if motionDetailPool == nil {
             let poolCapacity = Self.motionDetailPoolCapacity(
-                multiplier: multiplier, highRefreshPacing: highRefreshPacingEnabled)
+                multiplier: multiplier, highRefreshPacing: highRefreshPacingEnabled,
+                sixtyToOneTwenty: sixtyToOneTwentyEnabled, highRefreshSizing: highRefreshSizingEnabled)
             motionDetailPool = MotionDetailSlotPool(
                 device: device, selectSize: selectSize, capacity: poolCapacity)
         }

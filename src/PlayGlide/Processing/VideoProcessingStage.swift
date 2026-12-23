@@ -252,6 +252,8 @@ actor FrameProcessor: VideoProcessingStage {
     private let zeroCopyVTInputEnabled: Bool
     private let adaptiveFlowScalePreSwitchEnabled: Bool
     private let highRefreshPacingEnabled: Bool
+    private let formatIs120Hz: Bool
+    private let highRefreshSizingEnabled: Bool
     private var usesStableWindowCadence: Bool
     private var plan: ProcessingPlan?
     private var processor: VTFrameProcessor?
@@ -319,6 +321,8 @@ actor FrameProcessor: VideoProcessingStage {
         zeroCopyVTInputEnabled: Bool = true,
         adaptiveFlowScalePreSwitchEnabled: Bool = true,
         highRefreshPacingEnabled: Bool = LivePresentationController.highRefreshPacingEnabled,
+        formatIs120Hz: Bool = false,
+        highRefreshSizingEnabled: Bool = FrameMailbox.highRefreshSizingEnabled,
         hybridVTStreamObserver: HybridVTStreamObserver? = nil
     ) {
         self.settings = settings
@@ -340,12 +344,14 @@ actor FrameProcessor: VideoProcessingStage {
         self.zeroCopyVTInputEnabled = zeroCopyVTInputEnabled
         self.adaptiveFlowScalePreSwitchEnabled = adaptiveFlowScalePreSwitchEnabled
         self.highRefreshPacingEnabled = highRefreshPacingEnabled
+        self.formatIs120Hz = formatIs120Hz
+        self.highRefreshSizingEnabled = highRefreshSizingEnabled
         self.hybridVTStreamObserver = hybridVTStreamObserver
         self.presentation = LivePresentationController(highRefreshPacing: highRefreshPacingEnabled)
         usesStableWindowCadence = settings.usesStableWindowCadence
     }
 
-    private func configure(size: VideoSize) throws {
+    private func configure(size: VideoSize, transportDuration: CMTime? = nil) throws {
         presentation = LivePresentationController(highRefreshPacing: highRefreshPacingEnabled)
         processor?.endSession()
         processor = nil
@@ -388,10 +394,19 @@ actor FrameProcessor: VideoProcessingStage {
             } else {
                 requestedHybridHeight
             }
+        let transportIs120Hz =
+            formatIs120Hz || (transportDuration.map { ContentCadence.isOneTwentyHzTransport($0.seconds) } ?? false)
+        let sixtyToOneTwenty =
+            highRefreshSizingEnabled && highRefreshPacingEnabled
+            && SixtyToOneTwentyPolicy.targetsHighRefresh(
+                settings: settings, inputSize: size, transportIs120Hz: transportIs120Hz,
+                allow120HzCapture: allow120HzCapture)
+        let cappedMaxHeight: Int? = (plan.multiplier >= 3 || sixtyToOneTwenty) ? 720 : hybridHeight
+        let allowIdentityLow = hybrid1080pAllowed && plan.multiplier == 2 && !sixtyToOneTwenty
         if hybrid2x || hybridHighRefresh,
             let baseLow = HybridInterpolator.lowSize(
-                for: size, maxHeight: plan.multiplier >= 3 ? 720 : hybridHeight,
-                allowIdentity: hybrid1080pAllowed && plan.multiplier == 2)
+                for: size, maxHeight: cappedMaxHeight,
+                allowIdentity: allowIdentityLow)
         {
             let preferredLow = HybridInterpolator.preferredVTLowSize(for: size, baseLow: baseLow)
             let candidates = preferredLow == baseLow ? [baseLow] : [preferredLow, baseLow]
@@ -405,7 +420,9 @@ actor FrameProcessor: VideoProcessingStage {
                     let hybrid = try HybridInterpolator(
                         size: size, low: low, multiplier: plan.multiplier, enablesMotionEstimation: enablesME,
                         windowMotionEstimation: windowMotionEstimationAllowed,
-                        highRefreshPacing: highRefreshPacingEnabled)
+                        highRefreshPacing: highRefreshPacingEnabled,
+                        sixtyToOneTwenty: sixtyToOneTwenty,
+                        highRefreshSizing: highRefreshSizingEnabled)
                     hybrid.hdr10ReferencePQOverride = settings.hdrDisplayStyle == .reference ? true : nil
                     self.hybrid = hybrid
                     let fallbackFrom = hybridLowFallbackFromSize
@@ -584,7 +601,7 @@ actor FrameProcessor: VideoProcessingStage {
             }
             activePair = nil
         }
-        if plan?.input != frame.size { try configure(size: frame.size) }
+        if plan?.input != frame.size { try configure(size: frame.size, transportDuration: frame.duration) }
         guard let plan else { throw PipelineError(AppText("处理计划未建立", "The processing plan has not been set.")) }
         let geometryChanged = previous.map { $0.original.contentRect != frame.contentRect } ?? false
         let didReset = resetHistory != .none || geometryChanged
@@ -1165,6 +1182,7 @@ actor FrameProcessor: VideoProcessingStage {
         var nextIndex = 0
         var resolvedMotion: HybridInterpolator.MotionFields?
         var awaitedMotion = false
+        var evaluatedPanMetrics = false
         do {
             for try await output in vtOutputs {
                 let vtReadyAt = mediaHostTime()
@@ -1228,7 +1246,11 @@ actor FrameProcessor: VideoProcessingStage {
                         preVTHUDInpaint: preVTHUDInpaintApplied,
                         motionOutcome: motionOutcome)
                     let fastPanBypass: Bool
-                    if nextIndex == 0 {
+                    let shouldEvaluatePanMetrics =
+                        !evaluatedPanMetrics
+                        && (resolvedMotion?.backward != nil || nextIndex == phases.count - 1)
+                    if shouldEvaluatePanMetrics {
+                        evaluatedPanMetrics = true
                         let needsMetrics = isFastPanGuardEnabled || hybrid.supportsAdaptiveFlowScale
                         let panMetrics: FastPanGuard.Metrics
                         if needsMetrics, let backward = resolvedMotion?.backward {
@@ -1582,12 +1604,14 @@ actor FrameProcessor: VideoProcessingStage {
             settings.contentMode == next.contentMode && settings.interpolation == next.interpolation
             && settings.backend == next.backend && settings.hybridQuality == next.hybridQuality
             && settings.upscaling == next.upscaling && settings.outputPreset == next.outputPreset
+            && settings.allowSixtyToOneTwenty == next.allowSixtyToOneTwenty
         let spatialOrOutputChanged =
             settings.upscaling != next.upscaling || settings.outputPreset != next.outputPreset
         let onlySpatialOrPresentationPolicy =
             spatialHotToggleEnabled
             && settings.contentMode == next.contentMode && settings.interpolation == next.interpolation
             && settings.backend == next.backend && settings.hybridQuality == next.hybridQuality
+            && settings.allowSixtyToOneTwenty == next.allowSixtyToOneTwenty
         let presentationModeChanged = settings.presentationMode != next.presentationMode
         settings = next
         usesStableWindowCadence = next.usesStableWindowCadence
@@ -1640,7 +1664,7 @@ actor FrameProcessor: VideoProcessingStage {
         hybridLowFallbackFromSize = nil
         hybridLowFallbackCount = 0
         hasDeliveredHybridMidpoint = false
-        presentation = LivePresentationController()
+        presentation = LivePresentationController(highRefreshPacing: highRefreshPacingEnabled)
         activePair = nil
         fastPanGuard.reset()
         fastPanGuardWasActive = false
@@ -1669,7 +1693,7 @@ actor FrameProcessor: VideoProcessingStage {
         hybridLowFallbackFromSize = nil
         hybridLowFallbackCount = 0
         hasDeliveredHybridMidpoint = false
-        presentation = LivePresentationController()
+        presentation = LivePresentationController(highRefreshPacing: highRefreshPacingEnabled)
         activePair = nil
         fastPanGuard.reset()
         fastPanGuardWasActive = false

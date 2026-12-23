@@ -4,9 +4,10 @@ import Foundation
 import Synchronization
 
 actor PipelineSession {
-    /// Opt in during power and pacing QA. OFF preserves the environment-only hold decision.
+    /// Follow `SessionDraft.allowSixtyToOneTwenty` when deciding whether to keep the performance hold active
+    /// (`PLAYGLIDE_HOLD_FOLLOWS_60_TO_120=0` restores the legacy environment-only hold decision for ABBA).
     static let holdFollowsSixtyToOneTwenty =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_HOLD_FOLLOWS_60_TO_120"] == "1"
+        ProcessInfo.processInfo.environment["PLAYGLIDE_HOLD_FOLLOWS_60_TO_120"] != "0"
 
     static func sixtyToOneTwentyForHold(
         settings: SessionDraft, followSettings: Bool = holdFollowsSixtyToOneTwenty,
@@ -57,6 +58,8 @@ actor PipelineSession {
     nonisolated let usesUserInteractiveQueue: Bool
     private let resetsOnColorModeChange: Bool
     private let allow120HzCapture: Bool
+    private let formatIs120Hz: Bool
+    private let formatInputSize: VideoSize?
     private let executorQueue: DispatchSerialQueue
     private let source: any VideoCaptureSource
     private let processor: FrameProcessor
@@ -113,6 +116,8 @@ actor PipelineSession {
         self.usesUserInteractiveQueue = useUserInteractiveQueue
         self.resetsOnColorModeChange = resetsOnColorModeChange
         self.allow120HzCapture = allow120HzCapture
+        self.formatIs120Hz = format.map { ContentCadence.isOneTwentyHzTransport($0.duration.seconds) } ?? false
+        self.formatInputSize = format?.size
         self.executorQueue = DispatchSerialQueue(
             label: "PlayGlide.pipeline.session",
             qos: useUserInteractiveQueue ? .userInteractive : .unspecified)
@@ -147,15 +152,21 @@ actor PipelineSession {
                     colorMode: settings.colorMode)
             }
         }
+        let inputSize = formatInputSize ?? (settings.source == .testPattern ? settings.inputPreset.size : nil)
+        let sixtyToOneTwenty = SixtyToOneTwentyPolicy.targetsHighRefresh(
+            settings: settings, inputSize: inputSize, transportIs120Hz: formatIs120Hz,
+            allow120HzCapture: allow120HzCapture)
         processor = FrameProcessor(
             settings: settings, generation: generation, mailbox: mailbox,
             preferFlowTextureViews: preferFlowTextureViews,
             useUserInteractiveQueue: useUserInteractiveQueue,
-            allow120HzCapture: allow120HzCapture
+            allow120HzCapture: allow120HzCapture,
+            formatIs120Hz: formatIs120Hz
         )
         mailbox.configureAudioSynchronization(
             generation, enabled: settings.source == .captureCard && settings.audioEnabled,
-            highRefreshMultiplier: settings.interpolation.rawValue)
+            highRefreshMultiplier: settings.interpolation.rawValue,
+            sixtyToOneTwenty: sixtyToOneTwenty)
     }
 
     @discardableResult
@@ -210,6 +221,7 @@ actor PipelineSession {
                             || previousSettings.backend != next.backend
                             || previousSettings.hybridQuality != next.hybridQuality
                             || previousSettings.presentationMode != next.presentationMode
+                            || previousSettings.allowSixtyToOneTwenty != next.allowSixtyToOneTwenty
                         if processingChanged {
                             detector.reset()
                             cadence = Self.makeCadence(
@@ -220,9 +232,15 @@ actor PipelineSession {
                             mailbox.flush(
                                 generation, fromSequence: frame.sequence,
                                 preserveAudioAnchor: true)
+                            let nextInputSize =
+                                formatInputSize ?? (next.source == .testPattern ? next.inputPreset.size : nil)
+                            let nextSixtyToOneTwenty = SixtyToOneTwentyPolicy.targetsHighRefresh(
+                                settings: next, inputSize: nextInputSize, transportIs120Hz: formatIs120Hz,
+                                allow120HzCapture: allow120HzCapture)
                             mailbox.configureAudioSynchronization(
                                 generation, enabled: next.source == .captureCard && next.audioEnabled,
-                                highRefreshMultiplier: next.interpolation.rawValue)
+                                highRefreshMultiplier: next.interpolation.rawValue,
+                                sixtyToOneTwenty: nextSixtyToOneTwenty)
                         }
                         let wantsHold = PerformanceHold.applies(to: next)
                         if wantsHold && hold == nil {

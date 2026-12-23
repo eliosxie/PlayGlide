@@ -432,6 +432,20 @@ enum SixtyToOneTwentyPolicy {
     ) -> Bool {
         envOverride ?? draft.allowSixtyToOneTwenty
     }
+
+    static func targetsHighRefresh(
+        settings: SessionDraft,
+        inputSize: VideoSize?,
+        transportIs120Hz: Bool,
+        allow120HzCapture: Bool = true,
+        envOverride: Bool? = SixtyToOneTwentyPolicy.envOverride
+    ) -> Bool {
+        guard allow120HzCapture, settings.source != .window, settings.interpolation == .double else { return false }
+        if transportIs120Hz { return true }
+        guard isEnabled(for: settings, envOverride: envOverride) else { return false }
+        if settings.hybridQuality == .fast720 { return true }
+        return inputSize.map { $0.pixels <= InputPreset.hd1080.size.pixels } ?? true
+    }
 }
 
 struct PreviewFrameRateRange: Sendable, Equatable {

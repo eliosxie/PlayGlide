@@ -151,9 +151,21 @@ struct MotionWaitTests {
     }
 
     @Test func highRefreshMotionDetailPoolCapacity() {
-        // 2× always retains 3 slots; 3×/4× expand lazily only when highRefreshPacing is enabled.
+        // 2× always retains 3 slots; 3×/4× and 60→120 expand lazily only when enabled.
         #expect(HybridInterpolator.motionDetailPoolCapacity(multiplier: 2, highRefreshPacing: false) == 3)
         #expect(HybridInterpolator.motionDetailPoolCapacity(multiplier: 2, highRefreshPacing: true) == 3)
+        #expect(
+            HybridInterpolator.motionDetailPoolCapacity(
+                multiplier: 2, highRefreshPacing: true, sixtyToOneTwenty: true, highRefreshSizing: true) == 6)
+        #expect(
+            HybridInterpolator.motionDetailPoolCapacity(
+                multiplier: 2, highRefreshPacing: true, sixtyToOneTwenty: true, highRefreshSizing: false) == 3)
+        #expect(
+            HybridInterpolator.motionDetailPoolCapacity(
+                multiplier: 2, highRefreshPacing: true, sixtyToOneTwenty: false, highRefreshSizing: true) == 3)
+        #expect(
+            HybridInterpolator.motionDetailPoolCapacity(
+                multiplier: 2, highRefreshPacing: false, sixtyToOneTwenty: true, highRefreshSizing: true) == 3)
         #expect(HybridInterpolator.motionDetailPoolCapacity(multiplier: 3, highRefreshPacing: false) == 3)
         #expect(HybridInterpolator.motionDetailPoolCapacity(multiplier: 3, highRefreshPacing: true) == 6)
         #expect(HybridInterpolator.motionDetailPoolCapacity(multiplier: 4, highRefreshPacing: false) == 3)
