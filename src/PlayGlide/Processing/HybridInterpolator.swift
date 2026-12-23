@@ -221,6 +221,7 @@ final class HybridInterpolator {
         let useAnchorMap: Bool
         let restoresStatic: Bool
         let motionFlags: UInt32
+        let computeFastPath: Bool
     }
 
     final class SelectMotionPipelineCache: Sendable {
@@ -243,6 +244,7 @@ final class HybridInterpolator {
         let shrinkChroma: any MTLComputePipelineState
         let buildStaticAnchorMap: any MTLComputePipelineState
         let updateHUDPersistMap: any MTLComputePipelineState
+        let updateHUDPersistMapFast: any MTLComputePipelineState
         let poolOpqZoneRaw4x: any MTLComputePipelineState
         let poolGradZoneSparseTG4x: any MTLComputePipelineState
         let gateOpqSeedsTG: any MTLComputePipelineState
@@ -319,6 +321,11 @@ final class HybridInterpolator {
     /// (`PLAYGLIDE_FULL_RES_FORWARD_ME=1` opts in; default OFF restores `v1.6.8` half-resolution forward ME).
     static let fullResForwardMotionEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_FULL_RES_FORWARD_ME"] == "1"
+    /// Bit-exact compute fast-paths for `updateHUDPersistMap` (calm early-out, drop redundant `lowAChroma`/
+    /// `lowBChroma` reads, pre-`sqrt` gate) and `selectMotion` (pre-read `anchorMap` early-out skipping `lowBlur`);
+    /// default ON (`PLAYGLIDE_COMPUTE_FASTPATH=0` restores exact baseline kernels for single-binary ABBA).
+    static let computeFastPathEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_COMPUTE_FASTPATH"] != "0"
 
     static func selectMotionFeatureFlags(
         lowStaticPanGuard: Bool,
@@ -491,6 +498,8 @@ final class HybridInterpolator {
     var inlineAnchorChromaOverride: Bool?
     var singleSideDetailDampOverride: Bool?
     var unverifiedCASDampOverride: Bool?
+    var computeFastPathOverride: Bool?
+    var resolvedComputeFastPath: Bool { computeFastPathOverride ?? computeFastPathEnabled }
     var effectiveSelectMotionFeatureFlags: Int {
         Self.selectMotionFeatureFlags(
             lowStaticPanGuard: lowStaticPanGuardOverride ?? Self.lowStaticPanGuardEnabled,
@@ -547,6 +556,7 @@ final class HybridInterpolator {
     let adaptiveScaleHDEnabled: Bool
     let windowMotionEstimationEnabled: Bool
     let highRefreshPacingEnabled: Bool
+    let computeFastPathEnabled: Bool
 
     /// Lazily sizes the precomputed motion-detail texture pool so multi-phase 3×/4× bursts
     /// (emitting 2–3 generated frames within ~7–11 ms) never exhaust slots and fall back to inline
@@ -786,11 +796,13 @@ final class HybridInterpolator {
         adaptiveScaleHD: Bool = adaptiveScaleHDEnabled,
         windowMotionEstimation: Bool = windowMotionEstimationEnabled,
         highRefreshPacing: Bool = LivePresentationController.highRefreshPacingEnabled,
-        fullResForwardMotion: Bool = fullResForwardMotionEnabled
+        fullResForwardMotion: Bool = fullResForwardMotionEnabled,
+        computeFastPath: Bool = HybridInterpolator.computeFastPathEnabled
     ) throws {
         self.adaptiveScaleHDEnabled = adaptiveScaleHD
         self.windowMotionEstimationEnabled = windowMotionEstimation
         self.highRefreshPacingEnabled = highRefreshPacing
+        self.computeFastPathEnabled = computeFastPath
         let clampedMultiplier = (multiplier == 3 || multiplier == 4) ? multiplier : 2
         let motionEnabled = enablesMotionEstimation ?? detailMode.usesMotion
         let format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
@@ -965,7 +977,9 @@ final class HybridInterpolator {
         constants.setConstantValue(&restoreStatic, type: .bool, index: 7)
         constants.setConstantValue(&useAnchorMap, type: .bool, index: 8)
         var chromaticRescue = HybridInterpolator.chromaticRescueEnabled
+        var computeFastPath = key.computeFastPath
         constants.setConstantValue(&chromaticRescue, type: .bool, index: 10)
+        constants.setConstantValue(&computeFastPath, type: .bool, index: 11)
         let function = try library.makeFunction(name: "selectMotion", constantValues: constants)
         let descriptor = MTLComputePipelineDescriptor()
         descriptor.computeFunction = function
@@ -1007,9 +1021,24 @@ final class HybridInterpolator {
             constants.setConstantValue(&restoreStatic, type: .bool, index: 7)
             constants.setConstantValue(&useAnchorMap, type: .bool, index: 8)
             var chromaticRescue = HybridInterpolator.chromaticRescueEnabled
+            var computeFastPath = false
             constants.setConstantValue(&chromaticRescue, type: .bool, index: 10)
-            return try device.makeComputePipelineState(
-                function: try library.makeFunction(name: name, constantValues: constants))
+            constants.setConstantValue(&computeFastPath, type: .bool, index: 11)
+            let function = try library.makeFunction(name: name, constantValues: constants)
+            let descriptor = MTLComputePipelineDescriptor()
+            descriptor.computeFunction = function
+            descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = true
+            return try device.makeComputePipelineState(descriptor: descriptor, options: [], reflection: nil)
+        }
+        func persistPipeline(fastPath: Bool) throws -> any MTLComputePipelineState {
+            let constants = MTLFunctionConstantValues()
+            var computeFastPath = fastPath
+            constants.setConstantValue(&computeFastPath, type: .bool, index: 11)
+            let function = try library.makeFunction(name: "updateHUDPersistMap", constantValues: constants)
+            let descriptor = MTLComputePipelineDescriptor()
+            descriptor.computeFunction = function
+            descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = true
+            return try device.makeComputePipelineState(descriptor: descriptor, options: [], reflection: nil)
         }
         var prewarmedSelect: [SelectMotionSpecKey: any MTLComputePipelineState] = [:]
         let hdrModeBits = PreviewImageRenderer.hdr10ShaderModeBits(
@@ -1024,7 +1053,7 @@ final class HybridInterpolator {
                     let flags = UInt32(hdrBits | preVTBit | featureFlags)
                     let key = SelectMotionSpecKey(
                         hasForwardMotion: true, sampleMid: sampledMid, useAnchorMap: true,
-                        restoresStatic: true, motionFlags: flags)
+                        restoresStatic: true, motionFlags: flags, computeFastPath: Self.computeFastPathEnabled)
                     if let pso = try? makeSpecializedSelectMotionPipeline(
                         device: device, library: library, key: key)
                     {
@@ -1048,7 +1077,8 @@ final class HybridInterpolator {
             shrinkLuma: try pipeline("shrinkLuma", nv12: true),
             shrinkChroma: try pipeline("shrinkChroma", nv12: true),
             buildStaticAnchorMap: try simpleCompute("buildStaticAnchorMap"),
-            updateHUDPersistMap: try simpleCompute("updateHUDPersistMap"),
+            updateHUDPersistMap: try persistPipeline(fastPath: false),
+            updateHUDPersistMapFast: try persistPipeline(fastPath: true),
             poolOpqZoneRaw4x: try simpleCompute("poolOpqZoneRaw4x"),
             poolGradZoneSparseTG4x: try simpleCompute("poolGradZoneSparseTG4x"),
             gateOpqSeedsTG: try simpleCompute("gateOpqSeedsTG"),
@@ -1130,7 +1160,8 @@ final class HybridInterpolator {
     ) throws -> any MTLComputePipelineState {
         let key = SelectMotionSpecKey(
             hasForwardMotion: hasForwardMotion, sampleMid: sampleMid, useAnchorMap: useAnchorMap,
-            restoresStatic: restoresStatic, motionFlags: UInt32(motionFlags))
+            restoresStatic: restoresStatic, motionFlags: UInt32(motionFlags),
+            computeFastPath: resolvedComputeFastPath)
         if let cached = pipelines.specializedSelectMotion.lookup(key) {
             return cached
         }
@@ -1204,7 +1235,9 @@ final class HybridInterpolator {
                 threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
             if shouldAdvancePersist, let (prevPersist, nextPersist) = persistPair {
                 var sceneMode: UInt32 = (lastSceneMoving ? 1 : 0) | (hudPersistNeedsClear ? 2 : 0)
-                encoder.setComputePipelineState(pipelines.updateHUDPersistMap)
+                let persistPipeline =
+                    resolvedComputeFastPath ? pipelines.updateHUDPersistMapFast : pipelines.updateHUDPersistMap
+                encoder.setComputePipelineState(persistPipeline)
                 encoder.setTexture(lowA.luma, index: 0)
                 encoder.setTexture(lowA.chroma, index: 1)
                 encoder.setTexture(lowB.luma, index: 2)

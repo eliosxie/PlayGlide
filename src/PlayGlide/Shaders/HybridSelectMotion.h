@@ -3,7 +3,7 @@
 // Callers must define:
 //   PG_SELECT_HAS_FORWARD, PG_SELECT_SAMPLE_MID, PG_SELECT_CHROMATIC_RESCUE,
 //   PG_SELECT_HAS_ANCHOR_PARAM (0 or 1), PG_SELECT_USE_ANCHOR_MAP,
-//   PG_SELECT_FLAGS, PG_SELECT_RESTORE_STATIC
+//   PG_SELECT_FLAGS, PG_SELECT_RESTORE_STATIC, PG_SELECT_COMPUTE_FASTPATH
 #if PG_SELECT_HAS_ANCHOR_PARAM
 #define PG_READ_ANCHOR_BITS(coord) uint(fma(float(anchorMap.read(coord).r), 255.0f, 0.5f))
 #else
@@ -31,10 +31,20 @@
     bool fastPanRescue96 = (motionFlags & 524288u) != 0u;
     bool inlineAnchorChroma = (motionFlags & 1048576u) != 0u;
     bool lowStatic = false;
+    bool hasCachedAnchorBits = false;
+    uint cachedAnchorBits = 0u;
     if (PG_SELECT_RESTORE_STATIC) {
-        half3 la = lowBlur(lowA, lowAChroma, uv, hdrMode);
-        half3 lb = lowBlur(lowB, lowBChroma, uv, hdrMode);
-        lowStatic = length(la - lb) < half(0.012);
+        bool skipLowBlur = false;
+        if (PG_SELECT_COMPUTE_FASTPATH && PG_SELECT_USE_ANCHOR_MAP && (PG_SELECT_SAMPLE_MID || preVTActive)) {
+            cachedAnchorBits = PG_READ_ANCHOR_BITS(gid);
+            hasCachedAnchorBits = true;
+            skipLowBlur = (cachedAnchorBits & 1u) == 0u;
+        }
+        if (!skipLowBlur) {
+            half3 la = lowBlur(lowA, lowAChroma, uv, hdrMode);
+            half3 lb = lowBlur(lowB, lowBChroma, uv, hdrMode);
+            lowStatic = length(la - lb) < half(0.012);
+        }
     }
     float fwdScale = motionScale.z;
     float2 gridSize = float2(motion.get_width(), motion.get_height());
@@ -108,7 +118,7 @@
         bool hasPDAnchor = false;
         if (needsAnchorCheck) {
             if (PG_SELECT_USE_ANCHOR_MAP) {
-                uint anchorBits = PG_READ_ANCHOR_BITS(gid);
+                uint anchorBits = hasCachedAnchorBits ? cachedAnchorBits : PG_READ_ANCHOR_BITS(gid);
                 lowStatic = (anchorBits & 1u) != 0u;
                 chromaAnchorHit = (anchorBits & 4u) != 0u;
                 persistentHUD = (anchorBits & 8u) != 0u;
@@ -161,7 +171,7 @@
     if (lowStatic && centerSmall) {
         half zOut = half(2.0);
         if (PG_SELECT_USE_ANCHOR_MAP && preVTActive
-            && (PG_READ_ANCHOR_BITS(gid) & 0xf0u) != 0u) {
+            && ((hasCachedAnchorBits ? cachedAnchorBits : PG_READ_ANCHOR_BITS(gid)) & 0xf0u) != 0u) {
             zOut += half(4.0);
         }
         detailOut.write(half4(half(0.0), half(0.0), zOut, half(0.0)), gid);
@@ -760,7 +770,7 @@
                             if (rescueW > max(half(0.15), min(wA, wB) * half(0.85))) {
                                 bool onStaticHUDStroke;
                                 if (PG_SELECT_USE_ANCHOR_MAP) {
-                                    onStaticHUDStroke = (PG_READ_ANCHOR_BITS(gid) & 1u) != 0u;
+                                    onStaticHUDStroke = ((hasCachedAnchorBits ? cachedAnchorBits : PG_READ_ANCHOR_BITS(gid)) & 1u) != 0u;
                                 } else {
                                     half cAY = saturate(nv12Luma(lowA.sample(linearSampler, uv).r));
                                     half cBY = saturate(nv12Luma(lowB.sample(linearSampler, uv).r));
@@ -858,7 +868,7 @@
             bool chromaCollapsed = (aSat >= half(0.032))
                 && ((cCollapse >= half(0.026)) || (abs(la0 - midY) >= half(0.07)));
             allowMovingOverFlat = hasMovingCenter
-                && (!PG_SELECT_USE_ANCHOR_MAP || (PG_READ_ANCHOR_BITS(gid) & 8u) == 0u);
+                && (!PG_SELECT_USE_ANCHOR_MAP || ((hasCachedAnchorBits ? cachedAnchorBits : PG_READ_ANCHOR_BITS(gid)) & 8u) == 0u);
             allowStaticSelfOverlap = lumaCollapsed || (useChroma && chromaCollapsed) || allowMovingOverFlat;
         }
         if (!lowStatic || allowStaticSelfOverlap) {
@@ -909,7 +919,7 @@
             half midLap = abs(fma(half(4.0), midY, -(midY1 + midY2 + midY3 + midY4)));
             bool onStaticHUDStroke;
             if (PG_SELECT_USE_ANCHOR_MAP) {
-                uint aBits = PG_READ_ANCHOR_BITS(gid);
+                uint aBits = hasCachedAnchorBits ? cachedAnchorBits : PG_READ_ANCHOR_BITS(gid);
                 // Persistent HUD (bit 3) always stays locked; transient 1-pair static anchor (bit 0) yields
                 // only when a slow-moving self-overlapping icon collapsed in vtMid (allowStaticSelfOverlap).
                 onStaticHUDStroke = ((aBits & 8u) != 0u) || (((aBits & 1u) != 0u) && !relaxStatic);
@@ -1208,7 +1218,7 @@
     half packedW = bilateralRescued ? (wB + half(4.0)) : (hudDisoccluded ? (wB + half(2.0)) : wB);
     half packedZ = lowStatic ? (wA + half(2.0)) : wA;
     if (PG_SELECT_USE_ANCHOR_MAP && preVTActive) {
-        if ((PG_READ_ANCHOR_BITS(gid) & 0xf0u) != 0u) {
+        if (((hasCachedAnchorBits ? cachedAnchorBits : PG_READ_ANCHOR_BITS(gid)) & 0xf0u) != 0u) {
             packedZ += half(4.0);
         }
     }

@@ -126,6 +126,19 @@ struct MotionWaitTests {
         }
     }
 
+    @Test func hybridShaderSpecAndComputeFastPathAreDefaultOnWithOptOutSwitches() {
+        if ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_SHADER_SPEC"] != "0" {
+            #expect(PreviewImageRenderer.hybridShaderSpecEnabled)
+        } else {
+            #expect(!PreviewImageRenderer.hybridShaderSpecEnabled)
+        }
+        if ProcessInfo.processInfo.environment["PLAYGLIDE_COMPUTE_FASTPATH"] != "0" {
+            #expect(HybridInterpolator.computeFastPathEnabled)
+        } else {
+            #expect(!HybridInterpolator.computeFastPathEnabled)
+        }
+    }
+
     @Test func windowMotionEstimationInputSupportRespectsToggle() {
         let nv12 = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         let bgra = kCVPixelFormatType_32BGRA

@@ -38,6 +38,13 @@ constant bool previewSpecSameMotionLowSize [[function_constant(27)]];
 constant bool previewHasAnchorMap [[function_constant(28)]];
 constant bool previewChromaticRescue [[function_constant(29)]];
 constant bool previewSpecChromaJBU [[function_constant(30)]];
+constant bool previewUseExtSpec [[function_constant(31)]];
+constant bool previewSpecPreVTApplied [[function_constant(32)]];
+constant bool previewSpecExactPhase [[function_constant(33)]];
+constant bool previewSpecHasCAS [[function_constant(34)]];
+constant bool previewSpecRCASHDRTextGuard [[function_constant(35)]];
+constant bool previewSpecSingleSideDetailDamp [[function_constant(36)]];
+constant bool previewSpecUnverifiedCASDamp [[function_constant(37)]];
 constant bool previewChromaticRescueActive = previewSampleMid &&
     (is_function_constant_defined(previewChromaticRescue) ? previewChromaticRescue : false);
 struct PreviewVertex {
@@ -610,6 +617,7 @@ kernel void previewSelectMotion(
 #define PG_SELECT_USE_ANCHOR_MAP false
 #define PG_SELECT_FLAGS uint(motionScale.w + 0.5f)
 #define PG_SELECT_RESTORE_STATIC (weights.y > 0.5f)
+#define PG_SELECT_COMPUTE_FASTPATH false
 #include "HybridSelectMotion.h"
 #undef PG_SELECT_HAS_FORWARD
 #undef PG_SELECT_SAMPLE_MID
@@ -618,6 +626,7 @@ kernel void previewSelectMotion(
 #undef PG_SELECT_USE_ANCHOR_MAP
 #undef PG_SELECT_FLAGS
 #undef PG_SELECT_RESTORE_STATIC
+#undef PG_SELECT_COMPUTE_FASTPATH
 }
 // Fused single-pass hybrid midpoint decode directly to 10-bit/8-bit preview drawable,
 // eliminating the 12.4 MB 4K 420v intermediate round-trip and its 8-bit quantization loss.
@@ -703,8 +712,9 @@ fragment half4 previewHybridFragment(
         return half4(half3(0.0h), half(1.0));
     }
     uint postFlags = uint(u.post.y + 0.5f);
+    bool extSpec = previewUseSpec && previewUseExtSpec;
     bool hdr10Deband = previewUseSpec ? previewSpecHDR10Deband : ((postFlags & 2u) != 0u);
-    bool rcasHDRTextGuard = (postFlags & 4u) != 0u;
+    bool rcasHDRTextGuard = extSpec ? previewSpecRCASHDRTextGuard : ((postFlags & 4u) != 0u);
     bool chromaJBU = previewUseSpec ? previewSpecChromaJBU : ((postFlags & 8u) != 0u);
     if ((!previewUseSpec || previewSpecCompare) && u.split.x > 0.5f && px.x < u.split.y) {
         half3 orig;
@@ -748,9 +758,9 @@ fragment half4 previewHybridFragment(
     constexpr bool haloSuppress = true;
     constexpr bool bilateralFlowRescue = true;
     bool vtBorderGuard = previewUseSpec ? previewSpecVTBorderGuard : ((qualityFlags & 8192u) != 0u);
-    bool exactPhaseActive = (qualityFlags & 131072u) != 0u;
-    bool singleSideDetailDamp = (qualityFlags & 262144u) != 0u;
-    bool unverifiedCASDamp = (qualityFlags & 524288u) != 0u;
+    bool exactPhaseActive = extSpec ? previewSpecExactPhase : ((qualityFlags & 131072u) != 0u);
+    bool singleSideDetailDamp = extSpec ? previewSpecSingleSideDetailDamp : ((qualityFlags & 262144u) != 0u);
+    bool unverifiedCASDamp = extSpec ? previewSpecUnverifiedCASDamp : ((qualityFlags & 524288u) != 0u);
     constexpr bool chromaStaticAnchor = true;
     half4 md = half4(0.0);
     bool lowStatic = false;
@@ -906,9 +916,10 @@ fragment half4 previewHybridFragment(
     float2 motionUV = uv;
     bool motionRefIsB = false;
     if (previewHasMotion && detailScale > half(0.01)) {
-        bool isSameSelectAndLow =
-            motionDetail.get_width() == lowMidTex.get_width()
-            && motionDetail.get_height() == lowMidTex.get_height();
+        bool isSameSelectAndLow = (extSpec && previewSpecSameMotionLowSize)
+            ? true
+            : (motionDetail.get_width() == lowMidTex.get_width()
+                && motionDetail.get_height() == lowMidTex.get_height());
         if (edgeRefine && !exactPhaseActive && (!bilateralRescue || isSameSelectAndLow)
             && (!spatialMovingDetail || pairedConfidence == half(0.0))) {
             float2 mdCenter, mdFrac, p00, p10, p01, p11;
@@ -1080,7 +1091,7 @@ fragment half4 previewHybridFragment(
                 }
             }
             bool rejectUncontaminatedDisocc = false;
-            bool hudDehaloV2 = (qualityFlags & 65536u) == 0u;
+            bool hudDehaloV2 = extSpec ? !previewSpecPreVTApplied : ((qualityFlags & 65536u) == 0u);
             bool verifiedHUDDisocc = false;
             if (hudDehalo) {
                 if (wB > half(0.70) && wA < half(0.05)) {
@@ -1335,7 +1346,7 @@ fragment half4 previewHybridFragment(
             }
         }
     }
-    bool preVTApplied = (qualityFlags & 65536u) != 0u;
+    bool preVTApplied = extSpec ? previewSpecPreVTApplied : ((qualityFlags & 65536u) != 0u);
     bool baseAllowStroke = !appliedMotion
         || (staticContourGuard && (!hasBilateralMotion || bilateralRescue));
     bool allowStrokeRecover = baseAllowStroke || (preVTApplied && previewHasAnchorMap);
@@ -1647,7 +1658,7 @@ fragment half4 previewHybridFragment(
     half casGain = adaptiveCAS ? half(1.45) * (half(1.0) - half(0.65) * motionConf) : half(1.0);
     casGain *= (half(1.0) - max(half(0.88) * haloSuppressW, half(0.55) * unverifiedMotionCASDamp)) * (half(1.0) - vtBorderCorruptW);
     half casStrength = half(u.weights.z) * casGain * detailScale;
-    if (casStrength > half(0.001)) {
+    if ((!extSpec || previewSpecHasCAS) && casStrength > half(0.001)) {
         float2 casStep = 0.75f / float2(lowMidTex.get_width(), lowMidTex.get_height());
         float2 uvN = motionOOBGuard ? clamp(uv + float2(0.0f, -casStep.y), src.clampRect.xy, src.clampRect.zw) : (uv + float2(0.0f, -casStep.y));
         float2 uvS = motionOOBGuard ? clamp(uv + float2(0.0f,  casStep.y), src.clampRect.xy, src.clampRect.zw) : (uv + float2(0.0f,  casStep.y));

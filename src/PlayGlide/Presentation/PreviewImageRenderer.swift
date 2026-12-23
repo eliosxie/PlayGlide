@@ -93,6 +93,14 @@ final class PreviewImageRenderer {
         let format: UInt
         let specialization: PreviewSpecialization?
     }
+    private struct ExtendedHybridSpecialization: Hashable {
+        let preVTApplied: Bool
+        let exactPhase: Bool
+        let hasCAS: Bool
+        let rcasHDRTextGuard: Bool
+        let singleSideDetailDamp: Bool
+        let unverifiedCASDamp: Bool
+    }
     private struct HybridSpecialization: Hashable {
         let compare: Bool
         let windowAA: Bool
@@ -106,6 +114,7 @@ final class PreviewImageRenderer {
         let vtBorderGuard: Bool
         let sameMotionLowSize: Bool
         let chromaJBU: Bool
+        let extended: ExtendedHybridSpecialization?
     }
     private struct HybridPipelineKey: Hashable {
         let format: UInt
@@ -161,6 +170,11 @@ final class PreviewImageRenderer {
     /// with 8×-scaled FP16 2×2 hull-escape CCLM; default ON (`PLAYGLIDE_CHROMA_JBU=0` restores exact
     /// bilinear baseline for single-binary ABBA).
     static let chromaJBUEnabled = ProcessInfo.processInfo.environment["PLAYGLIDE_CHROMA_JBU"] != "0"
+    /// Specializes `preVTApplied`, `exactPhaseActive`, `hasCAS`, `rcasHDRTextGuard`, `singleSideDetailDamp`,
+    /// and `unverifiedCASDamp` as MSL `function_constant(31..37)` in `previewHybridFragment` to shrink live
+    /// register pressure on Apple Silicon SIMD32 (`PLAYGLIDE_HYBRID_SHADER_SPEC=0` restores runtime flags).
+    static let hybridShaderSpecEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_SHADER_SPEC"] != "0"
 
     static func effectiveHybridSharpenStrength(recipeSharpen: Float, suppressCAS: Bool) -> Float {
         suppressCAS ? 0 : recipeSharpen
@@ -211,6 +225,7 @@ final class PreviewImageRenderer {
     var globalRCASOverride: Float?
     var rcasHDRTextGuardOverride: Bool?
     var chromaJBUOverride: Bool?
+    var hybridShaderSpecOverride: Bool?
     var hdr10ReferencePQOverride: Bool?
     var spatialSymmetricSharpenOverride: Bool?
     var windowMotionEstimationOverride: Bool?
@@ -225,6 +240,9 @@ final class PreviewImageRenderer {
         rcasHDRTextGuardOverride ?? Self.rcasHDRTextGuardEnabled
     }
     private var resolvedChromaJBU: Bool { chromaJBUOverride ?? Self.chromaJBUEnabled }
+    private var resolvedHybridShaderSpec: Bool {
+        hybridShaderSpecOverride ?? Self.hybridShaderSpecEnabled
+    }
     /// The frame whose MetalFX output is still in the upscaler's output texture.
     private var spatialKey: Key?
     private var reusedSpatialOutput = false
@@ -1029,6 +1047,18 @@ final class PreviewImageRenderer {
         let canUsePrecomputed =
             !hasSelectOverride
             && (tripleExactPhaseOverride == nil || effectiveExactPhase == recipe.exactPhaseCorrection)
+        let effectiveSharpenStrength = Self.effectiveHybridSharpenStrength(
+            recipeSharpen: recipe.sharpenStrength, suppressCAS: suppressCAS)
+        let extendedSpec: ExtendedHybridSpecialization? =
+            resolvedHybridShaderSpec
+            ? ExtendedHybridSpecialization(
+                preVTApplied: recipe.preVTHUDInpaintApplied,
+                exactPhase: effectiveExactPhase,
+                hasCAS: effectiveSharpenStrength > 0.0005,
+                rcasHDRTextGuard: resolvedRCASHDRTextGuard,
+                singleSideDetailDamp: (effectiveComposeFlags & 262144) != 0,
+                unverifiedCASDamp: (effectiveComposeFlags & 524288) != 0)
+            : nil
         func makeHybridSpec(hasMotion: Bool) -> HybridSpecialization? {
             guard !recipe.isBGRA else { return nil }
             let sameMotionLowSize =
@@ -1045,7 +1075,8 @@ final class PreviewImageRenderer {
                 identityLow: identityLow,
                 vtBorderGuard: effectiveVTBorderGuard,
                 sameMotionLowSize: sameMotionLowSize,
-                chromaJBU: resolvedChromaJBU)
+                chromaJBU: resolvedChromaJBU,
+                extended: extendedSpec)
         }
         let allowMotion =
             !recipe.isBGRA || (windowMotionEstimationOverride ?? HybridInterpolator.windowMotionEstimationEnabled)
@@ -1195,8 +1226,6 @@ final class PreviewImageRenderer {
             (stabilizesSpatialDetail ? 8 : 0) | (identityLow ? 64 : 0) | (effectiveVTBorderGuard ? 8192 : 0)
             | (recipe.preVTHUDInpaintApplied ? 65536 : 0) | (effectiveExactPhase ? 131072 : 0)
             | effectiveComposeFlags
-        let effectiveSharpenStrength = Self.effectiveHybridSharpenStrength(
-            recipeSharpen: recipe.sharpenStrength, suppressCAS: suppressCAS)
         var uniforms = HybridPreviewUniforms(
             primary: primaryUniforms,
             split: SIMD4<Float>(
@@ -1278,15 +1307,45 @@ final class PreviewImageRenderer {
                     chromaJBU: Self.chromaJBUEnabled)
                 _ = try? renderPipeline(for: format, specialization: pSpec)
                 for borderGuard in [false, true] {
-                    let hSpec = HybridSpecialization(
-                        compare: false, windowAA: false, hasRCAS: hasRCAS, hdrMode: mode.hdrMode,
-                        colorMode: mode.colorMode, hdr10Deband: true, ditherEnabled: ditherEnabled,
-                        spatialMovingDetail: false, identityLow: false,
-                        vtBorderGuard: borderGuard, sameMotionLowSize: true,
-                        chromaJBU: Self.chromaJBUEnabled)
-                    _ = try? hybridRenderPipeline(for: format, hasMotion: true, specialization: hSpec)
-                    _ = try? hybridRenderPipeline(
-                        for: format, hasMotion: true, hasAnchorMap: true, specialization: hSpec)
+                    if resolvedHybridShaderSpec {
+                        let baseExt = ExtendedHybridSpecialization(
+                            preVTApplied: false, exactPhase: false, hasCAS: true,
+                            rcasHDRTextGuard: resolvedRCASHDRTextGuard,
+                            singleSideDetailDamp: HybridInterpolator.singleSideDetailDampEnabled,
+                            unverifiedCASDamp: HybridInterpolator.unverifiedCASDampEnabled)
+                        let preVTExt = ExtendedHybridSpecialization(
+                            preVTApplied: true, exactPhase: false, hasCAS: true,
+                            rcasHDRTextGuard: resolvedRCASHDRTextGuard,
+                            singleSideDetailDamp: HybridInterpolator.singleSideDetailDampEnabled,
+                            unverifiedCASDamp: HybridInterpolator.unverifiedCASDampEnabled)
+                        let hSpec = HybridSpecialization(
+                            compare: false, windowAA: false, hasRCAS: hasRCAS, hdrMode: mode.hdrMode,
+                            colorMode: mode.colorMode, hdr10Deband: true, ditherEnabled: ditherEnabled,
+                            spatialMovingDetail: false, identityLow: false,
+                            vtBorderGuard: borderGuard, sameMotionLowSize: true,
+                            chromaJBU: Self.chromaJBUEnabled, extended: baseExt)
+                        let hSpecPreVT = HybridSpecialization(
+                            compare: false, windowAA: false, hasRCAS: hasRCAS, hdrMode: mode.hdrMode,
+                            colorMode: mode.colorMode, hdr10Deband: true, ditherEnabled: ditherEnabled,
+                            spatialMovingDetail: false, identityLow: false,
+                            vtBorderGuard: borderGuard, sameMotionLowSize: true,
+                            chromaJBU: Self.chromaJBUEnabled, extended: preVTExt)
+                        _ = try? hybridRenderPipeline(for: format, hasMotion: true, specialization: hSpec)
+                        _ = try? hybridRenderPipeline(
+                            for: format, hasMotion: true, hasAnchorMap: true, specialization: hSpec)
+                        _ = try? hybridRenderPipeline(
+                            for: format, hasMotion: true, hasAnchorMap: true, specialization: hSpecPreVT)
+                    } else {
+                        let hSpec = HybridSpecialization(
+                            compare: false, windowAA: false, hasRCAS: hasRCAS, hdrMode: mode.hdrMode,
+                            colorMode: mode.colorMode, hdr10Deband: true, ditherEnabled: ditherEnabled,
+                            spatialMovingDetail: false, identityLow: false,
+                            vtBorderGuard: borderGuard, sameMotionLowSize: true,
+                            chromaJBU: Self.chromaJBUEnabled, extended: nil)
+                        _ = try? hybridRenderPipeline(for: format, hasMotion: true, specialization: hSpec)
+                        _ = try? hybridRenderPipeline(
+                            for: format, hasMotion: true, hasAnchorMap: true, specialization: hSpec)
+                    }
                 }
             }
         }
@@ -1312,7 +1371,10 @@ final class PreviewImageRenderer {
         var chromaticRescue = HybridInterpolator.chromaticRescueEnabled
         constants.setConstantValue(&chromaticRescue, type: .bool, index: 29)
         let function = try renderLibrary.makeFunction(name: "previewSelectMotion", constantValues: constants)
-        let pipeline = try device.makeComputePipelineState(function: function)
+        let descriptor = MTLComputePipelineDescriptor()
+        descriptor.computeFunction = function
+        descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = true
+        let pipeline = try device.makeComputePipelineState(descriptor: descriptor, options: [], reflection: nil)
         selectMotionPipelines[key] = pipeline
         pipelineCreations += 1
         return pipeline
@@ -1403,6 +1465,20 @@ final class PreviewImageRenderer {
             constants.setConstantValue(&cVTBorderGuard, type: .bool, index: 26)
             constants.setConstantValue(&cSameMotionLowSize, type: .bool, index: 27)
             constants.setConstantValue(&cHasAnchorMap, type: .bool, index: 28)
+            var cUseExtSpec = s?.extended != nil
+            var cPreVTApplied = s?.extended?.preVTApplied ?? false
+            var cExactPhase = s?.extended?.exactPhase ?? false
+            var cHasCAS = s?.extended?.hasCAS ?? false
+            var cRCASHDRTextGuard = s?.extended?.rcasHDRTextGuard ?? false
+            var cSingleSideDetailDamp = s?.extended?.singleSideDetailDamp ?? false
+            var cUnverifiedCASDamp = s?.extended?.unverifiedCASDamp ?? false
+            constants.setConstantValue(&cUseExtSpec, type: .bool, index: 31)
+            constants.setConstantValue(&cPreVTApplied, type: .bool, index: 32)
+            constants.setConstantValue(&cExactPhase, type: .bool, index: 33)
+            constants.setConstantValue(&cHasCAS, type: .bool, index: 34)
+            constants.setConstantValue(&cRCASHDRTextGuard, type: .bool, index: 35)
+            constants.setConstantValue(&cSingleSideDetailDamp, type: .bool, index: 36)
+            constants.setConstantValue(&cUnverifiedCASDamp, type: .bool, index: 37)
             fragment = try renderLibrary.makeFunction(name: "previewHybridFragment", constantValues: constants)
         }
         let descriptor = MTLRenderPipelineDescriptor()

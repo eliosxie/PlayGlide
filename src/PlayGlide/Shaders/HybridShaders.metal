@@ -8,6 +8,7 @@ constant uint selectSpecFlags [[function_constant(6)]];
 constant bool selectSpecRestoreStatic [[function_constant(7)]];
 constant bool selectUseAnchorMap [[function_constant(8)]];
 constant bool hybridChromaticRescue [[function_constant(10)]];
+constant bool hybridComputeFastPath [[function_constant(11)]];
 constant bool hybridChromaticRescueActive = sampleMid &&
     (is_function_constant_defined(hybridChromaticRescue) ? hybridChromaticRescue : false);
 static inline half3 sourceColor(texture2d<half, access::sample> image, texture2d<half, access::sample> chroma,
@@ -199,6 +200,7 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
 #define PG_SELECT_USE_ANCHOR_MAP selectUseAnchorMap
 #define PG_SELECT_FLAGS selectSpecFlags
 #define PG_SELECT_RESTORE_STATIC selectSpecRestoreStatic
+#define PG_SELECT_COMPUTE_FASTPATH hybridComputeFastPath
 #include "HybridSelectMotion.h"
 #undef PG_SELECT_HAS_FORWARD
 #undef PG_SELECT_SAMPLE_MID
@@ -207,6 +209,7 @@ kernel void selectMotion(texture2d<half, access::sample> lowA [[texture(0)]],
 #undef PG_SELECT_USE_ANCHOR_MAP
 #undef PG_SELECT_FLAGS
 #undef PG_SELECT_RESTORE_STATIC
+#undef PG_SELECT_COMPUTE_FASTPATH
 }
 // A pixel that is unchanged in both native sources and in their blurred downscaled copies keeps the
 // native value; elsewhere VT's midpoint is upscaled with Catmull-Rom, with optional motion-guided
@@ -1232,23 +1235,33 @@ kernel void updateHUDPersistMap(
 ) {
     uint w = nextPersist.get_width(), h = nextPersist.get_height();
     if (gid.x >= w || gid.y >= h) return;
-    float2 uv = (float2(gid) + 0.5f) / float2(w, h);
     half4 prev = ((sceneMoving & 2u) != 0u) ? half4(0.0) : prevPersist.read(gid);
     uint prevOpq = uint(fma(float(prev.r), 255.0f, 0.5f));
     uint prevEdg = uint(fma(float(prev.g), 255.0f, 0.5f));
+    if (hybridComputeFastPath && (sceneMoving & 1u) == 0u && prevOpq == 0u && prevEdg == 0u) {
+        nextPersist.write(half4(half(0.0)), gid);
+        return;
+    }
 
     half yA = saturate(nv12Luma(lowA.read(gid).r));
     half yB = saturate(nv12Luma(lowB.read(gid).r));
-    half2 cA = lowAChroma.sample(linearSampler, uv).rg;
-    half2 cB = lowBChroma.sample(linearSampler, uv).rg;
-    half2 dC = abs(cA - cB) * half(255.0 / 224.0);
     uint aBits = uint(fma(float(anchorMap.read(gid).r), 255.0f, 0.5f));
     uint outOpq = 0u;
     half outRefY = half(0.0);
     // Reference-anchored opaque persistence: lock initial luma refY (.b) at age 1 and reject
     // cumulative drift >= 0.012 across frames so slowly drifting 3D foreground silhouettes cannot
     // random-walk to minAge while bit-exact 2D HUD overlays persist indefinitely.
-    if (abs(yA - yB) < half(0.012) && max(dC.x, dC.y) < half(0.016) && (aBits & 2u) != 0u) {
+    bool opqChromaOK = true;
+    if (!hybridComputeFastPath) {
+        float2 uv = (float2(gid) + 0.5f) / float2(w, h);
+        half2 cA = lowAChroma.sample(linearSampler, uv).rg;
+        half2 cB = lowBChroma.sample(linearSampler, uv).rg;
+        half2 dC = abs(cA - cB) * half(255.0 / 224.0);
+        opqChromaOK = max(dC.x, dC.y) < half(0.016);
+    }
+    // When hybridComputeFastPath is enabled, buildStaticAnchorMap already guarantees
+    // max(dC.x, dC.y) < 0.014 < 0.016 whenever bit 2u is set.
+    if (abs(yA - yB) < half(0.012) && opqChromaOK && (aBits & 2u) != 0u) {
         if (prevOpq == 0u) {
             outOpq = ((sceneMoving & 1u) != 0u) ? 1u : 0u;
             outRefY = (outOpq > 0u) ? yB : half(0.0);
@@ -1272,29 +1285,57 @@ kernel void updateHUDPersistMap(
         saturate(nv12Luma(lowB.read(uint2(xp, gid.y)).r)) - saturate(nv12Luma(lowB.read(uint2(xm, gid.y)).r)),
         saturate(nv12Luma(lowB.read(uint2(gid.x, yp)).r)) - saturate(nv12Luma(lowB.read(uint2(gid.x, ym)).r))
     ) * half(0.5);
-    float mA = length(float2(gA));
-    float mB = length(float2(gB));
+    uint outEdg = 0u;
+    half outRefAng = half(0.0);
     // Polarity-invariant axial gradient orientation persistence (Dekel et al. CVPR 2017 §3.1;
     // Bigun & Granlund ICCV 1987; Freeman & Adelson TPAMI 1991): for I = a*H + (1-a)*B, the edge
     // term (H - B) * grad(a) reverses sign (cos = -1) and varies widely in magnitude as moving
     // background B(t) sweeps across border luminance H (e.g. shadow <-> sky behind a dark-gray
     // ring), while its unoriented axial normal (|cos| >= 0.88) stays locked to the static HUD contour.
-    float cosSim = abs(dot(float2(gA), float2(gB))) / (mA * mB + 1e-6f);
-    uint outEdg = 0u;
-    half outRefAng = half(0.0);
-    if (mA >= 0.009f && mB >= 0.009f && cosSim >= 0.88f) {
-        if (prevEdg == 0u) {
-            outEdg = ((sceneMoving & 1u) != 0u) ? 1u : 0u;
-            if (outEdg > 0u) {
-                float angB = atan2(float(gB.y), float(gB.x));
-                outRefAng = half(angB * (1.0f / (2.0f * M_PI_F)) + 0.5f);
+    if (hybridComputeFastPath) {
+        float2 gAf = float2(gA);
+        float2 gBf = float2(gB);
+        float mA2 = dot(gAf, gAf);
+        float mB2 = dot(gBf, gBf);
+        if (mA2 >= 8.1e-5f && mB2 >= 8.1e-5f) {
+            float mA = sqrt(mA2);
+            float mB = sqrt(mB2);
+            float cosSim = abs(dot(gAf, gBf)) / (mA * mB + 1e-6f);
+            if (cosSim >= 0.88f) {
+                if (prevEdg == 0u) {
+                    outEdg = ((sceneMoving & 1u) != 0u) ? 1u : 0u;
+                    if (outEdg > 0u) {
+                        float angB = atan2(gBf.y, gBf.x);
+                        outRefAng = half(angB * (1.0f / (2.0f * M_PI_F)) + 0.5f);
+                    }
+                } else {
+                    float refRad = (float(prev.a) - 0.5f) * (2.0f * M_PI_F);
+                    float refCos = abs(dot(gBf / mB, float2(cos(refRad), sin(refRad))));
+                    if (refCos >= 0.88f) {
+                        outEdg = ((sceneMoving & 1u) != 0u) ? min(255u, prevEdg + 1u) : prevEdg;
+                        outRefAng = prev.a;
+                    }
+                }
             }
-        } else {
-            float refRad = (float(prev.a) - 0.5f) * (2.0f * M_PI_F);
-            float refCos = abs(dot(float2(gB) / mB, float2(cos(refRad), sin(refRad))));
-            if (refCos >= 0.88f) {
-                outEdg = ((sceneMoving & 1u) != 0u) ? min(255u, prevEdg + 1u) : prevEdg;
-                outRefAng = prev.a;
+        }
+    } else {
+        float mA = length(float2(gA));
+        float mB = length(float2(gB));
+        float cosSim = abs(dot(float2(gA), float2(gB))) / (mA * mB + 1e-6f);
+        if (mA >= 0.009f && mB >= 0.009f && cosSim >= 0.88f) {
+            if (prevEdg == 0u) {
+                outEdg = ((sceneMoving & 1u) != 0u) ? 1u : 0u;
+                if (outEdg > 0u) {
+                    float angB = atan2(float(gB.y), float(gB.x));
+                    outRefAng = half(angB * (1.0f / (2.0f * M_PI_F)) + 0.5f);
+                }
+            } else {
+                float refRad = (float(prev.a) - 0.5f) * (2.0f * M_PI_F);
+                float refCos = abs(dot(float2(gB) / mB, float2(cos(refRad), sin(refRad))));
+                if (refCos >= 0.88f) {
+                    outEdg = ((sceneMoving & 1u) != 0u) ? min(255u, prevEdg + 1u) : prevEdg;
+                    outRefAng = prev.a;
+                }
             }
         }
     }
