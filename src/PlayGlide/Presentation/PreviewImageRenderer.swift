@@ -206,6 +206,9 @@ final class PreviewImageRenderer {
     /// still compiled lazily on demand) and prewarms the `fast720` Pre-VT hybrid variant instead
     /// (`PLAYGLIDE_TRIM_PREWARM_PSO=0` restores legacy prewarm set).
     static let trimPrewarmPSOEnabled = ProcessInfo.processInfo.environment["PLAYGLIDE_TRIM_PREWARM_PSO"] != "0"
+    /// Propagates `preVTHUDInpaintApplied` (`32768`) into inline `previewSelectMotion` fallback so panning
+    /// flat skies match precomputed `selectMotion` (`PLAYGLIDE_INLINE_PREVT_FLAG=0` restores legacy behavior).
+    static let inlinePreVTFlagEnabled = ProcessInfo.processInfo.environment["PLAYGLIDE_INLINE_PREVT_FLAG"] != "0"
 
     static func effectiveHybridSharpenStrength(recipeSharpen: Float, suppressCAS: Bool) -> Float {
         suppressCAS ? 0 : recipeSharpen
@@ -262,6 +265,7 @@ final class PreviewImageRenderer {
     var tpdfDitherOverride: Bool?
     var hdr10SmoothToeOverride: Bool?
     var trimPrewarmPSOOverride: Bool?
+    var inlinePreVTFlagOverride: Bool?
     var hdr10ReferencePQOverride: Bool?
     var spatialSymmetricSharpenOverride: Bool?
     var windowMotionEstimationOverride: Bool?
@@ -284,6 +288,7 @@ final class PreviewImageRenderer {
     private var resolvedTPDFDither: Bool { tpdfDitherOverride ?? Self.tpdfDitherEnabled }
     private var resolvedHDR10SmoothToe: Bool { hdr10SmoothToeOverride ?? Self.hdr10SmoothToeEnabled }
     private var resolvedTrimPrewarmPSO: Bool { trimPrewarmPSOOverride ?? Self.trimPrewarmPSOEnabled }
+    private var resolvedInlinePreVTFlag: Bool { inlinePreVTFlagOverride ?? Self.inlinePreVTFlagEnabled }
     private func currentRenderStateKey(suppressCAS: Bool) -> RenderStateKey {
         RenderStateKey(
             chromaJBU: resolvedChromaJBU,
@@ -1204,7 +1209,8 @@ final class PreviewImageRenderer {
                 }
                 let hasForward = forwardMotionTexture != nil
                 let hdrBits = recipe.isHDR10PQ ? Self.hdr10ShaderModeBits(referencePQ: resolvedReferencePQ) : 0
-                let motionFlags = hdrBits | (effectiveExactPhase ? 131072 : 0) | effectiveSelectFlags
+                let preVTBits = (resolvedInlinePreVTFlag && recipe.preVTHUDInpaintApplied) ? 32768 : 0
+                let motionFlags = hdrBits | preVTBits | (effectiveExactPhase ? 131072 : 0) | effectiveSelectFlags
                 if hybridMotionDetailTexture != nil,
                     hybridMotionDetailFrameID == frame.id, hybridMotionDetailHasForward == hasForward,
                     hybridMotionDetailExactPhase == effectiveExactPhase,
@@ -1405,12 +1411,14 @@ final class PreviewImageRenderer {
                             for: format, hasMotion: true, hasAnchorMap: true, specialization: hSpec)
                         _ = try? hybridRenderPipeline(
                             for: format, hasMotion: true, hasAnchorMap: true, specialization: hSpecPreVT)
-                        if resolvedTrimPrewarmPSO && format == .bgr10a2Unorm && mode.hdrMode == hdrBits && borderGuard {
+                        if resolvedTrimPrewarmPSO && format == .bgr10a2Unorm && mode.hdrMode == hdrBits
+                            && !borderGuard
+                        {
                             let fast720Spec = HybridSpecialization(
                                 compare: false, windowAA: false, hasRCAS: hasRCAS, hdrMode: mode.hdrMode,
                                 colorMode: mode.colorMode, hdr10Deband: true, ditherEnabled: ditherEnabled,
                                 spatialMovingDetail: false, identityLow: false,
-                                vtBorderGuard: true, sameMotionLowSize: false,
+                                vtBorderGuard: false, sameMotionLowSize: false,
                                 chromaJBU: Self.chromaJBUEnabled, tpdfDither: resolvedTPDFDither,
                                 hdr10SmoothToe: resolvedHDR10SmoothToe, extended: preVTExt)
                             _ = try? hybridRenderPipeline(

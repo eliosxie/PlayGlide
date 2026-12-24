@@ -1062,7 +1062,7 @@ actor FrameProcessor: VideoProcessingStage {
             previousLow1080 = try hybrid.lowFrame(previous)
             currentLow1080 = try hybrid.lowFrame(current)
             if !useFastFlowScale && hybrid.supportsAdaptiveFlowScale && !fastPanGuard.isActive
-                && adaptiveFlowScalePreSwitchEnabled
+                && adaptiveFlowScalePreSwitchEnabled && adaptiveFlowScale.allowsPreSwitch
             {
                 let preSwitchStarted = mediaHostTime()
                 preEstimate = fastPanPreSwitch.estimate(
@@ -1265,7 +1265,9 @@ actor FrameProcessor: VideoProcessingStage {
                             panMetrics = FastPanGuard.Metrics(p50: 0, p75: 0, p80: 0, coherence: 0, sampleCount: 0)
                         }
                         fastPanBypass = fastPanGuard.evaluate(metrics: panMetrics, enabled: isFastPanGuardEnabled)
-                        adaptiveFlowScale.evaluate(metrics: panMetrics, enabled: hybrid.supportsAdaptiveFlowScale)
+                        adaptiveFlowScale.evaluate(
+                            metrics: panMetrics, enabled: hybrid.supportsAdaptiveFlowScale,
+                            preSwitched: preSwitchedFastFlowScale)
                         hybrid.recordSceneMotion(panP80: panMetrics.p80)
                         if fastPanBypass != fastPanGuardWasActive {
                             fastPanGuardWasActive = fastPanBypass

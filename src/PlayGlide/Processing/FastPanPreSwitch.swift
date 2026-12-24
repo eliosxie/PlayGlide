@@ -189,19 +189,29 @@ struct AdaptiveFlowScaleController: Sendable {
     static let exitPanRatio: Float = 0.050
     static let minimumCoherence: Float = 0.45
     static let exitHoldPairs = 2
+    /// Cooldown pairs after an unconfirmed pre-switch so boundary pans cannot strobe `720p ↔ 1056p`.
+    static let preSwitchCooldownPairs = 3
 
     private(set) var isFastScale = false
+    private(set) var preSwitchCooldownRemaining = 0
     private var calmPairs = 0
+    var allowsPreSwitch: Bool { preSwitchCooldownRemaining == 0 }
 
     mutating func reset() {
         isFastScale = false
+        preSwitchCooldownRemaining = 0
         calmPairs = 0
     }
 
     @discardableResult
-    mutating func evaluate(metrics: FastPanGuard.Metrics, enabled: Bool) -> Bool {
+    mutating func evaluate(
+        metrics: FastPanGuard.Metrics, enabled: Bool,
+        preSwitched: Bool = false,
+        stabilize: Bool = FastPanPreSwitchEstimator.stabilizeEnabled
+    ) -> Bool {
         guard enabled else {
             isFastScale = false
+            preSwitchCooldownRemaining = 0
             calmPairs = 0
             return false
         }
@@ -212,6 +222,17 @@ struct AdaptiveFlowScaleController: Sendable {
                     isFastScale = false
                     calmPairs = 0
                 }
+            }
+            if stabilize {
+                if isFastScale {
+                    preSwitchCooldownRemaining = 0
+                } else if preSwitched {
+                    preSwitchCooldownRemaining = Self.preSwitchCooldownPairs
+                } else if preSwitchCooldownRemaining > 0 {
+                    preSwitchCooldownRemaining -= 1
+                }
+            } else {
+                preSwitchCooldownRemaining = 0
             }
             return isFastScale
         }
@@ -229,6 +250,17 @@ struct AdaptiveFlowScaleController: Sendable {
         } else if metrics.p80 >= Self.enterPanRatio && coherentPan {
             isFastScale = true
             calmPairs = 0
+        }
+        if stabilize {
+            if isFastScale {
+                preSwitchCooldownRemaining = 0
+            } else if preSwitched {
+                preSwitchCooldownRemaining = Self.preSwitchCooldownPairs
+            } else if preSwitchCooldownRemaining > 0 {
+                preSwitchCooldownRemaining -= 1
+            }
+        } else {
+            preSwitchCooldownRemaining = 0
         }
         return isFastScale
     }
@@ -262,6 +294,11 @@ final class FastPanPreSwitchEstimator {
     static let consensusMinSpeedRatio: Float = 0.50
     /// Minimum fraction of fast tiles that must belong to the dominant coherent direction cluster.
     static let minimumInlierShare: Float = 0.60
+    /// Stabilizes pre-switch consensus across 3D perspective parallax, removes positive tail bias, and adds
+    /// cooldown after unconfirmed pre-switches (`PLAYGLIDE_PRESWITCH_STABILIZE=0` restores legacy behavior).
+    static let stabilizeEnabled = ProcessInfo.processInfo.environment["PLAYGLIDE_PRESWITCH_STABILIZE"] != "0"
+    var stabilizeOverride: Bool?
+    var isStabilizeEnabled: Bool { stabilizeOverride ?? Self.stabilizeEnabled }
 
     struct FrameKey: Equatable {
         let bufferID: ObjectIdentifier
@@ -755,10 +792,12 @@ final class FastPanPreSwitchEstimator {
             }
         }
 
-        return Self.classify(tiles: tiles)
+        return Self.classify(tiles: tiles, stabilize: isStabilizeEnabled)
     }
 
-    static func classify(tiles: [TileEstimate]) -> Estimate {
+    static func classify(
+        tiles: [TileEstimate], stabilize: Bool = FastPanPreSwitchEstimator.stabilizeEnabled
+    ) -> Estimate {
         var fastTiles: [TileEstimate] = []
         fastTiles.reserveCapacity(tiles.count)
         var movingTileCount = 0
@@ -780,8 +819,14 @@ final class FastPanPreSwitchEstimator {
                 let cosSim =
                     (seed.dxNorm * cand.dxNorm + seed.dyNorm * cand.dyNorm)
                     / (seed.magNorm * cand.magNorm + 1e-8)
-                let speedRatio = min(seed.magNorm, cand.magNorm) / (max(seed.magNorm, cand.magNorm) + 1e-8)
-                if cosSim >= consensusMinCosine && speedRatio >= consensusMinSpeedRatio {
+                let speedOK: Bool
+                if stabilize {
+                    speedOK = true
+                } else {
+                    let speedRatio = min(seed.magNorm, cand.magNorm) / (max(seed.magNorm, cand.magNorm) + 1e-8)
+                    speedOK = speedRatio >= consensusMinSpeedRatio
+                }
+                if cosSim >= consensusMinCosine && speedOK {
                     cluster.append(cand)
                     psrSum += cand.psr
                 }
@@ -796,7 +841,18 @@ final class FastPanPreSwitchEstimator {
         let inlierCount = bestCluster.count
         let inlierShare = Float(inlierCount) / Float(fastTiles.count)
         let sortedMags = bestCluster.map(\.magNorm).sorted()
-        let representativePanRatio = inlierCount >= 2 ? sortedMags[inlierCount - 2] : 0
+        let representativePanRatio: Float
+        if stabilize {
+            if inlierCount >= 3 {
+                representativePanRatio = 0.5 * (sortedMags[inlierCount - 2] + sortedMags[inlierCount - 3])
+            } else if inlierCount == 2 {
+                representativePanRatio = sortedMags[0]
+            } else {
+                representativePanRatio = 0
+            }
+        } else {
+            representativePanRatio = inlierCount >= 2 ? sortedMags[inlierCount - 2] : 0
+        }
         let enoughSceneMoving = inlierCount >= 3 || movingTileCount >= 3
         let shouldPreSwitch =
             inlierCount >= 2 && inlierShare >= minimumInlierShare && enoughSceneMoving
