@@ -104,6 +104,13 @@ struct AudioSyncController: Sendable {
     private var lastSampleHost = -Double.infinity
     private var appliedOffsetSeconds = 0.0
     static let startLead = 0.02
+    /// Tighter alignment lead enabled by `PLAYGLIDE_AUDIO_STEADY_HEADROOM` (real macOS 27 CoreAudio
+    /// `setRate` completes in 5.7–7.7 ms, leaving safe margin below 10 ms).
+    static let steadyStartLead = 0.01
+    /// Eliminates double-counting `startLead` against `requiredHeadroom` during initial alignment and
+    /// shortens `startLead` from 20 ms to 10 ms (`PLAYGLIDE_AUDIO_STEADY_HEADROOM=0` restores legacy parity).
+    static let steadyHeadroomEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_AUDIO_STEADY_HEADROOM"] != "0"
     /// `MTLDrawable.presentedTime` can report the imminent display scanout slightly ahead of `now`.
     static let futureAnchorTolerance = 0.05
     /// Low-pass time constant suppressing scanout quantization (±8.33 ms) and transient video reset dips.
@@ -117,6 +124,7 @@ struct AudioSyncController: Sendable {
         preventSpeedup: Bool = false,
         slewEntryThreshold: Double = 0.015,
         slewExitThreshold: Double = 0.004,
+        startLead: Double = AudioSyncController.startLead,
         canAlign: @autoclosure () -> Bool = true
     ) -> Action {
         guard let anchor, now.isFinite, anchor.time.isNumeric, anchor.hostTime.isFinite,
@@ -168,7 +176,8 @@ struct AudioSyncController: Sendable {
             revision = anchor.revision
             appliedOffsetSeconds = clampedManualOffset
             rate = 1
-            let startHost = now + Self.startLead
+            let effectiveStartLead = startLead.isFinite && startLead > 0 ? startLead : Self.startLead
+            let startHost = now + effectiveStartLead
             lastAdjustment = startHost
             lastSampleHost = startHost
             return .align(time: CMTimeSubtract(anchor.mediaTime(at: startHost), offsetTime), hostTime: startHost)
@@ -641,7 +650,7 @@ struct LiveFrameTiming: Sendable {
 
     func allowingAudioPlayback(pts: Double, mode: PresentationMode) -> LiveFrameTiming {
         var pair = pair
-        let floor = mode.audioVideoDelayFloor(multiplier: pair.multiplier)
+        let floor = mode.audioVideoDelayFloor(multiplier: pair.multiplier, contentInterval: pair.interval)
         pair.delay = max(pair.delay, floor)
         return LiveFrameTiming(
             pair: pair, deadline: max(deadline, pair.anchor + pair.delay + pts - pair.sourcePTS),

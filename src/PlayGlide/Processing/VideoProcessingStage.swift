@@ -1069,14 +1069,35 @@ actor FrameProcessor: VideoProcessingStage {
             hybrid.input == hybrid.low && current.pixelBuffer.withUnsafeBuffer { PixelConverter.isHDR10PQ($0) }
         var preVTHUDInpaintApplied = false
         var fastScalePrepared = false
+        var fullScalePrepared = false
 
-        // Path A (sustained fast-pan, no CPU fastPanPreSwitch readback): batch low1080 + fast720 + HUD inpaint
-        // into one serial MTLCommandBuffer unless opted out via PLAYGLIDE_PREVT_BATCH_CMD=0.
+        // When PLAYGLIDE_PREVT_FULL_BATCH is enabled on 4K NV12 inputs, run FastPanPreSwitch directly on the
+        // CPU-resident 4K frame BEFORE encoding GPU work so both onset fast-pan pre-switch (Path B) and
+        // full-scale panning (`shrink 4K->1056p + inpaint`) collapse into ONE MTLCommandBuffer + wait.
+        let direct4KPreSwitch =
+            hybrid.isPreVTFullBatchEnabled && hybrid.isPreVTBatchCommandEnabled && !currentIsBGRA
+            && hybrid.input != hybrid.low
+        if direct4KPreSwitch && !useFastFlowScale && hybrid.supportsAdaptiveFlowScale && !fastPanGuard.isActive
+            && adaptiveFlowScalePreSwitchEnabled && adaptiveFlowScale.allowsPreSwitch
+        {
+            let preSwitchStarted = mediaHostTime()
+            preEstimate = fastPanPreSwitch.estimate(
+                previousFrame: previous, previousLow: previous.pixelBuffer,
+                currentFrame: current, currentLow: current.pixelBuffer)
+            preSwitchCPU = max(0, mediaHostTime() - preSwitchStarted)
+            if preEstimate.shouldPreSwitch {
+                useFastFlowScale = true
+                preSwitchedFastFlowScale = true
+            }
+        }
+
+        // Path A (sustained fast-pan, or onset pre-switch from direct 4K estimation): batch low1080 + fast720
+        // + HUD inpaint into one serial MTLCommandBuffer unless opted out via PLAYGLIDE_PREVT_BATCH_CMD=0.
         if useFastFlowScale, !currentIsBGRA, let fastSession = hybrid.adaptiveFastSession,
             hybrid.isPreVTBatchCommandEnabled,
             let batched = hybrid.prepareFastLowPairBatched(
                 previous: previous, current: current,
-                allowPreVTHUDInpaint: adaptiveFlowScale.isFastScale
+                allowPreVTHUDInpaint: adaptiveFlowScale.isFastScale || preSwitchedFastFlowScale
                     || (hybrid.shouldInpaintBaseLowForPan && currentThermal != .critical)),
             let fastDests = try? placements.map({ try hybrid.fastDestination(at: $0.time, hdr10PQ: false) })
         {
@@ -1091,10 +1112,29 @@ actor FrameProcessor: VideoProcessingStage {
             activeVTSession = fastSession
             destinations = fastDests
             fastScalePrepared = true
+        } else if direct4KPreSwitch && !useFastFlowScale,
+            {
+                let preEstimatePanOnset =
+                    preEstimate.tiles.filter {
+                        $0.psr >= FastPanPreSwitchEstimator.minimumPSR && $0.magNorm >= 0.004
+                    }.count >= 2
+                return hybrid.supportsAdaptiveFlowScale && !fastPanGuard.isActive
+                    && (hybrid.shouldInpaintBaseLowForPan || preEstimatePanOnset)
+            }(),
+            let batchedFull = hybrid.prepareFullLowPairBatched(previous: previous, current: current)
+        {
+            previousLow1080 = batchedFull.previousLow1080
+            currentLow1080 = batchedFull.currentLow1080
+            activePreviousLow = batchedFull.previousLow1080
+            activeCurrentLow = batchedFull.currentLow1080
+            vtPreviousLow = batchedFull.vtPrevious
+            vtCurrentLow = batchedFull.vtCurrent
+            preVTHUDInpaintApplied = batchedFull.preVTHUDInpaintApplied
+            fullScalePrepared = true
         } else {
             previousLow1080 = try hybrid.lowFrame(previous)
             currentLow1080 = try hybrid.lowFrame(current)
-            if !useFastFlowScale && hybrid.supportsAdaptiveFlowScale && !fastPanGuard.isActive
+            if !direct4KPreSwitch && !useFastFlowScale && hybrid.supportsAdaptiveFlowScale && !fastPanGuard.isActive
                 && adaptiveFlowScalePreSwitchEnabled && adaptiveFlowScale.allowsPreSwitch
             {
                 let preSwitchStarted = mediaHostTime()
@@ -1158,19 +1198,21 @@ actor FrameProcessor: VideoProcessingStage {
             }
         }
         if !useFastFlowScale {
-            let preEstimatePanOnset =
-                preEstimate.tiles.filter {
-                    $0.psr >= FastPanPreSwitchEstimator.minimumPSR && $0.magNorm >= 0.004
-                }.count >= 2
-            if !currentIsBGRA && hybrid.supportsAdaptiveFlowScale && !fastPanGuard.isActive
-                && (hybrid.shouldInpaintBaseLowForPan || preEstimatePanOnset),
-                let cleanPair = hybrid.inpaintLowPair(
-                    previousLow: previousLow1080, currentLow: currentLow1080,
-                    size: hybrid.low, selectPairIDs: selectPairIDs)
-            {
-                vtPreviousLow = cleanPair.previous
-                vtCurrentLow = cleanPair.current
-                preVTHUDInpaintApplied = true
+            if !fullScalePrepared {
+                let preEstimatePanOnset =
+                    preEstimate.tiles.filter {
+                        $0.psr >= FastPanPreSwitchEstimator.minimumPSR && $0.magNorm >= 0.004
+                    }.count >= 2
+                if !currentIsBGRA && hybrid.supportsAdaptiveFlowScale && !fastPanGuard.isActive
+                    && (hybrid.shouldInpaintBaseLowForPan || preEstimatePanOnset),
+                    let cleanPair = hybrid.inpaintLowPair(
+                        previousLow: previousLow1080, currentLow: currentLow1080,
+                        size: hybrid.low, selectPairIDs: selectPairIDs)
+                {
+                    vtPreviousLow = cleanPair.previous
+                    vtCurrentLow = cleanPair.current
+                    preVTHUDInpaintApplied = true
+                }
             }
             destinations = try placements.map {
                 try hybrid.destination(
@@ -1245,7 +1287,8 @@ actor FrameProcessor: VideoProcessingStage {
                         if boundedMotionWaitEnabled {
                             let audioFloor =
                                 settings.source == .captureCard && settings.audioEnabled
-                                ? settings.presentationMode.audioVideoDelayFloor(multiplier: plan.multiplier) : 0
+                                ? settings.presentationMode.audioVideoDelayFloor(
+                                    multiplier: plan.multiplier, contentInterval: activePair?.interval) : 0
                             let budget = Self.motionWaitBudget(
                                 pair: activePair, midpointPTS: next.timeStamp.seconds,
                                 now: entry.vtReadyAt, deferredCompose: true,
@@ -1481,7 +1524,8 @@ actor FrameProcessor: VideoProcessingStage {
         let ready = mediaHostTime()
         let audioDelayFloor =
             settings.source == .captureCard && settings.audioEnabled
-            ? settings.presentationMode.audioVideoDelayFloor(multiplier: plan.multiplier) : 0
+            ? settings.presentationMode.audioVideoDelayFloor(
+                multiplier: plan.multiplier, contentInterval: duration.seconds) : 0
         var timing = presentation.passthroughFrame(
             sequence: frame.sequence, pts: video.presentationTime.seconds, anchor: anchor,
             outputInterval: duration.seconds, bufferedFrames: settings.presentationMode.bufferedFrames,

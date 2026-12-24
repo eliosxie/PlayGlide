@@ -83,6 +83,15 @@ extension HybridInterpolator {
         return nil
     }
 
+    struct BatchedFullLowPairResult {
+        let previousLow1080: CVReadOnlyPixelBuffer
+        let currentLow1080: CVReadOnlyPixelBuffer
+        let vtPrevious: CVReadOnlyPixelBuffer
+        let vtCurrent: CVReadOnlyPixelBuffer
+        let preVTHUDInpaintApplied: Bool
+        let commandBufferCount: Int
+    }
+
     struct BatchedFastLowPairResult {
         let previousLow1080: CVReadOnlyPixelBuffer
         let currentLow1080: CVReadOnlyPixelBuffer
@@ -586,6 +595,250 @@ extension HybridInterpolator {
         return BatchedFastLowPairResult(
             previousLow1080: finalLowPrev, currentLow1080: finalLowCurr,
             fastPrevious: finalFastPrev, fastCurrent: finalFastCurr,
+            vtPrevious: vtPrev, vtCurrent: vtCurr,
+            preVTHUDInpaintApplied: inpaintApplied, commandBufferCount: commandBufferCount)
+    }
+
+    /// Single-command-buffer Pre-VT preparation for full-scale (`1056p`/`1080p`) panning pairs
+    /// (`PLAYGLIDE_PREVT_FULL_BATCH=0` opts out): batches uncached `4K -> 1056p` GPU shrink and
+    /// 19-dispatch Pull-Push HUD inpainting into one serial `MTLCommandBuffer` + one `waitUntilCompleted()`.
+    /// Uses identical kernels, cache publishing, and `lastPreVTCleanPair` semantics as `lowFrame` + `inpaintLowPair`.
+    func prepareFullLowPairBatched(
+        previous: VideoFrame, current: VideoFrame,
+        allowPreVTHUDInpaint: Bool = true
+    ) -> BatchedFullLowPairResult? {
+        guard isPreVTFullBatchEnabled, isPreVTBatchCommandEnabled else { return nil }
+        let canBatchGPUPrimaryLow =
+            input != low && motionSourcePool == nil
+            && !(usesCPUDownscale && input.width == low.width * 2 && input.height == low.height * 2)
+        guard canBatchGPUPrimaryLow else { return nil }
+        let lowHalf = VideoSize(width: low.width / 2, height: low.height / 2)
+        let tg = MTLSize(width: 16, height: 16, depth: 1)
+        var retained: [Any] = []
+
+        func resolveLow(_ frame: VideoFrame) -> (
+            ready: CVReadOnlyPixelBuffer?, mutable: ExclusiveMutableBuffer?,
+            tex: (luma: any MTLTexture, chroma: any MTLTexture),
+            gpuSrc: (source: Source, chroma: any MTLTexture)?,
+            cacheHit: Bool, cacheMiss: Bool
+        )? {
+            if let hit = cachedLow.first(where: { $0.source === frame.pixelBuffer }) {
+                guard let mapped = try? planes(hit.low, size: low) else { return nil }
+                retained.append(mapped)
+                return (hit.low, nil, (mapped.luma, mapped.chroma), nil, true, false)
+            }
+            if canReuseIdentitySource(frame.pixelBuffer) {
+                guard let mapped = try? planes(frame.pixelBuffer, size: low) else { return nil }
+                retained.append(mapped)
+                return (frame.pixelBuffer, nil, (mapped.luma, mapped.chroma), nil, true, false)
+            }
+            guard let source = try? reference(frame), let chroma = source.chroma,
+                let pool = try? resolveSourcePool(),
+                let output = try? pool.makeMutable()
+            else { return nil }
+            var mappedViews: (CVMetalTexture, CVMetalTexture, any MTLTexture, any MTLTexture)?
+            output.withUnsafeBuffer { dest in
+                PixelConverter.attach709(to: dest)
+                if let yView = try? texture(
+                    dest, format: .r8Unorm, size: low, usage: [.shaderRead, .shaderWrite]),
+                    let cView = try? texture(
+                        dest, format: .rg8Unorm, size: lowHalf, plane: 1, usage: [.shaderRead, .shaderWrite]),
+                    let yTex = CVMetalTextureGetTexture(yView),
+                    let cTex = CVMetalTextureGetTexture(cView)
+                {
+                    mappedViews = (yView, cView, yTex, cTex)
+                }
+            }
+            guard let mappedViews else { return nil }
+            let boxed = ExclusiveMutableBuffer(output)
+            retained.append(source)
+            retained.append(boxed)
+            retained.append(mappedViews.0)
+            retained.append(mappedViews.1)
+            return (nil, boxed, (mappedViews.2, mappedViews.3), (source, chroma), false, true)
+        }
+
+        guard let lowP = resolveLow(previous), let lowC = resolveLow(current) else { return nil }
+        let activeMinAge = hudPersistMinAgeOverride ?? Self.hudPersistMinAge
+        let dilateRadius: Int32 = low.width <= Self.adaptiveFlowScaleSize.width ? 2 : 3
+        var mutCleanPrev: ExclusiveMutableBuffer?
+        var mutCleanCurr: ExclusiveMutableBuffer?
+        var cleanTex: (ay: any MTLTexture, ac: any MTLTexture, by: any MTLTexture, bc: any MTLTexture)?
+        var activePyramid: HUDInpaintPyramid?
+        var activePersistTex: (any MTLTexture)?
+        let wantsInpaint =
+            allowPreVTHUDInpaint
+            && (preVTHUDInpaintOverride ?? Self.preVTHUDInpaintEnabled)
+            && hudPersistMovingFrames >= Int(activeMinAge)
+            && !hudPersistNeedsClear
+            && hudPersistTextures.count == 2
+        if wantsInpaint,
+            let cleanPool = resolveCleanSourcePool(for: low),
+            let pyramid = resolveHUDInpaintPyramid(for: low),
+            let outA = try? cleanPool.makeMutable(),
+            let outB = try? cleanPool.makeMutable()
+        {
+            var mappedClean:
+                (
+                    CVMetalTexture, CVMetalTexture, CVMetalTexture, CVMetalTexture,
+                    any MTLTexture, any MTLTexture, any MTLTexture, any MTLTexture
+                )?
+            outA.withUnsafeBuffer { destA in
+                outB.withUnsafeBuffer { destB in
+                    PixelConverter.attach709(to: destA)
+                    PixelConverter.attach709(to: destB)
+                    if let cAYView = try? texture(destA, format: .r8Unorm, size: low, usage: .shaderWrite),
+                        let cACView = try? texture(
+                            destA, format: .rg8Unorm, size: lowHalf, plane: 1, usage: .shaderWrite),
+                        let cBYView = try? texture(destB, format: .r8Unorm, size: low, usage: .shaderWrite),
+                        let cBCView = try? texture(
+                            destB, format: .rg8Unorm, size: lowHalf, plane: 1, usage: .shaderWrite),
+                        let cAY = CVMetalTextureGetTexture(cAYView),
+                        let cAC = CVMetalTextureGetTexture(cACView),
+                        let cBY = CVMetalTextureGetTexture(cBYView),
+                        let cBC = CVMetalTextureGetTexture(cBCView)
+                    {
+                        mappedClean = (cAYView, cACView, cBYView, cBCView, cAY, cAC, cBY, cBC)
+                    }
+                }
+            }
+            if let mappedClean {
+                let boxedA = ExclusiveMutableBuffer(outA)
+                let boxedB = ExclusiveMutableBuffer(outB)
+                retained.append(boxedA)
+                retained.append(boxedB)
+                retained.append(mappedClean.0)
+                retained.append(mappedClean.1)
+                retained.append(mappedClean.2)
+                retained.append(mappedClean.3)
+                cleanTex = (mappedClean.4, mappedClean.5, mappedClean.6, mappedClean.7)
+                mutCleanPrev = boxedA
+                mutCleanCurr = boxedB
+                activePyramid = pyramid
+                activePersistTex = hudPersistTextures[hudPersistReadIndex]
+            }
+        }
+
+        let didPrimaryLow = lowP.gpuSrc != nil || lowC.gpuSrc != nil
+        let didInpaint = cleanTex != nil && activePyramid != nil && activePersistTex != nil
+        var commandBufferCount = 0
+        if didPrimaryLow || didInpaint {
+            guard let command = queue.makeCommandBuffer(),
+                let encoder = command.makeComputeCommandEncoder()
+            else { return nil }
+            if let lowPrevSource = lowP.gpuSrc {
+                encoder.setComputePipelineState(shrinkLuma)
+                encoder.setTexture(lowPrevSource.source.image, index: 0)
+                encoder.setTexture(lowP.tex.luma, index: 1)
+                encoder.dispatchThreads(
+                    MTLSize(width: low.width, height: low.height, depth: 1), threadsPerThreadgroup: tg)
+                encoder.setComputePipelineState(shrinkChroma)
+                encoder.setTexture(lowPrevSource.chroma, index: 0)
+                encoder.setTexture(lowP.tex.chroma, index: 1)
+                var offset = lowPrevSource.source.offset
+                encoder.setBytes(&offset, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
+                encoder.dispatchThreads(
+                    MTLSize(width: lowHalf.width, height: lowHalf.height, depth: 1), threadsPerThreadgroup: tg)
+            }
+            if let lowCurrSource = lowC.gpuSrc {
+                encoder.setComputePipelineState(shrinkLuma)
+                encoder.setTexture(lowCurrSource.source.image, index: 0)
+                encoder.setTexture(lowC.tex.luma, index: 1)
+                encoder.dispatchThreads(
+                    MTLSize(width: low.width, height: low.height, depth: 1), threadsPerThreadgroup: tg)
+                encoder.setComputePipelineState(shrinkChroma)
+                encoder.setTexture(lowCurrSource.chroma, index: 0)
+                encoder.setTexture(lowC.tex.chroma, index: 1)
+                var offset = lowCurrSource.source.offset
+                encoder.setBytes(&offset, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
+                encoder.dispatchThreads(
+                    MTLSize(width: lowHalf.width, height: lowHalf.height, depth: 1), threadsPerThreadgroup: tg)
+            }
+            if let cleanTex, let activePyramid, let activePersistTex {
+                encodeHUDInpaintPair(
+                    into: encoder, persistTex: activePersistTex,
+                    lowALuma: lowP.tex.luma, lowAChroma: lowP.tex.chroma,
+                    lowBLuma: lowC.tex.luma, lowBChroma: lowC.tex.chroma,
+                    refALuma: lowP.tex.luma, refAChroma: lowP.tex.chroma,
+                    refBLuma: lowC.tex.luma, refBChroma: lowC.tex.chroma,
+                    target: low, pyramid: activePyramid,
+                    minAge: activeMinAge, dilateRadius: dilateRadius,
+                    outAY: cleanTex.ay, outAC: cleanTex.ac,
+                    outBY: cleanTex.by, outBC: cleanTex.bc)
+            }
+            encoder.endEncoding()
+            let waitStarted = mediaHostTime()
+            withExtendedLifetime(retained) {
+                command.commit()
+                command.waitUntilCompleted()
+            }
+            let waitDuration = max(0, mediaHostTime() - waitStarted)
+            let execDuration = command.gpuEndTime > command.gpuStartTime ? command.gpuEndTime - command.gpuStartTime : 0
+            if didInpaint {
+                pendingInpaintGPUWait += waitDuration
+                pendingInpaintGPUExecution += execDuration
+            } else {
+                pendingLowGPUWait += waitDuration
+                pendingLowGPUExecution += execDuration
+            }
+            flushTextureCacheIfDue()
+            guard command.status == .completed else { return nil }
+            commandBufferCount = 1
+        }
+
+        if lowP.cacheHit { pendingLowCacheHits += 1 }
+        if lowP.cacheMiss { pendingLowCacheMisses += 1 }
+        if lowC.cacheHit { pendingLowCacheHits += 1 }
+        if lowC.cacheMiss { pendingLowCacheMisses += 1 }
+        let finalLowPrev: CVReadOnlyPixelBuffer
+        if let mut = lowP.mutable?.take() {
+            let ro = CVReadOnlyPixelBuffer(mut)
+            cachedLow = Array((cachedLow + [(previous.pixelBuffer, ro)]).suffix(2))
+            finalLowPrev = ro
+        } else if let readyLowPrev = lowP.ready {
+            if !cachedLow.contains(where: { $0.source === previous.pixelBuffer }) {
+                cachedLow = Array((cachedLow + [(previous.pixelBuffer, readyLowPrev)]).suffix(2))
+            }
+            finalLowPrev = readyLowPrev
+        } else {
+            return nil
+        }
+
+        let finalLowCurr: CVReadOnlyPixelBuffer
+        if let mut = lowC.mutable?.take() {
+            let ro = CVReadOnlyPixelBuffer(mut)
+            cachedLow = Array((cachedLow + [(current.pixelBuffer, ro)]).suffix(2))
+            finalLowCurr = ro
+        } else if let readyLowCurr = lowC.ready {
+            if !cachedLow.contains(where: { $0.source === current.pixelBuffer }) {
+                cachedLow = Array((cachedLow + [(current.pixelBuffer, readyLowCurr)]).suffix(2))
+            }
+            finalLowCurr = readyLowCurr
+        } else {
+            return nil
+        }
+
+        let vtPrev: CVReadOnlyPixelBuffer
+        let vtCurr: CVReadOnlyPixelBuffer
+        let inpaintApplied: Bool
+        if let cleanA = mutCleanPrev?.take(), let cleanB = mutCleanCurr?.take(), let activePyramid {
+            let roA = CVReadOnlyPixelBuffer(cleanA)
+            let roB = CVReadOnlyPixelBuffer(cleanB)
+            let pairIDs = (ObjectIdentifier(finalLowPrev), ObjectIdentifier(finalLowCurr))
+            lastPreVTCleanPair = ActivePreVTCleanPair(
+                pairIDs: pairIDs, previous: roA, current: roB,
+                dilatedMask: activePyramid.maskDil, size: low)
+            vtPrev = roA
+            vtCurr = roB
+            inpaintApplied = true
+        } else {
+            vtPrev = finalLowPrev
+            vtCurr = finalLowCurr
+            inpaintApplied = false
+        }
+
+        return BatchedFullLowPairResult(
+            previousLow1080: finalLowPrev, currentLow1080: finalLowCurr,
             vtPrevious: vtPrev, vtCurrent: vtCurr,
             preVTHUDInpaintApplied: inpaintApplied, commandBufferCount: commandBufferCount)
     }

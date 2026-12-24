@@ -100,6 +100,9 @@ final class CaptureAudioMonitor: Sendable {
     /// (`PLAYGLIDE_AUDIO_SAFETY_DECAY=0` restores permanently latched startup safety offset).
     static let audioSafetyDecayEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_AUDIO_SAFETY_DECAY"] != "0"
+    /// Fixes initial-alignment `startLead` double-counting against `requiredHeadroom` and uses
+    /// `AudioSyncController.steadyStartLead` (10 ms) (`PLAYGLIDE_AUDIO_STEADY_HEADROOM=0` restores legacy parity).
+    static let audioSteadyHeadroomEnabled = AudioSyncController.steadyHeadroomEnabled
     private struct State {
         var active = false
         var playback: (any CaptureAudioPlayback)?
@@ -147,6 +150,7 @@ final class CaptureAudioMonitor: Sendable {
     private let installSystemObserver: Bool
     private let recoverDefaultOutputContinuously: Bool
     private let audioSafetyDecay: Bool
+    private let audioSteadyHeadroom: Bool
     private let routeObserver = Mutex<CoreAudioOutputObserver?>(nil)
 
     init(
@@ -161,6 +165,7 @@ final class CaptureAudioMonitor: Sendable {
         installSystemObserver: Bool = false,
         recoverDefaultOutputContinuously: Bool? = nil,
         audioSafetyDecay: Bool = CaptureAudioMonitor.audioSafetyDecayEnabled,
+        audioSteadyHeadroom: Bool = CaptureAudioMonitor.audioSteadyHeadroomEnabled,
         failure: @escaping @Sendable (AppText) -> Void
     ) {
         self.mailbox = mailbox
@@ -193,6 +198,7 @@ final class CaptureAudioMonitor: Sendable {
         self.trace = trace
         self.installSystemObserver = installSystemObserver
         self.audioSafetyDecay = audioSafetyDecay
+        self.audioSteadyHeadroom = audioSteadyHeadroom
         self.recoverDefaultOutputContinuously = recoverDefaultOutputContinuously ?? installSystemObserver
     }
 
@@ -639,18 +645,28 @@ final class CaptureAudioMonitor: Sendable {
         let buffers = state.buffers
         let playback = output.currentTime
         let playbackNow = smoothSync ? hostTime() : now
-        // On macOS, each AVSampleBufferRenderSynchronizer.setRate call synchronously stalls CoreAudio for ~33–48 ms.
-        // Wait briefly (up to 450 ms) if the very first video frame has a cold pipeline-compile latency spike (> 95 ms
-        // audio headroom) so initial alignment locks directly onto steady-state latency with zero startup setRate calls.
+        let activeStartLead =
+            audioSteadyHeadroom ? AudioSyncController.steadyStartLead : AudioSyncController.startLead
+        // On macOS, wait briefly (up to 450 ms) if the very first video frame has a cold pipeline-compile
+        // latency spike so initial alignment locks directly onto steady-state latency without startup setRate churn.
         var waitingForColdVideoSettle = false
         if smoothSync, requiredHeadroom > 0, state.controller.revision == nil, let anchor,
             let newestEnd = buffers.entries.last?.end
         {
             let userOffsetTime = CMTime(seconds: userOffsetSeconds, preferredTimescale: 1_000_000_000)
-            let rawStart = CMTimeSubtract(
-                anchor.mediaTime(at: playbackNow + AudioSyncController.startLead), userOffsetTime)
-            let available = CMTimeSubtract(newestEnd, rawStart).seconds
-            if available.isFinite, available > 0.095 {
+            let referenceStart: CMTime
+            let coldSettleThreshold: Double
+            if audioSteadyHeadroom {
+                // Measure steady-state headroom relative to playbackNow (without double-counting startLead).
+                referenceStart = CMTimeSubtract(anchor.mediaTime(at: playbackNow), userOffsetTime)
+                coldSettleThreshold = 0.115
+            } else {
+                referenceStart = CMTimeSubtract(
+                    anchor.mediaTime(at: playbackNow + AudioSyncController.startLead), userOffsetTime)
+                coldSettleThreshold = 0.095
+            }
+            let available = CMTimeSubtract(newestEnd, referenceStart).seconds
+            if available.isFinite, available > coldSettleThreshold {
                 let started = state.coldAnchorWaitStartedAt ?? playbackNow
                 state.coldAnchorWaitStartedAt = started
                 if playbackNow - started < 0.45 {
@@ -713,10 +729,11 @@ final class CaptureAudioMonitor: Sendable {
             preventSpeedup: preventSpeedup,
             slewEntryThreshold: hardwareSmoothSync ? 0.045 : 0.015,
             slewExitThreshold: hardwareSmoothSync ? 0.010 : 0.004,
+            startLead: activeStartLead,
             canAlign: !waitingForColdVideoSettle
                 && (anchor.map {
                     buffers.contains(
-                        CMTimeSubtract($0.mediaTime(at: playbackNow + AudioSyncController.startLead), offsetTime))
+                        CMTimeSubtract($0.mediaTime(at: playbackNow + activeStartLead), offsetTime))
                 } ?? false))
         var alignment: (CMTime, Double)?
         switch action {

@@ -471,38 +471,78 @@ final class FastPanPreSwitchEstimator {
         // using cached per-size coordinate tables (0.02 ms on GPU-written IOSurface).
         let gw = Self.gridWidth
         let gh = Self.gridHeight
-        if cachedSampleSize.width != width || cachedSampleSize.height != height {
-            let scaleY = Float(height - 1) / Float(gh * 4 - 1)
-            let scaleX = Float(width - 1) / Float(gw * 4 - 1)
-            for gx in 0..<gw {
-                sampleX0[gx] = Int(Float(gx * 4 + 1) * scaleX)
-                sampleX1[gx] = Int(Float(gx * 4 + 3) * scaleX)
+        if width > 1920 && height > 1080 {
+            // 2×2 box-averaged sampling at 1056p-aligned coordinates prevents 4K high-frequency aliasing
+            // and matches GPU `shrinkLuma` + `1056p` phase-correlation response.
+            let lowW = 1920
+            let lowH = 1056
+            let scaleYLow = Float(lowH - 1) / Float(gh * 4 - 1)
+            let scaleXLow = Float(lowW - 1) / Float(gw * 4 - 1)
+            let scaleFY = Float(height) / Float(lowH)
+            let inv16: Float = 1.0 / (16.0 * 255.0)
+            gridLuma.withUnsafeMutableBufferPointer { gBuf in
+                guard let gPtr = gBuf.baseAddress else { return }
+                for gy in 0..<gh {
+                    let ly0 = Int(Float(gy * 4 + 1) * scaleYLow)
+                    let ly1 = Int(Float(gy * 4 + 3) * scaleYLow)
+                    let fy0 = (Float(ly0) + 0.5) * scaleFY - 0.5
+                    let fy1 = (Float(ly1) + 0.5) * scaleFY - 0.5
+                    let y0a = min(height - 1, max(0, Int(fy0.rounded())))
+                    let y0b = min(height - 1, max(0, Int((fy0 + 0.5).rounded())))
+                    let y1a = min(height - 1, max(0, Int(fy1.rounded())))
+                    let y1b = min(height - 1, max(0, Int((fy1 + 0.5).rounded())))
+                    let r0 = lumaBase.advanced(by: y0a * bytesPerRow)
+                    let r0b = lumaBase.advanced(by: y0b * bytesPerRow)
+                    let r1 = lumaBase.advanced(by: y1a * bytesPerRow)
+                    let r1b = lumaBase.advanced(by: y1b * bytesPerRow)
+                    let dstRow = gPtr.advanced(by: gy * gw)
+                    for gx in 0..<gw {
+                        let lx0 = Int(Float(gx * 4 + 1) * scaleXLow)
+                        let lx1 = Int(Float(gx * 4 + 3) * scaleXLow)
+                        let x0 = min(width - 2, max(0, lx0 * 2))
+                        let x1 = min(width - 2, max(0, lx1 * 2))
+                        let s00 = Int(r0[x0]) &+ Int(r0[x0 + 1]) &+ Int(r0b[x0]) &+ Int(r0b[x0 + 1])
+                        let s01 = Int(r0[x1]) &+ Int(r0[x1 + 1]) &+ Int(r0b[x1]) &+ Int(r0b[x1 + 1])
+                        let s10 = Int(r1[x0]) &+ Int(r1[x0 + 1]) &+ Int(r1b[x0]) &+ Int(r1b[x0 + 1])
+                        let s11 = Int(r1[x1]) &+ Int(r1[x1 + 1]) &+ Int(r1b[x1]) &+ Int(r1b[x1 + 1])
+                        dstRow[gx] = Float(s00 &+ s01 &+ s10 &+ s11) * inv16
+                    }
+                }
             }
-            for gy in 0..<gh {
-                sampleY0[gy] = Int(Float(gy * 4 + 1) * scaleY)
-                sampleY1[gy] = Int(Float(gy * 4 + 3) * scaleY)
+        } else {
+            if cachedSampleSize.width != width || cachedSampleSize.height != height {
+                let scaleY = Float(height - 1) / Float(gh * 4 - 1)
+                let scaleX = Float(width - 1) / Float(gw * 4 - 1)
+                for gx in 0..<gw {
+                    sampleX0[gx] = Int(Float(gx * 4 + 1) * scaleX)
+                    sampleX1[gx] = Int(Float(gx * 4 + 3) * scaleX)
+                }
+                for gy in 0..<gh {
+                    sampleY0[gy] = Int(Float(gy * 4 + 1) * scaleY)
+                    sampleY1[gy] = Int(Float(gy * 4 + 3) * scaleY)
+                }
+                cachedSampleSize = VideoSize(width: width, height: height)
             }
-            cachedSampleSize = VideoSize(width: width, height: height)
-        }
-        let inv4: Float = 1.0 / (4.0 * 255.0)
-        gridLuma.withUnsafeMutableBufferPointer { gBuf in
-            guard let gPtr = gBuf.baseAddress else { return }
-            sampleX0.withUnsafeBufferPointer { x0Buf in
-                sampleX1.withUnsafeBufferPointer { x1Buf in
-                    sampleY0.withUnsafeBufferPointer { y0Buf in
-                        sampleY1.withUnsafeBufferPointer { y1Buf in
-                            guard let sx0 = x0Buf.baseAddress, let sx1 = x1Buf.baseAddress,
-                                let sy0 = y0Buf.baseAddress, let sy1 = y1Buf.baseAddress
-                            else { return }
-                            for gy in 0..<gh {
-                                let r0 = lumaBase.advanced(by: sy0[gy] * bytesPerRow)
-                                let r1 = lumaBase.advanced(by: sy1[gy] * bytesPerRow)
-                                let dstRow = gPtr.advanced(by: gy * gw)
-                                for gx in 0..<gw {
-                                    let x0 = sx0[gx]
-                                    let x1 = sx1[gx]
-                                    let sum = Int(r0[x0]) &+ Int(r0[x1]) &+ Int(r1[x0]) &+ Int(r1[x1])
-                                    dstRow[gx] = Float(sum) * inv4
+            let inv4: Float = 1.0 / (4.0 * 255.0)
+            gridLuma.withUnsafeMutableBufferPointer { gBuf in
+                guard let gPtr = gBuf.baseAddress else { return }
+                sampleX0.withUnsafeBufferPointer { x0Buf in
+                    sampleX1.withUnsafeBufferPointer { x1Buf in
+                        sampleY0.withUnsafeBufferPointer { y0Buf in
+                            sampleY1.withUnsafeBufferPointer { y1Buf in
+                                guard let sx0 = x0Buf.baseAddress, let sx1 = x1Buf.baseAddress,
+                                    let sy0 = y0Buf.baseAddress, let sy1 = y1Buf.baseAddress
+                                else { return }
+                                for gy in 0..<gh {
+                                    let r0 = lumaBase.advanced(by: sy0[gy] * bytesPerRow)
+                                    let r1 = lumaBase.advanced(by: sy1[gy] * bytesPerRow)
+                                    let dstRow = gPtr.advanced(by: gy * gw)
+                                    for gx in 0..<gw {
+                                        let x0 = sx0[gx]
+                                        let x1 = sx1[gx]
+                                        let sum = Int(r0[x0]) &+ Int(r0[x1]) &+ Int(r1[x0]) &+ Int(r1[x1])
+                                        dstRow[gx] = Float(sum) * inv4
+                                    }
                                 }
                             }
                         }

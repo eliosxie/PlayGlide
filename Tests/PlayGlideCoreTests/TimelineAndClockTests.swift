@@ -946,4 +946,39 @@ struct TimelineAndClockTests {
             }
         }
     }
+
+    @Test func audioSyncStartLeadAndCompactAudioDelayFloorRespectRollback() {
+        var legacyCtrl = AudioSyncController()
+        var steadyCtrl = AudioSyncController()
+        let anchor = AudioVideoAnchor(
+            time: CMTime(seconds: 100.0, preferredTimescale: 60_000), hostTime: 10.0, revision: 1)
+        let aLegacy = legacyCtrl.update(
+            anchor: anchor, playbackTime: .zero, now: 10.0, startLead: AudioSyncController.startLead)
+        let aSteady = steadyCtrl.update(
+            anchor: anchor, playbackTime: .zero, now: 10.0, startLead: AudioSyncController.steadyStartLead)
+        guard case .align(let tL, let hL) = aLegacy, case .align(let tS, let hS) = aSteady else {
+            Issue.record("Expected .align actions for both controllers")
+            return
+        }
+        #expect(abs((hL - 10.0) - 0.020) < 1e-9)
+        #expect(abs((hS - 10.0) - 0.010) < 1e-9)
+        #expect(abs((tL.seconds - tS.seconds) - 0.010) < 1e-6)
+
+        // Compact audio floor ON vs OFF rollback parity.
+        #expect(PresentationMode.responsive.audioVideoDelayFloor(multiplier: 1, compactAudioFloor: true) == 0.0)
+        #expect(PresentationMode.responsive.audioVideoDelayFloor(multiplier: 1, compactAudioFloor: false) == 0.008)
+        #expect(
+            abs(
+                PresentationMode.responsive.audioVideoDelayFloor(
+                    multiplier: 2, contentInterval: 1001.0 / 60000.0, compactAudioFloor: true) - 0.016) < 1e-9)
+        #expect(
+            abs(
+                PresentationMode.responsive.audioVideoDelayFloor(
+                    multiplier: 2, contentInterval: 1001.0 / 60000.0, compactAudioFloor: false) - 0.022) < 1e-9)
+        #expect(
+            abs(
+                PresentationMode.responsive.audioVideoDelayFloor(
+                    multiplier: 2, contentInterval: 1001.0 / 30000.0, compactAudioFloor: true) - 0.022) < 1e-9)
+        #expect(PresentationMode.steady.audioVideoDelayFloor(multiplier: 1, compactAudioFloor: true) == 0.080)
+    }
 }

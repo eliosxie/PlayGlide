@@ -320,14 +320,29 @@ enum PresentationMode: String, CaseIterable, Identifiable, Sendable, Codable {
     var id: Self { self }
     var title: AppText { self == .responsive ? AppText("低延迟", "Low Latency") : AppText("平稳优先", "Steady Playback") }
     var bufferedFrames: Double { self == .responsive ? 1 : 2 }
+    /// Lowers responsive 1× passthrough audio floor (8 → 0 ms) and 60→120 floor (22 → 16 ms) when
+    /// `PLAYGLIDE_AUDIO_STEADY_HEADROOM` is active (`PLAYGLIDE_FAST_1X_AUDIO_FLOOR=0` restores legacy parity).
+    static let fastAudioDelayFloorEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_FAST_1X_AUDIO_FLOOR"] != "0"
     var audioVideoDelayFloor: Double { audioVideoDelayFloor(multiplier: 2) }
     func audioVideoDelayFloor(
-        multiplier: Int, fastPassthrough: Bool = true
+        multiplier: Int,
+        fastPassthrough: Bool = true,
+        contentInterval: Double? = nil,
+        compactAudioFloor: Bool =
+            PresentationMode.fastAudioDelayFloorEnabled && AudioSyncController.steadyHeadroomEnabled
     ) -> Double {
         guard self == .responsive else { return 0.08 }
         if multiplier >= 4 { return 0.03 }
         if multiplier == 3 { return 0.025 }
-        if multiplier <= 1, fastPassthrough { return 0.008 }
+        if multiplier <= 1, fastPassthrough {
+            return compactAudioFloor ? 0.0 : 0.008
+        }
+        if compactAudioFloor, multiplier == 2,
+            let contentInterval, contentInterval.isFinite, contentInterval > 0, contentInterval < 0.022
+        {
+            return 0.016
+        }
         return 0.022
     }
     func refreshRate(outputInterval: Double, maximumFPS: Float) -> Float {

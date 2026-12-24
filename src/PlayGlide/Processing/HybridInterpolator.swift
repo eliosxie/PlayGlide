@@ -295,6 +295,13 @@ final class HybridInterpolator {
         ProcessInfo.processInfo.environment["PLAYGLIDE_PREVT_BATCH_CMD"] != "0"
     var preVTBatchCommandOverride: Bool?
     var isPreVTBatchCommandEnabled: Bool { preVTBatchCommandOverride ?? Self.preVTBatchCommandEnabled }
+    /// Runs `FastPanPreSwitch` directly on CPU-resident 4K `420v` frames before GPU work and collapses
+    /// `4K -> 1056p` shrink + `1056p` Pre-VT HUD inpaint (and onset fast-pan pre-switch Path B) into
+    /// a single `MTLCommandBuffer` + `waitUntilCompleted()` (`PLAYGLIDE_PREVT_FULL_BATCH=0` opts out).
+    static let preVTFullBatchEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_PREVT_FULL_BATCH"] != "0"
+    var preVTFullBatchOverride: Bool?
+    var isPreVTFullBatchEnabled: Bool { preVTFullBatchOverride ?? Self.preVTFullBatchEnabled }
     /// Phase 10 (`9d54621`) inline anchor symmetry & chroma `midDiff` check
     /// (`PLAYGLIDE_INLINE_ANCHOR_CHROMA=0` restores exact `v1.6.8` behavior).
     static let inlineAnchorChromaEnabled =
