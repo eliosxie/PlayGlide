@@ -2,6 +2,7 @@ import Accelerate
 import CoreMedia
 import CoreVideo
 import Foundation
+import Synchronization
 
 enum InterpolationReset: Sendable {
     case none, reference, continuousCadence, timing
@@ -861,5 +862,191 @@ final class FastPanPreSwitchEstimator {
             shouldPreSwitch: shouldPreSwitch, representativePanRatio: representativePanRatio,
             inlierCount: inlierCount, fastTileCount: fastTiles.count, movingTileCount: movingTileCount,
             inlierShare: inlierShare, tiles: tiles)
+    }
+}
+
+/// Lock-free `ProcessInfo.thermalState` monitor following `NSProcessInfo.h:503` (reads `thermalState`
+/// before registering `thermalStateDidChangeNotification`).
+final class ThermalStateMonitor: Sendable {
+    private final class ObserverToken: @unchecked Sendable {
+        let token: any NSObjectProtocol
+        init(_ token: any NSObjectProtocol) { self.token = token }
+    }
+
+    private let stateRaw: Atomic<Int>
+    private let observer = Mutex<ObserverToken?>(nil)
+
+    init() {
+        let initial = ProcessInfo.processInfo.thermalState
+        stateRaw = Atomic<Int>(initial.rawValue)
+        let token = NotificationCenter.default.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: nil
+        ) { [weak self] _ in
+            self?.stateRaw.store(ProcessInfo.processInfo.thermalState.rawValue, ordering: .releasing)
+        }
+        observer.withLock { $0 = ObserverToken(token) }
+    }
+
+    deinit {
+        if let token = observer.withLock({ existing -> ObserverToken? in
+            let current = existing
+            existing = nil
+            return current
+        }) {
+            NotificationCenter.default.removeObserver(token.token)
+        }
+    }
+
+    var state: ProcessInfo.ThermalState {
+        ProcessInfo.ThermalState(rawValue: stateRaw.load(ordering: .acquiring)) ?? .nominal
+    }
+}
+
+/// Softly shifts 4K `hd1080` interpolation from `1056p` VT to `720p` VT under thermal throttling
+/// (`.serious`/`.critical`) or sustained full-scale execution overload (`> 0.80×` interval) so
+/// 60 fps cadence holds cleanly instead of tripping `LivePresentationController.held` (30 fps drop).
+struct ThermalOverloadController: Sendable {
+    /// Set `PLAYGLIDE_THERMAL_SOFT_DOWNSHIFT=0` to restore legacy `1056p`-only overload handling.
+    static let isEnabled = ProcessInfo.processInfo.environment["PLAYGLIDE_THERMAL_SOFT_DOWNSHIFT"] != "0"
+
+    enum Reason: Equatable, Sendable {
+        case none, thermal, executionOverload
+    }
+
+    static let overloadRatio = 0.80
+    static let severeConsecutiveRatio = 0.85
+    static let recoveryHealthyRatio = 0.72
+    static let windowSize = 8
+    static let overloadCountThreshold = 6
+    static let severeConsecutiveThreshold = 4
+    static let thermalExitCooldownSeconds = 5.0
+    static let initialProbeBackoffSeconds = 10.0
+    static let maximumProbeBackoffSeconds = 60.0
+    static let probeConfirmPairs = 2
+
+    private(set) var isActive = false
+    private(set) var reason: Reason = .none
+    private(set) var isProbing = false
+    private(set) var probeBackoff = ThermalOverloadController.initialProbeBackoffSeconds
+    private var recentFullScaleRatios: [Double] = []
+    private var consecutiveSevere = 0
+    private var calmThermalSince: Double?
+    private var nextProbeAt = 0.0
+    private var probeHealthyCount = 0
+
+    mutating func reset() {
+        isActive = false
+        reason = .none
+        isProbing = false
+        probeBackoff = Self.initialProbeBackoffSeconds
+        recentFullScaleRatios.removeAll(keepingCapacity: true)
+        consecutiveSevere = 0
+        calmThermalSince = nil
+        nextProbeAt = 0
+        probeHealthyCount = 0
+    }
+
+    mutating func shouldUseFastScale(
+        thermalState: ProcessInfo.ThermalState, now: Double, enabled: Bool = Self.isEnabled
+    ) -> Bool {
+        guard enabled else {
+            reset()
+            return false
+        }
+        let thermallyHot = thermalState == .serious || thermalState == .critical
+        if thermallyHot {
+            calmThermalSince = nil
+            if !isActive || reason != .thermal {
+                isActive = true
+                reason = .thermal
+                isProbing = false
+                probeHealthyCount = 0
+            }
+            return true
+        }
+        if isActive, reason == .thermal {
+            let since = calmThermalSince ?? now
+            calmThermalSince = since
+            if now - since >= Self.thermalExitCooldownSeconds {
+                isActive = false
+                reason = .none
+                calmThermalSince = nil
+                recentFullScaleRatios.removeAll(keepingCapacity: true)
+                consecutiveSevere = 0
+                return false
+            }
+            return true
+        }
+        if isActive, reason == .executionOverload {
+            if isProbing || now >= nextProbeAt {
+                isProbing = true
+                return false
+            }
+            return true
+        }
+        return false
+    }
+
+    mutating func record(
+        execution: Double, interval: Double, usedFastScale: Bool,
+        thermalState: ProcessInfo.ThermalState, now: Double, enabled: Bool = Self.isEnabled
+    ) {
+        guard enabled else {
+            reset()
+            return
+        }
+        let thermallyHot = thermalState == .serious || thermalState == .critical
+        if thermallyHot {
+            calmThermalSince = nil
+            isActive = true
+            reason = .thermal
+            isProbing = false
+            probeHealthyCount = 0
+            return
+        }
+        guard interval.isFinite, interval > 0, execution.isFinite, execution >= 0 else { return }
+        if usedFastScale { return }
+        let ratio = execution / interval
+        if isActive, reason == .executionOverload, isProbing {
+            if ratio <= Self.recoveryHealthyRatio {
+                probeHealthyCount += 1
+                if probeHealthyCount >= Self.probeConfirmPairs {
+                    isActive = false
+                    reason = .none
+                    isProbing = false
+                    probeHealthyCount = 0
+                    probeBackoff = Self.initialProbeBackoffSeconds
+                    recentFullScaleRatios.removeAll(keepingCapacity: true)
+                    consecutiveSevere = 0
+                }
+            } else {
+                isProbing = false
+                probeHealthyCount = 0
+                probeBackoff = min(Self.maximumProbeBackoffSeconds, probeBackoff * 2.0)
+                nextProbeAt = now + probeBackoff
+            }
+            return
+        }
+        if ratio >= Self.severeConsecutiveRatio {
+            consecutiveSevere += 1
+        } else {
+            consecutiveSevere = 0
+        }
+        recentFullScaleRatios.append(ratio)
+        if recentFullScaleRatios.count > Self.windowSize {
+            recentFullScaleRatios.removeFirst(recentFullScaleRatios.count - Self.windowSize)
+        }
+        let slowCount = recentFullScaleRatios.filter { $0 > Self.overloadRatio }.count
+        if consecutiveSevere >= Self.severeConsecutiveThreshold
+            || (recentFullScaleRatios.count == Self.windowSize && slowCount >= Self.overloadCountThreshold)
+        {
+            isActive = true
+            reason = .executionOverload
+            isProbing = false
+            probeHealthyCount = 0
+            nextProbeAt = now + probeBackoff
+            recentFullScaleRatios.removeAll(keepingCapacity: true)
+            consecutiveSevere = 0
+        }
     }
 }

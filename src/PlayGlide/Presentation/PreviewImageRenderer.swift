@@ -51,6 +51,7 @@ final class PreviewImageRenderer {
         let rcasHDRTextGuard: Bool
         let tpdfDither: Bool
         let hdr10SmoothToe: Bool
+        let hdr10BT2390SDR: Bool
         let globalRCAS: Float
         let tripleExactPhase: Bool?
     }
@@ -257,6 +258,14 @@ final class PreviewImageRenderer {
     var failTextureMapping: ((CVPixelBuffer, Int) -> Bool)?
     /// Optional overrides for deterministic GPU tests without mutating process environment variables.
     var globalRCASOverride: Float?
+    /// Enables ITU-R BT.2390-11 §5.4.1 maxRGB Hermite EETF (LW = 1000 nits, Lmax = 203 nits)
+    /// and analytical Y709-anchored constant-hue Rec.709 gamut clip for HDR10→SDR display
+    /// (`colorMode = 8`). Native `.bgr10a2Unorm` HDR10 PQ fullscreen (`colorMode = 0`) is 0-LSB untouched.
+    /// Set `PLAYGLIDE_HDR10_BT2390_SDR=0` to restore legacy scalar knee (`colorMode = 4`).
+    static let hdr10BT2390SDREnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_HDR10_BT2390_SDR"] != "0"
+
+    var hdr10BT2390SDROverride: Bool?
     var rcasHDRTextGuardOverride: Bool?
     var chromaJBUOverride: Bool?
     var hybridShaderSpecOverride: Bool?
@@ -287,6 +296,7 @@ final class PreviewImageRenderer {
     }
     private var resolvedTPDFDither: Bool { tpdfDitherOverride ?? Self.tpdfDitherEnabled }
     private var resolvedHDR10SmoothToe: Bool { hdr10SmoothToeOverride ?? Self.hdr10SmoothToeEnabled }
+    private var resolvedHDR10BT2390SDR: Bool { hdr10BT2390SDROverride ?? Self.hdr10BT2390SDREnabled }
     private var resolvedTrimPrewarmPSO: Bool { trimPrewarmPSOOverride ?? Self.trimPrewarmPSOEnabled }
     private var resolvedInlinePreVTFlag: Bool { inlinePreVTFlagOverride ?? Self.inlinePreVTFlagEnabled }
     private func currentRenderStateKey(suppressCAS: Bool) -> RenderStateKey {
@@ -299,6 +309,7 @@ final class PreviewImageRenderer {
             rcasHDRTextGuard: resolvedRCASHDRTextGuard,
             tpdfDither: resolvedTPDFDither,
             hdr10SmoothToe: resolvedHDR10SmoothToe,
+            hdr10BT2390SDR: resolvedHDR10BT2390SDR,
             globalRCAS: globalRCASOverride ?? Self.globalRCASStrength,
             tripleExactPhase: tripleExactPhaseOverride)
     }
@@ -837,7 +848,7 @@ final class PreviewImageRenderer {
             if linearEDROutput {
                 colorMode = 5
             } else {
-                colorMode = pqOutput ? 0 : 4
+                colorMode = pqOutput ? 0 : (resolvedHDR10BT2390SDR ? 8 : 4)
             }
         } else if linearEDROutput {
             colorMode = source.needsRec709ToSRGB ? 7 : 6

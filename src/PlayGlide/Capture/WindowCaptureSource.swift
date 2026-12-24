@@ -403,6 +403,50 @@ actor WindowCaptureSource: VideoCaptureSource {
     static let hdrCaptureEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_WINDOW_HDR"] != "0"
 
+    /// Enables 1:1 SDR `32BGRA` direct copy with inline `PictureSignature`, skipping GPU `CIContext.render`
+    /// and `waitUntilCompleted()` (`PLAYGLIDE_WINDOW_DIRECT_COPY=0` restores legacy Core Image conversion).
+    static let directCopyEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_WINDOW_DIRECT_COPY"] != "0"
+
+    nonisolated static func copyDirectlyIfEligible(
+        pixel: CVPixelBuffer, geometry: WindowFrameGeometry, outputSize: VideoSize,
+        allowUpscale: Bool, hdr10: Bool, pool: PixelBufferPool
+    ) throws -> (pixelBuffer: CVReadOnlyPixelBuffer, signature: PictureSignature?)? {
+        guard !hdr10,
+            CVPixelBufferGetPixelFormatType(pixel) == kCVPixelFormatType_32BGRA,
+            CVPixelBufferGetWidth(pixel) == outputSize.width,
+            CVPixelBufferGetHeight(pixel) == outputSize.height,
+            geometry.content == geometry.surface,
+            geometry.fittedRect(output: outputSize, allowUpscale: allowUpscale)
+                == CGRect(x: 0, y: 0, width: outputSize.width, height: outputSize.height)
+        else { return nil }
+        let isRec709: Bool
+        if let colorSpace = CVBufferCopyAttachment(pixel, kCVImageBufferCGColorSpaceKey, nil) {
+            if CFEqual(colorSpace, PixelConverter.sRGB) {
+                isRec709 = false
+            } else if CFEqual(colorSpace, PixelConverter.rec709) {
+                isRec709 = true
+            } else {
+                return nil
+            }
+        } else {
+            isRec709 = false
+        }
+        let mutable = try pool.makeMutable()
+        var signature: PictureSignature?
+        try mutable.withUnsafeBuffer { destination in
+            signature = try PixelConverter.copyPlanes(
+                from: pixel, to: destination, collectSignature: true, skipRedundantExtendedFill: true)
+            if isRec709 {
+                PixelConverter.adoptRec709Attachments(from: pixel, to: destination)
+            } else {
+                CVBufferRemoveAllAttachments(destination)
+                PixelConverter.attachSRGB(to: destination)
+            }
+        }
+        return (CVReadOnlyPixelBuffer(mutable), signature)
+    }
+
     /// Builds a `CIImage` from an `SCStream` sample surface. When macOS `replayd` omits the `CGColorSpace`
     /// attachment on `.captureHDRStreamCanonicalDisplay` (`xf44` Display P3 PQ) buffers, supplies the preset's
     /// Display P3 PQ color space explicitly so Core Image never falls back to sRGB.
@@ -521,7 +565,7 @@ actor WindowCaptureSource: VideoCaptureSource {
         let receiver = WindowFrameReceiver(
             size: size, continuation: pair.continuation, mailbox: mailbox, generation: generation, sampler: sampler,
             adaptive: resolution != .fixed, dimensions: dimensions, hdr10: hdr10,
-            enhancedCapture: Self.enhancedCaptureEnabled)
+            enhancedCapture: Self.enhancedCaptureEnabled, directCopy: Self.directCopyEnabled)
         sink = receiver
         configuredSize = resolution != .fixed ? desiredSize() : size
         let configuration = captureConfiguration(size: configuredSize)
@@ -608,7 +652,7 @@ actor WindowCaptureSource: VideoCaptureSource {
         defer { sampler.clearPending() }
         let clock = ContinuousClock()
         let start = clock.now
-        let converter = PixelConverter()
+        var converter: PixelConverter?
         var pool: PixelBufferPool?
         var sequence: Int64 = 0
         var lastSampled: Int64?
@@ -634,16 +678,32 @@ actor WindowCaptureSource: VideoCaptureSource {
             guard let pool else {
                 throw PipelineError(AppText("无法建立窗口像素池", "Could not create the window pixel buffer pool."))
             }
-            let image = WindowCaptureSource.makeCIImage(from: pixel, hdr10: captureHDR10)
-            let rendered = VideoFrame(
-                pixelBuffer: try converter.render(
+            let pixelBuffer: CVReadOnlyPixelBuffer
+            let signature: PictureSignature?
+            if Self.directCopyEnabled,
+                let copied = try WindowCaptureSource.copyDirectlyIfEligible(
+                    pixel: pixel, geometry: pending.geometry, outputSize: targetSize,
+                    allowUpscale: allowUpscale, hdr10: captureHDR10, pool: pool)
+            {
+                pixelBuffer = copied.pixelBuffer
+                signature = copied.signature
+            } else {
+                let activeConverter = converter ?? PixelConverter()
+                converter = activeConverter
+                let image = WindowCaptureSource.makeCIImage(from: pixel, hdr10: captureHDR10)
+                pixelBuffer = try activeConverter.render(
                     pending.geometry.fittedImage(image, output: targetSize, allowUpscale: allowUpscale),
-                    pool: pool, hdr10PQ: captureHDR10),
+                    pool: pool, hdr10PQ: captureHDR10)
+                signature = nil
+            }
+            let rendered = VideoFrame(
+                pixelBuffer: pixelBuffer,
                 presentationTime: pending.presentationTime,
                 duration: pending.duration, sequence: pending.sequence, arrivalTime: pending.arrivalTime,
                 contentRect: pending.geometry.fittedRect(output: targetSize, allowUpscale: allowUpscale),
                 windowStamp: WindowFrameStamp(
-                    sequence: pending.sequence, pts: pending.presentationTime, epoch: pending.epoch))
+                    sequence: pending.sequence, pts: pending.presentationTime, epoch: pending.epoch),
+                pictureSignature: signature)
             mailbox?.capture(rendered, generation: generation, tracksTimeline: false)
             return rendered
         }
@@ -731,21 +791,24 @@ final class WindowFrameReceiver: NSObject, SCStreamOutput, SCStreamDelegate {
     private let mailbox: FrameMailbox
     private let generation: UUID
     private let sampler: WindowFrameSampler?
-    private let converter = PixelConverter()
+    private var converter: PixelConverter?
     private var pool: PixelBufferPool?
     private var sequence: Int64 = 0
     private var timestamps = WindowTimestampTracker()
     private var previousGeometry: WindowFrameGeometry?
+    private var previousNativeSize: VideoSize?
     private let adaptive: Bool
     private let dimensions: WindowCaptureDimensions?
     private let hdr10: Bool
     private let enhancedCapture: Bool
+    private let directCopy: Bool
 
     init(
         size: VideoSize, continuation: AsyncThrowingStream<VideoFrame, Error>.Continuation,
         mailbox: FrameMailbox, generation: UUID, sampler: WindowFrameSampler? = nil,
         adaptive: Bool = false, dimensions: WindowCaptureDimensions? = nil,
-        hdr10: Bool = false, enhancedCapture: Bool = WindowCaptureSource.enhancedCaptureEnabled
+        hdr10: Bool = false, enhancedCapture: Bool = WindowCaptureSource.enhancedCaptureEnabled,
+        directCopy: Bool = WindowCaptureSource.directCopyEnabled
     ) {
         self.size = size
         self.continuation = continuation
@@ -756,6 +819,7 @@ final class WindowFrameReceiver: NSObject, SCStreamOutput, SCStreamDelegate {
         self.dimensions = dimensions
         self.hdr10 = hdr10
         self.enhancedCapture = enhancedCapture
+        self.directCopy = directCopy
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -803,8 +867,11 @@ final class WindowFrameReceiver: NSObject, SCStreamOutput, SCStreamDelegate {
                     let height = geometry.content.height / contentScale
                     if width >= 2, height >= 2, width <= 100_000, height <= 100_000 {
                         let native = VideoSize(width: Int(width.rounded()), height: Int(height.rounded()))
-                        dimensions?.store(native)
-                        mailbox.mutate(generation) { $0.nativeWindowSize = native }
+                        if native != previousNativeSize {
+                            previousNativeSize = native
+                            dimensions?.store(native)
+                            mailbox.mutate(generation) { $0.nativeWindowSize = native }
+                        }
                     }
                 }
                 let rawOutputSize = adaptive ? actual : size
@@ -839,17 +906,33 @@ final class WindowFrameReceiver: NSObject, SCStreamOutput, SCStreamDelegate {
                     throw PipelineError(AppText("无法建立窗口像素池", "Could not create the window pixel buffer pool."))
                 }
                 let allowUpscale = !adaptive
-                let image = WindowCaptureSource.makeCIImage(from: pixel, hdr10: hdr10)
+                let pixelBuffer: CVReadOnlyPixelBuffer
+                let signature: PictureSignature?
+                if directCopy,
+                    let copied = try WindowCaptureSource.copyDirectlyIfEligible(
+                        pixel: pixel, geometry: geometry, outputSize: outputSize,
+                        allowUpscale: allowUpscale, hdr10: hdr10, pool: pool)
+                {
+                    pixelBuffer = copied.pixelBuffer
+                    signature = copied.signature
+                } else {
+                    let activeConverter = converter ?? PixelConverter()
+                    converter = activeConverter
+                    let image = WindowCaptureSource.makeCIImage(from: pixel, hdr10: hdr10)
+                    pixelBuffer = try activeConverter.render(
+                        geometry.fittedImage(image, output: outputSize, allowUpscale: allowUpscale),
+                        pool: pool, hdr10PQ: hdr10)
+                    signature = nil
+                }
                 let frame = VideoFrame(
                     // Copy into an owned surface before returning the system's reusable capture buffer.
-                    pixelBuffer: try converter.render(
-                        geometry.fittedImage(image, output: outputSize, allowUpscale: allowUpscale),
-                        pool: pool, hdr10PQ: hdr10),
+                    pixelBuffer: pixelBuffer,
                     presentationTime: time,
                     duration: resolvedDuration,
                     sequence: sequence, arrivalTime: arrival,
                     contentRect: geometry.fittedRect(output: outputSize, allowUpscale: allowUpscale),
-                    windowStamp: WindowFrameStamp(sequence: sequence, pts: time, epoch: timestamps.epoch))
+                    windowStamp: WindowFrameStamp(sequence: sequence, pts: time, epoch: timestamps.epoch),
+                    pictureSignature: signature)
                 sequence += 1
                 mailbox.capture(frame, generation: generation, tracksTimeline: false)
                 if let sampler {

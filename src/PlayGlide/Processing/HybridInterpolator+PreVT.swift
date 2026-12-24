@@ -228,7 +228,8 @@ extension HybridInterpolator {
     func prepareFastLowPairBatched(
         previous: VideoFrame, current: VideoFrame,
         existingPreviousLow: CVReadOnlyPixelBuffer? = nil,
-        existingCurrentLow: CVReadOnlyPixelBuffer? = nil
+        existingCurrentLow: CVReadOnlyPixelBuffer? = nil,
+        allowPreVTHUDInpaint: Bool = true
     ) -> BatchedFastLowPairResult? {
         guard isPreVTBatchCommandEnabled, let fastSourcePool else { return nil }
         let fastTarget = Self.adaptiveFlowScaleSize
@@ -352,7 +353,8 @@ extension HybridInterpolator {
         var activePyramid: HUDInpaintPyramid?
         var activePersistTex: (any MTLTexture)?
         let wantsInpaint =
-            (preVTHUDInpaintOverride ?? Self.preVTHUDInpaintEnabled)
+            allowPreVTHUDInpaint
+            && (preVTHUDInpaintOverride ?? Self.preVTHUDInpaintEnabled)
             && hudPersistMovingFrames >= Int(activeMinAge)
             && !hudPersistNeedsClear
             && hudPersistTextures.count == 2

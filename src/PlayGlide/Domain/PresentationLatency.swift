@@ -381,10 +381,17 @@ struct PresentationLatency: Sendable {
 /// Maps source PTS onto the callback clock without changing either endpoint's media timestamp.
 /// A single late callback does not move the presentation phase; two agree on a clock jump.
 struct CaptureClock: Sendable {
+    /// Scales outlier and flat-step thresholds proportionally to the transport interval on 120 Hz capture
+    /// while remaining bit-exact at 60 Hz and 30 Hz (`PLAYGLIDE_CLOCK_SCALE_120HZ=0` restores fixed thresholds).
+    static let scaledHighRefreshThresholdsEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_CLOCK_SCALE_120HZ"] != "0"
+
     private static let lockWarmupSamples = 60
     private static let transportJitterFloor = 0.011
+    private static let flatStepFloor = 0.017
     private let filtersOutlierJitter: Bool
     private let guardSawtoothConsistent: Bool
+    private let scaledHighRefreshThresholds: Bool
     private var offset: Double?
     private var drift = 0.0
     private var outside = 0.0
@@ -396,10 +403,12 @@ struct CaptureClock: Sendable {
 
     init(
         filtersOutlierJitter: Bool = true,
-        guardSawtoothConsistent: Bool = ContentCadence.cadenceSlipGuardEnabled
+        guardSawtoothConsistent: Bool = ContentCadence.cadenceSlipGuardEnabled,
+        scaledHighRefreshThresholds: Bool = CaptureClock.scaledHighRefreshThresholdsEnabled
     ) {
         self.filtersOutlierJitter = filtersOutlierJitter
         self.guardSawtoothConsistent = guardSawtoothConsistent
+        self.scaledHighRefreshThresholds = scaledHighRefreshThresholds
     }
 
     /// Applies the conjugate coordinate shift `-deltaPTS` to `offset` when `ContentCadence` expires a
@@ -451,7 +460,11 @@ struct CaptureClock: Sendable {
         if !filtersOutlierJitter {
             jitter += 0.05 * (abs(error) - jitter)
         }
-        let outlierThreshold = Self.transportJitterFloor
+        let outlierThreshold =
+            scaledHighRefreshThresholds
+            ? min(Self.transportJitterFloor, interval * 0.66) : Self.transportJitterFloor
+        let flatStepThreshold =
+            scaledHighRefreshThresholds ? min(Self.flatStepFloor, interval * 1.02) : Self.flatStepFloor
         if abs(error) > outlierThreshold {
             if error * outside > 0 {
                 outsideStreak += 1
@@ -463,7 +476,7 @@ struct CaptureClock: Sendable {
             let baseConsistent = error * outside > 0 && abs(error - outside) <= max(0.002, interval / 10)
             let flatStep =
                 guardSawtoothConsistent
-                ? (baseConsistent && abs(error) >= abs(outside) - 0.0015 && abs(error) >= 0.017)
+                ? (baseConsistent && abs(error) >= abs(outside) - 0.0015 && abs(error) >= flatStepThreshold)
                 : baseConsistent
             let sustainedShift = guardSawtoothConsistent && outsideStreak >= 6
             if flatStep || sustainedShift || abs(error) > 0.25 {

@@ -254,6 +254,9 @@ actor FrameProcessor: VideoProcessingStage {
     private let highRefreshPacingEnabled: Bool
     private let formatIs120Hz: Bool
     private let highRefreshSizingEnabled: Bool
+    private let thermalSoftDownshiftEnabled: Bool
+    private let thermalMonitor: ThermalStateMonitor?
+    private let thermalStateProvider: @Sendable () -> ProcessInfo.ThermalState
     private var usesStableWindowCadence: Bool
     private var plan: ProcessingPlan?
     private var processor: VTFrameProcessor?
@@ -285,8 +288,10 @@ actor FrameProcessor: VideoProcessingStage {
     private var fastPanGuard = FastPanGuard()
     private var fastPanGuardWasActive = false
     private var adaptiveFlowScale = AdaptiveFlowScaleController()
+    private var thermalOverload = ThermalOverloadController()
     private let fastPanPreSwitch = FastPanPreSwitchEstimator()
     private var activePairUsedFastFlowScale = false
+    private var activePairUsedPanFastScale = false
 
     private var isFastPanGuardEnabled: Bool {
         FastPanGuardPolicy.isEnabled(for: settings)
@@ -323,6 +328,8 @@ actor FrameProcessor: VideoProcessingStage {
         highRefreshPacingEnabled: Bool = LivePresentationController.highRefreshPacingEnabled,
         formatIs120Hz: Bool = false,
         highRefreshSizingEnabled: Bool = FrameMailbox.highRefreshSizingEnabled,
+        thermalSoftDownshiftEnabled: Bool = ThermalOverloadController.isEnabled,
+        thermalStateProvider: (@Sendable () -> ProcessInfo.ThermalState)? = nil,
         hybridVTStreamObserver: HybridVTStreamObserver? = nil
     ) {
         self.settings = settings
@@ -346,6 +353,15 @@ actor FrameProcessor: VideoProcessingStage {
         self.highRefreshPacingEnabled = highRefreshPacingEnabled
         self.formatIs120Hz = formatIs120Hz
         self.highRefreshSizingEnabled = highRefreshSizingEnabled
+        self.thermalSoftDownshiftEnabled = thermalSoftDownshiftEnabled
+        if let thermalStateProvider {
+            self.thermalMonitor = nil
+            self.thermalStateProvider = thermalStateProvider
+        } else {
+            let monitor = ThermalStateMonitor()
+            self.thermalMonitor = monitor
+            self.thermalStateProvider = { monitor.state }
+        }
         self.hybridVTStreamObserver = hybridVTStreamObserver
         self.presentation = LivePresentationController(highRefreshPacing: highRefreshPacingEnabled)
         usesStableWindowCadence = settings.usesStableWindowCadence
@@ -365,6 +381,7 @@ actor FrameProcessor: VideoProcessingStage {
         fastPanGuard.reset()
         fastPanGuardWasActive = false
         adaptiveFlowScale.reset()
+        thermalOverload.reset()
         fastPanPreSwitch.reset()
         let plan = try ProcessingPlan.make(size: size, settings: settings)
         self.plan = plan
@@ -582,6 +599,7 @@ actor FrameProcessor: VideoProcessingStage {
         }
         activePair = nil
         activePairUsedFastFlowScale = false
+        activePairUsedPanFastScale = false
         var completed = false
         defer {
             if completed, let pair = activePair {
@@ -595,7 +613,14 @@ actor FrameProcessor: VideoProcessingStage {
                     transportIntervalWhenDropping: inputDropped ? frame.duration.seconds : nil,
                     inputArrival: settings.presentationMode == .responsive ? frame.arrivalTime : nil,
                     contentHitch: contentHitch,
-                    reducedLatencyScale: activePairUsedFastFlowScale)
+                    reducedLatencyScale: activePairUsedPanFastScale)
+                if pair.evaluate && !pair.probe && hybrid?.supportsAdaptiveFlowScale == true {
+                    thermalOverload.record(
+                        execution: execution, interval: pair.interval,
+                        usedFastScale: activePairUsedFastFlowScale,
+                        thermalState: thermalStateProvider(), now: now,
+                        enabled: thermalSoftDownshiftEnabled)
+                }
                 mailbox.mutate(generation) {
                     $0.fgHeld = presentation.held
                     $0.fgProbePairs = presentation.probes
@@ -1018,8 +1043,13 @@ actor FrameProcessor: VideoProcessingStage {
         let started = mediaHostTime()
         _ = hybrid.drainLowFramePreparation()
         let phases = ContentCadence.lowLatencyPhases(count: placements.count, multiplier: multiplier)
+        let currentThermal = thermalStateProvider()
+        let thermalFastScale = thermalOverload.shouldUseFastScale(
+            thermalState: currentThermal, now: started,
+            enabled: thermalSoftDownshiftEnabled && hybrid.supportsAdaptiveFlowScale)
         var useFastFlowScale =
-            hybrid.supportsAdaptiveFlowScale && adaptiveFlowScale.isFastScale && !fastPanGuard.isActive
+            hybrid.supportsAdaptiveFlowScale && !fastPanGuard.isActive
+            && (adaptiveFlowScale.isFastScale || thermalFastScale)
         var preSwitchedFastFlowScale = false
         var preSwitchCPU: Double = 0
         var preEstimate: FastPanPreSwitchEstimator.Estimate = .calm
@@ -1044,7 +1074,10 @@ actor FrameProcessor: VideoProcessingStage {
         // into one serial MTLCommandBuffer unless opted out via PLAYGLIDE_PREVT_BATCH_CMD=0.
         if useFastFlowScale, !currentIsBGRA, let fastSession = hybrid.adaptiveFastSession,
             hybrid.isPreVTBatchCommandEnabled,
-            let batched = hybrid.prepareFastLowPairBatched(previous: previous, current: current),
+            let batched = hybrid.prepareFastLowPairBatched(
+                previous: previous, current: current,
+                allowPreVTHUDInpaint: adaptiveFlowScale.isFastScale
+                    || (hybrid.shouldInpaintBaseLowForPan && currentThermal != .critical)),
             let fastDests = try? placements.map({ try hybrid.fastDestination(at: $0.time, hdr10PQ: false) })
         {
             previousLow1080 = batched.previousLow1080
@@ -1145,6 +1178,8 @@ actor FrameProcessor: VideoProcessingStage {
             }
         }
         activePairUsedFastFlowScale = useFastFlowScale
+        activePairUsedPanFastScale =
+            useFastFlowScale && (adaptiveFlowScale.isFastScale || preSwitchedFastFlowScale)
         var previousVT: VTFrameProcessorFrame?
         var currentVT: VTFrameProcessorFrame?
         vtPreviousLow.withUnsafeBuffer {
@@ -1676,6 +1711,7 @@ actor FrameProcessor: VideoProcessingStage {
         fastPanGuard.reset()
         fastPanGuardWasActive = false
         adaptiveFlowScale.reset()
+        thermalOverload.reset()
         fastPanPreSwitch.reset()
         sourcePool = nil
         sourceRowAlignment = 1
@@ -1705,6 +1741,7 @@ actor FrameProcessor: VideoProcessingStage {
         fastPanGuard.reset()
         fastPanGuardWasActive = false
         adaptiveFlowScale.reset()
+        thermalOverload.reset()
         fastPanPreSwitch.reset()
         sourcePool = nil
         sourceRowAlignment = 1

@@ -894,4 +894,56 @@ struct TimelineAndClockTests {
         }
         #expect(fireCount.withLock { $0 } == 1)
     }
+
+    @Test func captureClockScalesThresholdsFor120HzWhilePreserving60HzParity() {
+        #expect(CaptureClock.scaledHighRefreshThresholdsEnabled)
+        let iv120 = 1001.0 / 120000.0
+        var clkScaled = CaptureClock(scaledHighRefreshThresholds: true)
+        var clkLegacy = CaptureClock(scaledHighRefreshThresholds: false)
+        var pts = 0.0
+        var scaledStepAt = -1
+        var legacyStepAt = -1
+        var prevScaled = 0.0
+        var prevLegacy = 0.0
+        let stepAt = 200
+        let step = iv120
+        for i in 0..<320 {
+            let saw = (Double(i % 15) / 14.0 * 2.0 - 1.0) * 0.0035
+            let jump = i >= stepAt ? step : 0.0
+            let arr = 10.0 + pts + saw + jump
+            let aS = clkScaled.anchor(pts: pts, arrival: arr, interval: iv120)
+            let aL = clkLegacy.anchor(pts: pts, arrival: arr, interval: iv120)
+            if i > 0 {
+                let dS = aS - prevScaled
+                let dL = aL - prevLegacy
+                if i < stepAt {
+                    #expect(abs(dS - iv120) < 0.002, "No false re-anchors on 120 Hz ±3.5 ms sawtooth")
+                } else {
+                    if scaledStepAt == -1 && dS > iv120 * 1.5 { scaledStepAt = i - stepAt }
+                    if legacyStepAt == -1 && dL > iv120 * 1.5 { legacyStepAt = i - stepAt }
+                }
+            }
+            prevScaled = aS
+            prevLegacy = aL
+            pts += iv120
+        }
+        #expect(scaledStepAt >= 0 && scaledStepAt <= 4)
+        #expect(legacyStepAt == -1)
+
+        // Exact bit-for-bit parity at 60 Hz and 30 Hz.
+        for iv in [1001.0 / 60000.0, 1001.0 / 30000.0] {
+            var a = CaptureClock(scaledHighRefreshThresholds: false)
+            var b = CaptureClock(scaledHighRefreshThresholds: true)
+            var t = 0.0
+            for i in 0..<400 {
+                let saw = (Double(i % 15) / 14.0 * 2.0 - 1.0) * 0.008
+                let jump = i >= 200 ? 0.018 : 0.0
+                let arr = 10.0 + t + saw + jump
+                #expect(
+                    a.anchor(pts: t, arrival: arr, interval: iv).bitPattern
+                        == b.anchor(pts: t, arrival: arr, interval: iv).bitPattern)
+                t += iv
+            }
+        }
+    }
 }

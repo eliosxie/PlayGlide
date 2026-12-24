@@ -126,6 +126,61 @@ static inline float3 decodeBT2020PQToSRGBF32(float3 pqRGB) {
     float3 high = fma(1.055f, powr(lin709, float3(1.0f / 2.4f)), -0.055f);
     return saturate(select(high, low, lin709 <= 0.0031308f));
 }
+static inline float pqEOTF1F32(float pq) {
+    float v = clamp(pq, 0.0f, 1.0f);
+    constexpr float invM1 = 1.0f / 0.1593017578125f;
+    constexpr float invM2 = 1.0f / 78.84375f;
+    constexpr float c1 = 0.8359375f;
+    constexpr float c2 = 18.8515625f;
+    constexpr float c3 = 18.6875f;
+    float p = powr(v, invM2);
+    float num = max(p - c1, 0.0f);
+    float den = max(c2 - c3 * p, 1e-6f);
+    return powr(num / den, invM1);
+}
+static inline float3 decodeBT2020PQToSRGBBT2390F32(float3 pqRGB) {
+    float3 v = clamp(pqRGB, 0.0f, 1.0f);
+    constexpr float invM1 = 1.0f / 0.1593017578125f;
+    constexpr float invM2 = 1.0f / 78.84375f;
+    constexpr float c1 = 0.8359375f;
+    constexpr float c2 = 18.8515625f;
+    constexpr float c3 = 18.6875f;
+    // ITU-R BT.2390-11 §5.4.1 Hermite EETF (LW = 1000 nits, Lmax = 203 nits BT.2408).
+    constexpr float pqLW = 0.75182710f;
+    constexpr float maxLum = 0.77237055f;
+    constexpr float ks = 0.65855583f;
+    float m = max(v.x, max(v.y, v.z));
+    float e1 = saturate(m * (1.0f / pqLW));
+    float g = 1.0f;
+    if (e1 > ks) {
+        float t = saturate((e1 - ks) * (1.0f / (1.0f - ks)));
+        float t2 = t * t;
+        float t3 = t2 * t;
+        float p = fma(2.0f * t3 - 3.0f * t2 + 1.0f, ks,
+            fma(t3 - 2.0f * t2 + t, 1.0f - ks, (-2.0f * t3 + 3.0f * t2) * maxLum));
+        float m2 = p * pqLW;
+        float e = pqEOTF1F32(m);
+        g = (e > 1e-7f) ? (pqEOTF1F32(m2) / e) : 1.0f;
+    }
+    float3 p = powr(v, float3(invM2));
+    float3 num = max(p - c1, 0.0f);
+    float3 den = max(c2 - c3 * p, 1e-6f);
+    float3 lin2020 = powr(num / den, float3(invM1)) * (g * (10000.0f / 203.0f));
+    float3 lin709 = float3(
+        dot(lin2020, float3(1.6604910f, -0.5876411f, -0.0728499f)),
+        dot(lin2020, float3(-0.1245505f, 1.1328999f, -0.0083494f)),
+        dot(lin2020, float3(-0.0181508f, -0.1005789f, 1.1187297f)));
+    // Analytical Y709-anchored constant-hue ray-to-cube Rec.709 gamut clip.
+    float y = saturate(dot(lin709, float3(0.2126f, 0.7152f, 0.0722f)));
+    float3 d = lin709 - y;
+    float3 negT = select(float3(1e9f), (-y) / min(d, float3(-1e-7f)), d < -1e-7f);
+    float3 posT = select(float3(1e9f), (1.0f - y) / max(d, float3(1e-7f)), d > 1e-7f);
+    float tClip = min(1.0f, min(min(negT.x, min(negT.y, negT.z)), min(posT.x, min(posT.y, posT.z))));
+    float3 mapped709 = saturate(fma(d, tClip, y));
+    float3 low = mapped709 * 12.92f;
+    float3 high = fma(1.055f, powr(mapped709, float3(1.0f / 2.4f)), -0.055f);
+    return saturate(select(high, low, mapped709 <= 0.0031308f));
+}
 static inline half3 decodeBT2020PQToSRGB(half3 pqRGB) {
     return half3(decodeBT2020PQToSRGBF32(float3(pqRGB)));
 }
@@ -166,6 +221,9 @@ static inline half3 decodeBT2020PQToLinear100(half3 pqRGB) {
     return half3(decodeBT2020PQToLinear100F32(float3(pqRGB)));
 }
 static inline float3 finalizePreviewColorF32(float3 rgb, float colorMode) {
+    if (colorMode > 7.5f) {
+        return decodeBT2020PQToSRGBBT2390F32(rgb);
+    }
     if (colorMode > 6.5f) {
         return encodeSDRToLinearBT2020F32(rgb, true);
     }
