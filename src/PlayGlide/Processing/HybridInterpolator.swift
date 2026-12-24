@@ -309,6 +309,11 @@ final class HybridInterpolator {
     /// Default ON (`PLAYGLIDE_IDENTITY_LOW_FIX=0` restores exact legacy behavior for single-binary ABBA).
     static let identityLowFixEnabled =
         ProcessInfo.processInfo.environment["PLAYGLIDE_IDENTITY_LOW_FIX"] != "0"
+    /// Runs `forwardLowFrame` (`1056p -> 528p`) inside the motion-estimation task after `recordBackward`
+    /// releases the backward field, removing ~0.4 ms synchronous blocking on `FrameProcessor` without competing
+    /// against backward ME (`PLAYGLIDE_ASYNC_FORWARD_LOW=0` restores synchronous preparation).
+    static let asyncForwardLowEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_ASYNC_FORWARD_LOW"] != "0"
 
     static func selectMotionFeatureFlags(inlineAnchorChroma: Bool) -> Int {
         inlineAnchorChroma ? 1_048_576 : 0
@@ -413,6 +418,11 @@ final class HybridInterpolator {
     var outputNV12Pool: PixelBufferPool?
     var hasAllocatedOutputPools: Bool { outputPool != nil || outputNV12Pool != nil }
     var lastPrecomputedHDRModeBits: Int = 0
+    private final class ForwardPoolBox: @unchecked Sendable {
+        let pool: PixelBufferPool
+        init(pool: PixelBufferPool) { self.pool = pool }
+    }
+
     private final class ForwardLowCache: Sendable {
         private let entries = Mutex<[(source: CVReadOnlyPixelBuffer, low: CVReadOnlyPixelBuffer)]>([])
         func lookup(_ key: CVReadOnlyPixelBuffer) -> CVReadOnlyPixelBuffer? {
@@ -465,8 +475,10 @@ final class HybridInterpolator {
     var inlineAnchorChromaOverride: Bool?
     var computeFastPathOverride: Bool?
     var identityLowFixOverride: Bool?
+    var asyncForwardLowOverride: Bool?
     var resolvedComputeFastPath: Bool { computeFastPathOverride ?? computeFastPathEnabled }
     var resolvedIdentityLowFix: Bool { identityLowFixOverride ?? Self.identityLowFixEnabled }
+    var resolvedAsyncForwardLow: Bool { asyncForwardLowOverride ?? Self.asyncForwardLowEnabled }
     var effectiveSelectMotionFeatureFlags: Int {
         Self.selectMotionFeatureFlags(
             inlineAnchorChroma: inlineAnchorChromaOverride ?? Self.inlineAnchorChromaEnabled)
@@ -1370,23 +1382,37 @@ final class HybridInterpolator {
         return low
     }
 
+    private static func makeForwardLowFrame(
+        from motionRef: CVReadOnlyPixelBuffer, key: CVReadOnlyPixelBuffer,
+        pool: PixelBufferPool, cache: ForwardLowCache,
+        sourceSize: VideoSize, targetSize: VideoSize
+    ) -> (buffer: CVReadOnlyPixelBuffer, duration: Double)? {
+        if let hit = cache.lookup(key) { return (hit, 0) }
+        guard let output = try? pool.makeMutable() else { return nil }
+        let shrinkStarted = mediaHostTime()
+        guard
+            Self.shrinkNV12HalfOnCPU(
+                from: motionRef, sourceSize: sourceSize, to: output, targetSize: targetSize)
+        else { return nil }
+        let duration = max(0, mediaHostTime() - shrinkStarted)
+        let low = CVReadOnlyPixelBuffer(output)
+        cache.insert(key: key, value: low)
+        return (low, duration)
+    }
+
     /// Downscales the 1080p/720p motion reference 2:1 on CPU SIMD (~0.06 ms) for lightweight asymmetric
     /// forward occlusion estimation (~0.89 ms on the media engine at 960×540).
     private func forwardLowFrame(from motionRef: CVReadOnlyPixelBuffer, key: CVReadOnlyPixelBuffer) throws
         -> CVReadOnlyPixelBuffer?
     {
         guard let forwardSourcePool else { return motionRef }
-        if let hit = cachedForwardLow.lookup(key) { return hit }
-        let output = try forwardSourcePool.makeMutable()
-        let shrinkStarted = mediaHostTime()
         guard
-            Self.shrinkNV12HalfOnCPU(
-                from: motionRef, sourceSize: motionSize, to: output, targetSize: forwardMotionSize)
+            let built = Self.makeForwardLowFrame(
+                from: motionRef, key: key, pool: forwardSourcePool, cache: cachedForwardLow,
+                sourceSize: motionSize, targetSize: forwardMotionSize)
         else { return nil }
-        pendingForwardShrinkCPU += max(0, mediaHostTime() - shrinkStarted)
-        let low = CVReadOnlyPixelBuffer(output)
-        cachedForwardLow.insert(key: key, value: low)
-        return low
+        pendingForwardShrinkCPU += built.duration
+        return built.buffer
     }
 
     func canReuseIdentitySource(_ buffer: CVReadOnlyPixelBuffer) -> Bool {
@@ -1707,8 +1733,19 @@ final class HybridInterpolator {
             return nil
         }
         let forwardSession = forwardMotionSession
-        let fwdRefA = forwardSession != nil ? (try? forwardLowFrame(from: refA, key: previous.pixelBuffer)) : nil
-        let fwdRefB = forwardSession != nil ? (try? forwardLowFrame(from: refB, key: current.pixelBuffer)) : nil
+        let asyncForward = resolvedAsyncForwardLow
+        let fwdPoolBox = forwardSourcePool.map { ForwardPoolBox(pool: $0) }
+        let fwdCache = cachedForwardLow
+        let fwdSrcSize = motionSize
+        let fwdDstSize = forwardMotionSize
+        let fwdRefA =
+            !asyncForward && forwardSession != nil
+            ? (try? forwardLowFrame(from: refA, key: previous.pixelBuffer)) : nil
+        let fwdRefB =
+            !asyncForward && forwardSession != nil
+            ? (try? forwardLowFrame(from: refB, key: current.pixelBuffer)) : nil
+        let prevKey = previous.pixelBuffer
+        let currKey = current.pixelBuffer
         let priorHandle = activeMotionHandle.flatMap { $0.isFinished ? nil : $0 }
         let refBID = refB.withUnsafeBuffer { ObjectIdentifier($0) }
         lastMotionCurrentBufferID = refBID
@@ -1732,9 +1769,31 @@ final class HybridInterpolator {
             let backwardFinishedAt = mediaHostTime()
             guard capturedEpochBox.current() == capturedEpoch else { return }
             handle.recordBackward(backward, startedAt: startedAt, finishedAt: backwardFinishedAt)
-            if let forwardSession, let fwdRefA, let fwdRefB,
-                let forward = try? await forwardSession.motion(of: fwdRefA, comparedTo: fwdRefB, flags: [])
-                    .motionVector
+            guard let forwardSession else { return }
+            let resolvedFwdA: CVReadOnlyPixelBuffer?
+            let resolvedFwdB: CVReadOnlyPixelBuffer?
+            if asyncForward {
+                if let fwdPoolBox {
+                    let builtA = Self.makeForwardLowFrame(
+                        from: refA, key: prevKey, pool: fwdPoolBox.pool, cache: fwdCache,
+                        sourceSize: fwdSrcSize, targetSize: fwdDstSize)
+                    let builtB = Self.makeForwardLowFrame(
+                        from: refB, key: currKey, pool: fwdPoolBox.pool, cache: fwdCache,
+                        sourceSize: fwdSrcSize, targetSize: fwdDstSize)
+                    resolvedFwdA = builtA?.buffer
+                    resolvedFwdB = builtB?.buffer
+                } else {
+                    resolvedFwdA = refA
+                    resolvedFwdB = refB
+                }
+            } else {
+                resolvedFwdA = fwdRefA
+                resolvedFwdB = fwdRefB
+            }
+            if let resolvedFwdA, let resolvedFwdB,
+                let forward = try? await forwardSession.motion(
+                    of: resolvedFwdA, comparedTo: resolvedFwdB, flags: []
+                ).motionVector
             {
                 guard capturedEpochBox.current() == capturedEpoch else { return }
                 handle.recordForward(forward, finishedAt: mediaHostTime())

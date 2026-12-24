@@ -95,6 +95,11 @@ final class CaptureAudioMonitor: Sendable {
         let offsetMilliseconds: Double
     }
 
+    /// Gently decays cold-start `autoSafetyOffsetSeconds` once steady-state buffered headroom stays well above
+    /// `requiredHeadroom` for >= 2 s, and splits `audioMidstreamResyncs` from initial link alignment
+    /// (`PLAYGLIDE_AUDIO_SAFETY_DECAY=0` restores permanently latched startup safety offset).
+    static let audioSafetyDecayEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_AUDIO_SAFETY_DECAY"] != "0"
     private struct State {
         var active = false
         var playback: (any CaptureAudioPlayback)?
@@ -107,6 +112,8 @@ final class CaptureAudioMonitor: Sendable {
         var lastReceived: Double = 0
         var lastEnqueuedEnd: CMTime = .invalid
         var autoSafetyOffsetSeconds: Double = 0
+        var safetyDecayEligibleSince: Double?
+        var lastSafetyDecayAt: Double?
         var sampleRate: Double = 0
         var channels: UInt32 = 0
         var appliedGain: (volume: Float, muted: Bool)?
@@ -139,6 +146,7 @@ final class CaptureAudioMonitor: Sendable {
     private let trace: Bool
     private let installSystemObserver: Bool
     private let recoverDefaultOutputContinuously: Bool
+    private let audioSafetyDecay: Bool
     private let routeObserver = Mutex<CoreAudioOutputObserver?>(nil)
 
     init(
@@ -152,6 +160,7 @@ final class CaptureAudioMonitor: Sendable {
         trace: Bool = CaptureAudioMonitor.traceEnabled,
         installSystemObserver: Bool = false,
         recoverDefaultOutputContinuously: Bool? = nil,
+        audioSafetyDecay: Bool = CaptureAudioMonitor.audioSafetyDecayEnabled,
         failure: @escaping @Sendable (AppText) -> Void
     ) {
         self.mailbox = mailbox
@@ -183,6 +192,7 @@ final class CaptureAudioMonitor: Sendable {
         self.smoothSync = smoothSync
         self.trace = trace
         self.installSystemObserver = installSystemObserver
+        self.audioSafetyDecay = audioSafetyDecay
         self.recoverDefaultOutputContinuously = recoverDefaultOutputContinuously ?? installSystemObserver
     }
 
@@ -658,11 +668,39 @@ final class CaptureAudioMonitor: Sendable {
         } else if !smoothSync {
             state.coldAnchorWaitStartedAt = nil
             state.autoSafetyOffsetSeconds = 0
+            state.safetyDecayEligibleSince = nil
+            state.lastSafetyDecayAt = nil
+        }
+        let bufferedHeadroom =
+            (playback.isNumeric ? buffers.entries.last.map { CMTimeSubtract($0.end, playback).seconds } : nil)
+        if audioSafetyDecay, smoothSync, requiredHeadroom > 0,
+            state.controller.revision != nil, state.autoSafetyOffsetSeconds > 0
+        {
+            if let headroom = bufferedHeadroom, headroom >= requiredHeadroom + 0.015 {
+                let eligibleSince = state.safetyDecayEligibleSince ?? playbackNow
+                state.safetyDecayEligibleSince = eligibleSince
+                if playbackNow - eligibleSince >= 2.0 {
+                    let prevAt = state.lastSafetyDecayAt ?? playbackNow
+                    let dt = max(0, playbackNow - prevAt)
+                    state.lastSafetyDecayAt = playbackNow
+                    let margin = max(0, headroom - (requiredHeadroom + 0.012))
+                    let step = min(state.autoSafetyOffsetSeconds, min(margin, dt * 0.005))
+                    if step > 0 {
+                        let next = state.autoSafetyOffsetSeconds - step
+                        state.autoSafetyOffsetSeconds = next < 0.0005 ? 0 : next
+                        if state.autoSafetyOffsetSeconds == 0 {
+                            state.safetyDecayEligibleSince = nil
+                            state.lastSafetyDecayAt = nil
+                        }
+                    }
+                }
+            } else {
+                state.safetyDecayEligibleSince = nil
+                state.lastSafetyDecayAt = nil
+            }
         }
         let effectiveOffsetSeconds = userOffsetSeconds + state.autoSafetyOffsetSeconds
         let offsetTime = CMTime(seconds: effectiveOffsetSeconds, preferredTimescale: 1_000_000_000)
-        let bufferedHeadroom =
-            (playback.isNumeric ? buffers.entries.last.map { CMTimeSubtract($0.end, playback).seconds } : nil)
         let preventSpeedup =
             smoothSync && requiredHeadroom > 0
             && (bufferedHeadroom.map { $0 < requiredHeadroom + 0.008 } ?? false)
@@ -670,7 +708,8 @@ final class CaptureAudioMonitor: Sendable {
         var controller = state.controller
         let hardwareSmoothSync = smoothSync && requiredHeadroom > 0
         let action = controller.update(
-            anchor: anchor, playbackTime: playback, now: playbackNow, offsetSeconds: effectiveOffsetSeconds,
+            anchor: anchor, playbackTime: playback, now: playbackNow, offsetSeconds: userOffsetSeconds,
+            safetyOffsetSeconds: state.autoSafetyOffsetSeconds,
             preventSpeedup: preventSpeedup,
             slewEntryThreshold: hardwareSmoothSync ? 0.045 : 0.015,
             slewExitThreshold: hardwareSmoothSync ? 0.010 : 0.004,
@@ -886,7 +925,10 @@ final class CaptureAudioMonitor: Sendable {
             state.lastTelemetryTime = now
             mailbox.mutate(generation) {
                 if enqueuedCount > 0 { $0.audioEnqueued += enqueuedCount }
-                if alignment != nil { $0.audioResyncs += 1 }
+                if alignment != nil {
+                    if $0.audioResyncs > 0 { $0.audioMidstreamResyncs += 1 }
+                    $0.audioResyncs += 1
+                }
                 $0.audioStatus = telemetry.status
                 $0.audioRate = telemetry.rate
                 $0.audioSyncErrorMilliseconds = controller.errorSeconds.map { $0 * 1000 }
@@ -938,6 +980,8 @@ final class CaptureAudioMonitor: Sendable {
         value.coldAnchorWaitStartedAt = nil
         value.lastEnqueuedEnd = .invalid
         value.autoSafetyOffsetSeconds = 0
+        value.safetyDecayEligibleSince = nil
+        value.lastSafetyDecayAt = nil
         if clearBuffers { value.buffers.removeAll() }
         value.nextSequence = value.buffers.entries.first?.sequence ?? 0
     }
@@ -1001,6 +1045,8 @@ final class CaptureAudioMonitor: Sendable {
             state.coldAnchorWaitStartedAt = nil
             state.lastEnqueuedEnd = .invalid
             state.autoSafetyOffsetSeconds = 0
+            state.safetyDecayEligibleSince = nil
+            state.lastSafetyDecayAt = nil
             state.buffers.removeAll()
             state.nextSequence = 0
             return (existingTimer, existingPlayback, startedAt)

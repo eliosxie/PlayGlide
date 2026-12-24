@@ -113,6 +113,7 @@ struct AudioSyncController: Sendable {
 
     mutating func update(
         anchor: AudioVideoAnchor?, playbackTime: CMTime, now: Double, offsetSeconds: Double = 0,
+        safetyOffsetSeconds: Double = 0,
         preventSpeedup: Bool = false,
         slewEntryThreshold: Double = 0.015,
         slewExitThreshold: Double = 0.004,
@@ -125,16 +126,21 @@ struct AudioSyncController: Sendable {
             self = AudioSyncController()
             return wasRunning ? .pause : .none
         }
-        let clampedOffset =
+        let clampedManualOffset =
             offsetSeconds.isFinite
             ? min(Self.maxManualOffsetSeconds, max(Self.minManualOffsetSeconds, offsetSeconds)) : 0
-        let offsetTime = CMTime(seconds: clampedOffset, preferredTimescale: 1_000_000_000)
+        let clampedSafetyOffset =
+            safetyOffsetSeconds.isFinite ? max(0, min(0.060, safetyOffsetSeconds)) : 0
+        let clampedTotalOffset = min(
+            Self.maxManualOffsetSeconds,
+            max(Self.minManualOffsetSeconds, clampedManualOffset + clampedSafetyOffset))
+        let offsetTime = CMTime(seconds: clampedTotalOffset, preferredTimescale: 1_000_000_000)
         let target = CMTimeSubtract(anchor.mediaTime(at: now), offsetTime)
         guard target.isNumeric, target.seconds >= 0 else { return .none }
         let error = playbackTime.isNumeric ? CMTimeSubtract(playbackTime, target).seconds : Double.infinity
         errorSeconds = error.isFinite ? error : nil
         let needsInitialAlign = revision != anchor.revision || !error.isFinite
-        let offsetChanged = !needsInitialAlign && abs(clampedOffset - appliedOffsetSeconds) >= 0.005
+        let offsetChanged = !needsInitialAlign && abs(clampedManualOffset - appliedOffsetSeconds) >= 0.005
         if !needsInitialAlign {
             if now > lastSampleHost {
                 let dt = now - lastSampleHost
@@ -160,7 +166,7 @@ struct AudioSyncController: Sendable {
             errorSeconds = nil
             filteredErrorSeconds = 0
             revision = anchor.revision
-            appliedOffsetSeconds = clampedOffset
+            appliedOffsetSeconds = clampedManualOffset
             rate = 1
             let startHost = now + Self.startLead
             lastAdjustment = startHost

@@ -202,6 +202,10 @@ final class PreviewImageRenderer {
     /// C² quartic dark-toe (`K=0.12`, `s0=0.25`) + C¹ `smoothstep` chroma boost + FP32 `powr(1.10)`
     /// for `.enhanced` HDR10 output decode (`PLAYGLIDE_HDR10_SMOOTH_TOE=0` restores legacy FP16 C⁰ curve).
     static let hdr10SmoothToeEnabled = ProcessInfo.processInfo.environment["PLAYGLIDE_HDR10_SMOOTH_TOE"] != "0"
+    /// Skips prewarming 4 unused inline `previewSelectMotion` compute PSOs (`3.55s` cold-start cost on M3 Max;
+    /// still compiled lazily on demand) and prewarms the `fast720` Pre-VT hybrid variant instead
+    /// (`PLAYGLIDE_TRIM_PREWARM_PSO=0` restores legacy prewarm set).
+    static let trimPrewarmPSOEnabled = ProcessInfo.processInfo.environment["PLAYGLIDE_TRIM_PREWARM_PSO"] != "0"
 
     static func effectiveHybridSharpenStrength(recipeSharpen: Float, suppressCAS: Bool) -> Float {
         suppressCAS ? 0 : recipeSharpen
@@ -257,6 +261,7 @@ final class PreviewImageRenderer {
     var bgraHybridParityOverride: Bool?
     var tpdfDitherOverride: Bool?
     var hdr10SmoothToeOverride: Bool?
+    var trimPrewarmPSOOverride: Bool?
     var hdr10ReferencePQOverride: Bool?
     var spatialSymmetricSharpenOverride: Bool?
     var windowMotionEstimationOverride: Bool?
@@ -278,6 +283,7 @@ final class PreviewImageRenderer {
     }
     private var resolvedTPDFDither: Bool { tpdfDitherOverride ?? Self.tpdfDitherEnabled }
     private var resolvedHDR10SmoothToe: Bool { hdr10SmoothToeOverride ?? Self.hdr10SmoothToeEnabled }
+    private var resolvedTrimPrewarmPSO: Bool { trimPrewarmPSOOverride ?? Self.trimPrewarmPSOEnabled }
     private func currentRenderStateKey(suppressCAS: Bool) -> RenderStateKey {
         RenderStateKey(
             chromaJBU: resolvedChromaJBU,
@@ -1399,6 +1405,17 @@ final class PreviewImageRenderer {
                             for: format, hasMotion: true, hasAnchorMap: true, specialization: hSpec)
                         _ = try? hybridRenderPipeline(
                             for: format, hasMotion: true, hasAnchorMap: true, specialization: hSpecPreVT)
+                        if resolvedTrimPrewarmPSO && format == .bgr10a2Unorm && mode.hdrMode == hdrBits && borderGuard {
+                            let fast720Spec = HybridSpecialization(
+                                compare: false, windowAA: false, hasRCAS: hasRCAS, hdrMode: mode.hdrMode,
+                                colorMode: mode.colorMode, hdr10Deband: true, ditherEnabled: ditherEnabled,
+                                spatialMovingDetail: false, identityLow: false,
+                                vtBorderGuard: true, sameMotionLowSize: false,
+                                chromaJBU: Self.chromaJBUEnabled, tpdfDither: resolvedTPDFDither,
+                                hdr10SmoothToe: resolvedHDR10SmoothToe, extended: preVTExt)
+                            _ = try? hybridRenderPipeline(
+                                for: format, hasMotion: true, hasAnchorMap: true, specialization: fast720Spec)
+                        }
                     } else {
                         let hSpec = HybridSpecialization(
                             compare: false, windowAA: false, hasRCAS: hasRCAS, hdrMode: mode.hdrMode,
@@ -1414,9 +1431,11 @@ final class PreviewImageRenderer {
                 }
             }
         }
-        for hasForward in [false, true] {
-            for sampleMid in [false, true] {
-                _ = try? selectMotionPipeline(hasForwardMotion: hasForward, sampleMid: sampleMid)
+        if !resolvedTrimPrewarmPSO {
+            for hasForward in [false, true] {
+                for sampleMid in [false, true] {
+                    _ = try? selectMotionPipeline(hasForwardMotion: hasForward, sampleMid: sampleMid)
+                }
             }
         }
     }

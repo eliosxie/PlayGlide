@@ -604,6 +604,7 @@ struct PipelineStatistics: Sendable {
     var audioDropped = 0
     var audioHistoryEvicted = 0
     var audioResyncs = 0
+    var audioMidstreamResyncs = 0
     var audioAlignmentWaitMilliseconds: Double?
     var audioAlignmentFailures = 0
     var audioRate: Float = 0
@@ -841,6 +842,7 @@ final class FrameMailbox: Sendable {
         var trace: FrameTrace?
         var presentationRun: PresentationRun?
         var previewWait: PreviewWait?
+        var firstOutputHandler: (@Sendable (UUID) -> Void)?
 
         mutating func wakePreview() {
             guard let wait = previewWait else { return }
@@ -927,6 +929,10 @@ final class FrameMailbox: Sendable {
         self.wakeHalfSlot = wakeHalfSlot
         self.steadySnapshotWarmupSeconds = steadySnapshotWarmupSeconds
         self.highRefreshScanoutDrain = highRefreshScanoutDrain
+    }
+
+    func setFirstOutputHandler(_ handler: (@Sendable (UUID) -> Void)?) {
+        state.withLock { $0.firstOutputHandler = handler }
     }
 
     func frameTrace(_ generation: UUID) -> [FrameTraceEvent] {
@@ -1303,109 +1309,118 @@ final class FrameMailbox: Sendable {
         state.withLock { $0.generation == generation ? $0.statistics.ingressDropped : 0 }
     }
     func enqueue(_ frame: PresentationFrame, countGenerated: Bool = false) {
-        let pendingEventWake: (wait: PreviewWait, precomputed: PrecomputedMotionDetail)? = state.withLock {
-            guard $0.generation == frame.generation, $0.accepting else { return nil }
-            if countGenerated && frame.generated { $0.statistics.generated += 1 }
-            guard frame.video.sequence >= $0.minimumSourceSequence else { return nil }
-            if frame.generated && !$0.hasInterpolated {
-                // Record the first genuine interpolation boundary. Only flush legacy untimed warmup
-                // frames; absolute-deadline originals scheduled before this midpoint stay intact.
-                $0.hasInterpolated = true
-                $0.trace?.append(FrameTraceEvent(.reset, at: mediaHostTime(), frame: frame))
-                if frame.timing == nil {
-                    $0.statistics.presentationDropped += $0.frames.count
-                    $0.frames.removeAll()
-                    $0.timeline = FrameTimeline(capacity: $0.timelineCapacity)
-                } else if let timing = frame.timing {
-                    // Drop stale warmup originals whose deadline already lapsed before interpolation started,
-                    // while preserving fresh timed originals scheduled right ahead of this first midpoint.
-                    let stale = $0.timeline.pruneStale(before: frame.readyTime - timing.pair.outputInterval)
-                    for id in stale { $0.frames.removeValue(forKey: id) }
-                    $0.statistics.presentationDropped += stale.count
-                }
-            }
-            let removed: [UUID]
-            var scheduled = frame
-            scheduled.timelineRevision = $0.timelineRevision
-            if let timing = frame.timing {
-                let pair = timing.pair
-                guard timing.deadline.isFinite, pair.outputInterval.isFinite, pair.outputInterval > 0 else {
-                    $0.statistics.presentationDropped += 1
-                    return nil
-                }
-                removed = $0.timeline.enqueue(
-                    id: frame.id, deadline: timing.deadline, generated: frame.generated,
-                    outputInterval: pair.outputInterval, queuePolicy: timing.queuePolicy, ready: frame.readyTime)
-                let deadline = $0.timeline.items.last?.time ?? timing.deadline
-                scheduled.timing = LiveFrameTiming(
-                    pair: pair, deadline: deadline, requiredDelay: timing.requiredDelay,
-                    queuePolicy: timing.queuePolicy, audioDelayFloor: timing.audioDelayFloor
-                )
-                $0.statistics.targetPairDelayMilliseconds = timing.immediate ? 0 : pair.delay * 1000
-                $0.statistics.requiredPairDelayMilliseconds = timing.requiredDelay * 1000
-                if pair.evaluate && !pair.probe {
-                    let late = max(0, frame.readyTime - deadline)
-                    if frame.generated {
-                        $0.statistics.generatedDeadlineMisses += late > 0 ? 1 : 0
-                        $0.statistics.generatedReadyLateness.record(seconds: late)
-                    } else {
-                        $0.statistics.realDeadlineMisses += late > 0 ? 1 : 0
-                        $0.statistics.realReadyLateness.record(seconds: late)
+        let (pendingEventWake, firstOutputCallback):
+            ((wait: PreviewWait, precomputed: PrecomputedMotionDetail)?, (@Sendable (UUID) -> Void)?) = state.withLock {
+                guard $0.generation == frame.generation, $0.accepting else { return (nil, nil) }
+                if countGenerated && frame.generated { $0.statistics.generated += 1 }
+                guard frame.video.sequence >= $0.minimumSourceSequence else { return (nil, nil) }
+                if frame.generated && !$0.hasInterpolated {
+                    // Record the first genuine interpolation boundary. Only flush legacy untimed warmup
+                    // frames; absolute-deadline originals scheduled before this midpoint stay intact.
+                    $0.hasInterpolated = true
+                    $0.trace?.append(FrameTraceEvent(.reset, at: mediaHostTime(), frame: frame))
+                    if frame.timing == nil {
+                        $0.statistics.presentationDropped += $0.frames.count
+                        $0.frames.removeAll()
+                        $0.timeline = FrameTimeline(capacity: $0.timelineCapacity)
+                    } else if let timing = frame.timing {
+                        // Drop stale warmup originals whose deadline already lapsed before interpolation started,
+                        // while preserving fresh timed originals scheduled right ahead of this first midpoint.
+                        let stale = $0.timeline.pruneStale(before: frame.readyTime - timing.pair.outputInterval)
+                        for id in stale { $0.frames.removeValue(forKey: id) }
+                        $0.statistics.presentationDropped += stale.count
                     }
                 }
-            } else {
-                removed = $0.timeline.enqueue(
-                    id: frame.id, pts: frame.video.presentationTime.seconds,
-                    now: mediaHostTime(), delay: frame.presentationDelay)
-            }
-            for id in removed {
-                if let removed = $0.frames.removeValue(forKey: id) {
-                    $0.statistics.recordGeneratedDiscard(removed, at: mediaHostTime())
-                    $0.trace?.append(FrameTraceEvent(.discarded, at: mediaHostTime(), frame: removed))
-                }
-            }
-            $0.statistics.presentationDropped += removed.count
-            if !removed.contains(frame.id) {
-                $0.frames[frame.id] = scheduled
-            }
-            if let timing = scheduled.opticalFlowTiming { $0.statistics.opticalFlowLatencies.record(timing) }
-            $0.trace?.append(FrameTraceEvent(.ready, at: frame.readyTime, frame: scheduled))
-            $0.statistics.queueDepth = $0.frames.count
-            let enqueuedAt = mediaHostTime()
-            if $0.statistics.firstOutputAt == nil { $0.statistics.firstOutputAt = enqueuedAt }
-            $0.statistics.lastOutputTime = enqueuedAt
-            $0.statistics.outputSize = frame.outputSize
-            $0.statistics.presentationDelay = frame.presentationDelay
-            let rawDuration = frame.displayIntervalHint ?? frame.video.duration.seconds
-            $0.statistics.outputFrameDuration = $0.outputDurationFilter.record(rawDuration)
-            $0.statistics.capacityDropped += $0.timeline.capacityDropped
-            $0.statistics.generatedExpired += $0.timeline.expiredGenerated
-            $0.statistics.generatedTimedOut += $0.timeline.generatedTimedOut
-            $0.statistics.generatedPreempted += $0.timeline.generatedPreempted
-            $0.statistics.generatedFlushed += $0.timeline.generatedFlushed
-            $0.statistics.realSuperseded += $0.timeline.supersededReal
-            $0.timeline.clearDropCounters()
-            if let previewWait = $0.previewWait {
-                let shouldWake =
-                    wakeHalfSlot
-                    ? !$0.timeline.shouldWaitForReadyFrame(
-                        at: previewWait.time, refreshInterval: previewWait.refreshInterval, wakeHalfSlot: true)
-                    : $0.timeline.hasStableDueFrame(
-                        at: previewWait.time, refreshInterval: previewWait.refreshInterval)
-                if shouldWake {
-                    if let headID = $0.timeline.effectiveHeadID(
-                        at: previewWait.time, refreshInterval: previewWait.refreshInterval),
-                        let pending = Self.pendingUnsignaledPrecompute(
-                            for: headID, in: $0, nowHost: enqueuedAt,
-                            submissionDeadline: previewWait.submissionDeadline,
-                            unsignaledGuardSlack: previewWait.unsignaledGuardSlack)
-                    {
-                        return (previewWait, pending)
+                let removed: [UUID]
+                var scheduled = frame
+                scheduled.timelineRevision = $0.timelineRevision
+                if let timing = frame.timing {
+                    let pair = timing.pair
+                    guard timing.deadline.isFinite, pair.outputInterval.isFinite, pair.outputInterval > 0 else {
+                        $0.statistics.presentationDropped += 1
+                        return (nil, nil)
                     }
-                    $0.wakePreview()
+                    removed = $0.timeline.enqueue(
+                        id: frame.id, deadline: timing.deadline, generated: frame.generated,
+                        outputInterval: pair.outputInterval, queuePolicy: timing.queuePolicy, ready: frame.readyTime)
+                    let deadline = $0.timeline.items.last?.time ?? timing.deadline
+                    scheduled.timing = LiveFrameTiming(
+                        pair: pair, deadline: deadline, requiredDelay: timing.requiredDelay,
+                        queuePolicy: timing.queuePolicy, audioDelayFloor: timing.audioDelayFloor
+                    )
+                    $0.statistics.targetPairDelayMilliseconds = timing.immediate ? 0 : pair.delay * 1000
+                    $0.statistics.requiredPairDelayMilliseconds = timing.requiredDelay * 1000
+                    if pair.evaluate && !pair.probe {
+                        let late = max(0, frame.readyTime - deadline)
+                        if frame.generated {
+                            $0.statistics.generatedDeadlineMisses += late > 0 ? 1 : 0
+                            $0.statistics.generatedReadyLateness.record(seconds: late)
+                        } else {
+                            $0.statistics.realDeadlineMisses += late > 0 ? 1 : 0
+                            $0.statistics.realReadyLateness.record(seconds: late)
+                        }
+                    }
+                } else {
+                    removed = $0.timeline.enqueue(
+                        id: frame.id, pts: frame.video.presentationTime.seconds,
+                        now: mediaHostTime(), delay: frame.presentationDelay)
                 }
+                for id in removed {
+                    if let removed = $0.frames.removeValue(forKey: id) {
+                        $0.statistics.recordGeneratedDiscard(removed, at: mediaHostTime())
+                        $0.trace?.append(FrameTraceEvent(.discarded, at: mediaHostTime(), frame: removed))
+                    }
+                }
+                $0.statistics.presentationDropped += removed.count
+                if !removed.contains(frame.id) {
+                    $0.frames[frame.id] = scheduled
+                }
+                if let timing = scheduled.opticalFlowTiming { $0.statistics.opticalFlowLatencies.record(timing) }
+                $0.trace?.append(FrameTraceEvent(.ready, at: frame.readyTime, frame: scheduled))
+                $0.statistics.queueDepth = $0.frames.count
+                let enqueuedAt = mediaHostTime()
+                var firstCallback: (@Sendable (UUID) -> Void)?
+                if $0.statistics.firstOutputAt == nil {
+                    $0.statistics.firstOutputAt = enqueuedAt
+                    firstCallback = $0.firstOutputHandler
+                    $0.firstOutputHandler = nil
+                }
+                $0.statistics.lastOutputTime = enqueuedAt
+                $0.statistics.outputSize = frame.outputSize
+                $0.statistics.presentationDelay = frame.presentationDelay
+                let rawDuration = frame.displayIntervalHint ?? frame.video.duration.seconds
+                $0.statistics.outputFrameDuration = $0.outputDurationFilter.record(rawDuration)
+                $0.statistics.capacityDropped += $0.timeline.capacityDropped
+                $0.statistics.generatedExpired += $0.timeline.expiredGenerated
+                $0.statistics.generatedTimedOut += $0.timeline.generatedTimedOut
+                $0.statistics.generatedPreempted += $0.timeline.generatedPreempted
+                $0.statistics.generatedFlushed += $0.timeline.generatedFlushed
+                $0.statistics.realSuperseded += $0.timeline.supersededReal
+                $0.timeline.clearDropCounters()
+                if let previewWait = $0.previewWait {
+                    let shouldWake =
+                        wakeHalfSlot
+                        ? !$0.timeline.shouldWaitForReadyFrame(
+                            at: previewWait.time, refreshInterval: previewWait.refreshInterval, wakeHalfSlot: true)
+                        : $0.timeline.hasStableDueFrame(
+                            at: previewWait.time, refreshInterval: previewWait.refreshInterval)
+                    if shouldWake {
+                        if let headID = $0.timeline.effectiveHeadID(
+                            at: previewWait.time, refreshInterval: previewWait.refreshInterval),
+                            let pending = Self.pendingUnsignaledPrecompute(
+                                for: headID, in: $0, nowHost: enqueuedAt,
+                                submissionDeadline: previewWait.submissionDeadline,
+                                unsignaledGuardSlack: previewWait.unsignaledGuardSlack)
+                        {
+                            return ((previewWait, pending), firstCallback)
+                        }
+                        $0.wakePreview()
+                    }
+                }
+                return (nil, firstCallback)
             }
-            return nil
+        if let firstOutputCallback {
+            firstOutputCallback(frame.generation)
         }
         if let pendingEventWake {
             let wait = pendingEventWake.wait

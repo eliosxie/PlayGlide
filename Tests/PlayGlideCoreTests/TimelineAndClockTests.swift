@@ -2,6 +2,7 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import ScreenCaptureKit
+import Synchronization
 import Testing
 
 @testable import PlayGlide
@@ -856,5 +857,41 @@ struct TimelineAndClockTests {
             PreviewContainerPolicy.resolvedContentsHeadroom(
                 wantsEDR: true, hdr10Content: false, referencePQ: true,
                 potentialHeadroomHalfSteps: 0, dynamicEnabled: false) == 10.0)
+    }
+
+    @Test func preVTAndColdStartSwitchesAreDefaultOnAndFirstOutputHandlerFiresOnce() throws {
+        #expect(HybridInterpolator.asyncForwardLowEnabled)
+        #expect(PipelineSession.preconfigureOnStartEnabled)
+        #expect(PreviewImageRenderer.trimPrewarmPSOEnabled)
+        #expect(CaptureAudioMonitor.audioSafetyDecayEnabled)
+
+        let mailbox = FrameMailbox()
+        let gen = UUID()
+        mailbox.begin(gen)
+        let fireCount = Mutex(0)
+        mailbox.setFirstOutputHandler { id in
+            if id == gen {
+                fireCount.withLock { $0 += 1 }
+            }
+        }
+        var rawPB: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            nil, 64, 64, kCVPixelFormatType_32BGRA, nil, &rawPB)
+        #expect(status == kCVReturnSuccess)
+        let pb = try #require(rawPB)
+        let ro = CVReadOnlyPixelBuffer(unsafeBuffer: pb)
+        let size = VideoSize(width: 64, height: 64)
+        for seq in 0..<3 {
+            let video = VideoFrame(
+                pixelBuffer: ro,
+                presentationTime: CMTime(value: Int64(seq), timescale: 60),
+                duration: CMTime(value: 1, timescale: 60),
+                sequence: Int64(seq), arrivalTime: 1.0 + Double(seq) * 0.016)
+            let pf = PresentationFrame(
+                generation: gen, video: video, original: video, generated: false,
+                outputSize: size, spatial: false, presentationDelay: 0, readyTime: 1.0 + Double(seq) * 0.016)
+            mailbox.enqueue(pf)
+        }
+        #expect(fireCount.withLock { $0 } == 1)
     }
 }

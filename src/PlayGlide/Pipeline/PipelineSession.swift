@@ -8,6 +8,11 @@ actor PipelineSession {
     /// (`PLAYGLIDE_HOLD_FOLLOWS_60_TO_120=0` restores the legacy environment-only hold decision for ABBA).
     static let holdFollowsSixtyToOneTwenty =
         ProcessInfo.processInfo.environment["PLAYGLIDE_HOLD_FOLLOWS_60_TO_120"] != "0"
+    /// Overlaps `FrameProcessor.preconfigure(size:)` with `AVCaptureSession.startRunning()`, registers
+    /// immediate first-output wakeup for `idleBackdrop`, and moves `CaptureAudioMonitor.start` outside
+    /// `device.lockForConfiguration()` (`PLAYGLIDE_PRECONFIGURE_ON_START=0` restores legacy serial startup).
+    static let preconfigureOnStartEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_PRECONFIGURE_ON_START"] != "0"
 
     static func sixtyToOneTwentyForHold(
         settings: SessionDraft, followSettings: Bool = holdFollowsSixtyToOneTwenty,
@@ -60,6 +65,8 @@ actor PipelineSession {
     private let allow120HzCapture: Bool
     private let formatIs120Hz: Bool
     private let formatInputSize: VideoSize?
+    private let formatDuration: CMTime?
+    private let preconfigureOnStart: Bool
     private let executorQueue: DispatchSerialQueue
     private let source: any VideoCaptureSource
     private let processor: FrameProcessor
@@ -104,6 +111,7 @@ actor PipelineSession {
         useUserInteractiveQueue: Bool = true,
         resetsOnColorModeChange: Bool = true,
         allow120HzCapture: Bool = true,
+        preconfigureOnStart: Bool = PipelineSession.preconfigureOnStartEnabled,
         customSource: (any VideoCaptureSource)? = nil
     ) throws {
         guard settings.isAvailableInBuild else {
@@ -118,6 +126,8 @@ actor PipelineSession {
         self.allow120HzCapture = allow120HzCapture
         self.formatIs120Hz = format.map { ContentCadence.isOneTwentyHzTransport($0.duration.seconds) } ?? false
         self.formatInputSize = format?.size
+        self.formatDuration = format?.duration
+        self.preconfigureOnStart = preconfigureOnStart
         self.executorQueue = DispatchSerialQueue(
             label: "PlayGlide.pipeline.session",
             qos: useUserInteractiveQueue ? .userInteractive : .unspecified)
@@ -198,6 +208,17 @@ actor PipelineSession {
                 size: activeSettings.windowPreset.size, sampling: activeSettings.windowSampling, mailbox: mailbox,
                 generation: generation, resolution: activeSettings.windowResolution,
                 hdr10: activeSettings.windowHDR)
+            let expectedSize =
+                preconfigureOnStart
+                ? (formatInputSize ?? (activeSettings.source == .testPattern ? activeSettings.inputPreset.size : nil))
+                : nil
+            let preconfigTask: Task<Void, Never>? = expectedSize.map { size in
+                let duration = formatDuration
+                return Task { [processor] in
+                    await processor.preconfigure(size: size, transportDuration: duration)
+                }
+            }
+            defer { preconfigTask?.cancel() }
             let frames = try await source.start()
             try Task.checkCancellation()
             for try await frame in frames {

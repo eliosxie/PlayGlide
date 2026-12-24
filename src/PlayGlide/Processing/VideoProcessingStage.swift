@@ -351,6 +351,11 @@ actor FrameProcessor: VideoProcessingStage {
         usesStableWindowCadence = settings.usesStableWindowCadence
     }
 
+    func preconfigure(size: VideoSize, transportDuration: CMTime? = nil) {
+        guard plan?.input != size else { return }
+        try? configure(size: size, transportDuration: transportDuration)
+    }
+
     private func configure(size: VideoSize, transportDuration: CMTime? = nil) throws {
         presentation = LivePresentationController(highRefreshPacing: highRefreshPacingEnabled)
         processor?.endSession()

@@ -818,6 +818,16 @@ final class WorkspaceModel {
                 settings: draft, format: selectedFormat, generation: token, mailbox: mailbox, windowSource: windowSource
             )
             session = pipeline
+            if PipelineSession.preconfigureOnStartEnabled {
+                mailbox.setFirstOutputHandler { [weak self] gen in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.generation == gen else { return }
+                        self.poll(gen)
+                    }
+                }
+            } else {
+                mailbox.setFirstOutputHandler(nil)
+            }
             pollTask = Task { [weak self] in
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .milliseconds(500))
@@ -1037,6 +1047,7 @@ final class WorkspaceModel {
         guard active, !stopRequested else { return }
         stopRequested = true
         state = .stopping
+        mailbox.setFirstOutputHandler(nil)
         syncSystemHDRMode()
         runTask?.cancel()
         let session = session

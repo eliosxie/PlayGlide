@@ -499,6 +499,7 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
                 Task { await self?.scheduleColdBlackRecovery(summary) }
             })
         delegate = sink
+        var deferredAudioMonitor: CaptureAudioMonitor?
         do {
             try device.lockForConfiguration()
             defer { device.unlockForConfiguration() }
@@ -588,10 +589,20 @@ actor AVFoundationCaptureSource: VideoCaptureSource {
                 audioMonitor = monitor
                 audioDelegate = audioSink
                 audioOutput.setSampleBufferDelegate(audioSink, queue: audioQueue)
-                monitor.start(on: audioQueue)
+                if PipelineSession.preconfigureOnStartEnabled {
+                    deferredAudioMonitor = monitor
+                } else {
+                    monitor.start(on: audioQueue)
+                }
                 observedDeviceIDs.insert(audioInput.device.uniqueID)
             }
             session.commitConfiguration()
+        }
+        if let deferredAudioMonitor {
+            let targetQueue = audioQueue
+            targetQueue.async {
+                deferredAudioMonitor.start(on: targetQueue)
+            }
         }
         sink.setSynchronizationClock(session.synchronizationClock)
         activeDevice = device
