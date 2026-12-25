@@ -71,11 +71,11 @@ extension HybridInterpolator {
     }
 
     private func resolveCleanSourcePool(for target: VideoSize) -> PixelBufferPool? {
-        if target == Self.adaptiveFlowScaleSize {
+        if target == fastFlowScaleSize {
             if let existing = fastCleanSourcePool { return existing }
             guard supportsAdaptiveFlowScale else { return nil }
             let created = try? PixelBufferPool(
-                size: Self.adaptiveFlowScaleSize, format: sourceFormat, requirements: fastSourceRequirements)
+                size: fastFlowScaleSize, format: sourceFormat, requirements: fastSourceRequirements)
             fastCleanSourcePool = created
             return created
         }
@@ -195,7 +195,8 @@ extension HybridInterpolator {
         encoder.setTexture(pyramid.pyrB[0], index: 6)
         encoder.dispatchThreads(halfGrid, threadsPerThreadgroup: tg)
 
-        encoder.setComputePipelineState(pipelines.pullPushDownPair)
+        encoder.setComputePipelineState(
+            isPreVTTentPullEnabled ? pipelines.pullPushDownPairTent : pipelines.pullPushDownPair)
         for lvl in 0..<(pyramid.pyrA.count - 1) {
             let cw = pyramid.pyrA[lvl + 1].width
             let ch = pyramid.pyrA[lvl + 1].height
@@ -246,7 +247,7 @@ extension HybridInterpolator {
         allowPreVTHUDInpaint: Bool = true
     ) -> BatchedFastLowPairResult? {
         guard isPreVTBatchCommandEnabled, let fastSourcePool else { return nil }
-        let fastTarget = Self.adaptiveFlowScaleSize
+        let fastTarget = fastFlowScaleSize
         let lowHalf = VideoSize(width: low.width / 2, height: low.height / 2)
         let fastHalf = VideoSize(width: fastTarget.width / 2, height: fastTarget.height / 2)
         let tg = MTLSize(width: 16, height: 16, depth: 1)
@@ -456,30 +457,41 @@ extension HybridInterpolator {
                 encoder.dispatchThreads(
                     MTLSize(width: lowHalf.width, height: lowHalf.height, depth: 1), threadsPerThreadgroup: tg)
             }
+            func resolveDirectFastSource(
+                _ frame: VideoFrame, existing: (source: Source, chroma: any MTLTexture)?
+            ) -> (source: Source, chroma: any MTLTexture)? {
+                guard isDirectFastShrinkEnabled && input != low else { return nil }
+                if let existing { return existing }
+                guard let src = try? reference(frame), let chroma = src.chroma else { return nil }
+                retained.append(src)
+                return (src, chroma)
+            }
             if needsFastPrevShrink {
+                let directPrev = resolveDirectFastSource(previous, existing: lowPrevSource)
                 encoder.setComputePipelineState(shrinkLuma)
-                encoder.setTexture(lowPrevTex.luma, index: 0)
+                encoder.setTexture(directPrev?.source.image ?? lowPrevTex.luma, index: 0)
                 encoder.setTexture(fastPrevTex.luma, index: 1)
                 encoder.dispatchThreads(
                     MTLSize(width: fastTarget.width, height: fastTarget.height, depth: 1), threadsPerThreadgroup: tg)
                 encoder.setComputePipelineState(shrinkChroma)
-                encoder.setTexture(lowPrevTex.chroma, index: 0)
+                encoder.setTexture(directPrev?.chroma ?? lowPrevTex.chroma, index: 0)
                 encoder.setTexture(fastPrevTex.chroma, index: 1)
-                var fastPrevOffset = fastLowChromaOffset(for: previous)
+                var fastPrevOffset = directPrev?.source.offset ?? fastLowChromaOffset(for: previous)
                 encoder.setBytes(&fastPrevOffset, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
                 encoder.dispatchThreads(
                     MTLSize(width: fastHalf.width, height: fastHalf.height, depth: 1), threadsPerThreadgroup: tg)
             }
             if needsFastCurrShrink {
+                let directCurr = resolveDirectFastSource(current, existing: lowCurrSource)
                 encoder.setComputePipelineState(shrinkLuma)
-                encoder.setTexture(lowCurrTex.luma, index: 0)
+                encoder.setTexture(directCurr?.source.image ?? lowCurrTex.luma, index: 0)
                 encoder.setTexture(fastCurrTex.luma, index: 1)
                 encoder.dispatchThreads(
                     MTLSize(width: fastTarget.width, height: fastTarget.height, depth: 1), threadsPerThreadgroup: tg)
                 encoder.setComputePipelineState(shrinkChroma)
-                encoder.setTexture(lowCurrTex.chroma, index: 0)
+                encoder.setTexture(directCurr?.chroma ?? lowCurrTex.chroma, index: 0)
                 encoder.setTexture(fastCurrTex.chroma, index: 1)
-                var fastCurrOffset = fastLowChromaOffset(for: current)
+                var fastCurrOffset = directCurr?.source.offset ?? fastLowChromaOffset(for: current)
                 encoder.setBytes(&fastCurrOffset, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
                 encoder.dispatchThreads(
                     MTLSize(width: fastHalf.width, height: fastHalf.height, depth: 1), threadsPerThreadgroup: tg)
@@ -665,7 +677,7 @@ extension HybridInterpolator {
 
         guard let lowP = resolveLow(previous), let lowC = resolveLow(current) else { return nil }
         let activeMinAge = hudPersistMinAgeOverride ?? Self.hudPersistMinAge
-        let dilateRadius: Int32 = low.width <= Self.adaptiveFlowScaleSize.width ? 2 : 3
+        let dilateRadius: Int32 = low.width <= Self.pan864pAdaptiveFlowScaleSize.width ? 2 : 3
         var mutCleanPrev: ExclusiveMutableBuffer?
         var mutCleanCurr: ExclusiveMutableBuffer?
         var cleanTex: (ay: any MTLTexture, ac: any MTLTexture, by: any MTLTexture, bc: any MTLTexture)?
@@ -887,7 +899,7 @@ extension HybridInterpolator {
             refPlanesA = nil
             refPlanesB = nil
         }
-        let dilateRadius: Int32 = target.width <= Self.adaptiveFlowScaleSize.width ? 2 : 3
+        let dilateRadius: Int32 = target.width <= Self.pan864pAdaptiveFlowScaleSize.width ? 2 : 3
         var succeeded = false
         outA.withUnsafeBuffer { destA in
             outB.withUnsafeBuffer { destB in
@@ -947,7 +959,7 @@ extension HybridInterpolator {
     ) -> (previous: CVReadOnlyPixelBuffer, current: CVReadOnlyPixelBuffer)? {
         inpaintLowPair(
             previousLow: previousLow, currentLow: currentLow,
-            size: Self.adaptiveFlowScaleSize, selectPairIDs: selectPairIDs,
+            size: fastFlowScaleSize, selectPairIDs: selectPairIDs,
             persistReferencePrevious: persistReferencePrevious,
             persistReferenceCurrent: persistReferenceCurrent)
     }

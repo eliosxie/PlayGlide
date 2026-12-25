@@ -2018,6 +2018,41 @@ kernel void pullPushDownPair(
     }
 }
 
+// Fused A+B Pull-Push downsample with canonical 4x4 binomial/tent ([1, 3, 3, 1] x [1, 3, 3, 1])
+// Pull kernel (Gortler et al. SIGGRAPH 1996 §4.2; Kraus & Strengert Eurographics 2007 §3.2) via
+// 4 hardware bilinear taps at (2x+0.25, 2y+0.25) .. (2x+1.75, 2y+1.75) — exact same 4 texture
+// fetches per image as 2x2 box while eliminating dyadic block-boundary shift variance.
+kernel void pullPushDownPairTent(
+    texture2d<half, access::sample> fineA [[texture(0)]],
+    texture2d<half, access::write> coarseA [[texture(1)]],
+    texture2d<half, access::sample> fineB [[texture(2)]],
+    texture2d<half, access::write> coarseB [[texture(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint cw = coarseA.get_width(), ch = coarseA.get_height();
+    if (gid.x >= cw || gid.y >= ch) return;
+    float2 invF = 1.0f / float2(fineA.get_width(), fineA.get_height());
+    float2 base = float2(gid) * 2.0f;
+    float2 uv00 = (base + float2(0.25f, 0.25f)) * invF;
+    float2 uv10 = (base + float2(1.75f, 0.25f)) * invF;
+    float2 uv01 = (base + float2(0.25f, 1.75f)) * invF;
+    float2 uv11 = (base + float2(1.75f, 1.75f)) * invF;
+    half4 sA = fineA.sample(linearSampler, uv00) + fineA.sample(linearSampler, uv10)
+             + fineA.sample(linearSampler, uv01) + fineA.sample(linearSampler, uv11);
+    if (sA.a > half(1e-4)) {
+        coarseA.write(half4(sA.rgb / sA.a, half(1.0)), gid);
+    } else {
+        coarseA.write(half4(half(0.0)), gid);
+    }
+    half4 sB = fineB.sample(linearSampler, uv00) + fineB.sample(linearSampler, uv10)
+             + fineB.sample(linearSampler, uv01) + fineB.sample(linearSampler, uv11);
+    if (sB.a > half(1e-4)) {
+        coarseB.write(half4(sB.rgb / sB.a, half(1.0)), gid);
+    } else {
+        coarseB.write(half4(half(0.0)), gid);
+    }
+}
+
 // Fused A+B Pull-Push upsample with exact premultiplied harmonic normalization (c.rgb / c.a).
 kernel void pullPushUpPair(
     texture2d<half, access::read> fineA [[texture(0)]],

@@ -82,7 +82,8 @@ struct MotionWaitTests {
     @Test func anchorMapSupportsCeil16MacroblockGridsIncluding1080p() {
         let s1056 = HybridInterpolator.alignedHD1080Size
         let s1080 = InputPreset.hd1080.size
-        let s720 = HybridInterpolator.adaptiveFlowScaleSize
+        let s720 = HybridInterpolator.legacyAdaptiveFlowScaleSize
+        let s864 = HybridInterpolator.pan864pAdaptiveFlowScaleSize
 
         #expect(
             HybridInterpolator.supportsAnchorMap(
@@ -93,6 +94,9 @@ struct MotionWaitTests {
         #expect(
             HybridInterpolator.supportsAnchorMap(
                 activeSelectLow: s720, selectSize: s720, motionGridSize: VideoSize(width: 80, height: 45)))
+        #expect(
+            HybridInterpolator.supportsAnchorMap(
+                activeSelectLow: s864, selectSize: s864, motionGridSize: VideoSize(width: 96, height: 54)))
 
         // Rejects mismatched select low size or non-16x16 (e.g. 4x4) grids.
         #expect(
@@ -111,6 +115,19 @@ struct MotionWaitTests {
             !HybridInterpolator.supportsAnchorMap(
                 activeSelectLow: s1080, selectSize: s1080, motionGridSize: VideoSize(width: 120, height: 68),
                 hdEnabled: false))
+    }
+
+    @Test func adaptivePan864pSwitchDefaultsOnWithExact720pRollback() {
+        let onSize = HybridInterpolator.resolvedAdaptiveFlowScaleSize(adaptivePan864p: true)
+        let offSize = HybridInterpolator.resolvedAdaptiveFlowScaleSize(adaptivePan864p: false)
+        #expect(HybridInterpolator.adaptivePan864pEnabled)
+        #expect(HybridInterpolator.preVTTentPullEnabled)
+        #expect(HybridInterpolator.directFastShrinkEnabled)
+        #expect(onSize == VideoSize(width: 1536, height: 864))
+        #expect(onSize.width % 32 == 0 && onSize.height % 32 == 0)
+        #expect(onSize.width * 9 == onSize.height * 16)
+        #expect(offSize == VideoSize(width: 1280, height: 720))
+        #expect(HybridInterpolator.adaptiveFlowScaleSize == onSize)
     }
 
     @Test func spatialSymmetricSharpenSuppressesPreMetalFXCASOnlyWhenEnabled() {
@@ -195,13 +212,16 @@ struct MotionWaitTests {
         let half1056 = VideoSize(width: 960, height: 528)
         let low1080 = InputPreset.hd1080.size
         let half1080 = VideoSize(width: 960, height: 540)
-        let low720 = HybridInterpolator.adaptiveFlowScaleSize
+        let low720 = HybridInterpolator.legacyAdaptiveFlowScaleSize
         let half720 = VideoSize(width: 640, height: 360)
+        let low864 = HybridInterpolator.pan864pAdaptiveFlowScaleSize
+        let half864 = VideoSize(width: 768, height: 432)
         let small = VideoSize(width: 640, height: 360)
 
         #expect(HybridInterpolator.resolvedForwardMotionSize(for: low1056) == half1056)
         #expect(HybridInterpolator.resolvedForwardMotionSize(for: low1080) == half1080)
         #expect(HybridInterpolator.resolvedForwardMotionSize(for: low720) == half720)
+        #expect(HybridInterpolator.resolvedForwardMotionSize(for: low864) == half864)
         #expect(HybridInterpolator.resolvedForwardMotionSize(for: small) == small)
 
         let existingSelectMask = (1 << 0) | (1 << 1) | (1 << 15) | (1 << 17)

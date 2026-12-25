@@ -1107,7 +1107,7 @@ actor FrameProcessor: VideoProcessingStage {
             vtPreviousLow = batched.vtPrevious
             vtCurrentLow = batched.vtCurrent
             preVTHUDInpaintApplied = batched.preVTHUDInpaintApplied
-            activeLowSize = HybridInterpolator.adaptiveFlowScaleSize
+            activeLowSize = hybrid.fastFlowScaleSize
             activeVTSession = fastSession
             destinations = fastDests
             fastScalePrepared = true
@@ -1166,7 +1166,7 @@ actor FrameProcessor: VideoProcessingStage {
                 vtPreviousLow = batched.vtPrevious
                 vtCurrentLow = batched.vtCurrent
                 preVTHUDInpaintApplied = batched.preVTHUDInpaintApplied
-                activeLowSize = HybridInterpolator.adaptiveFlowScaleSize
+                activeLowSize = hybrid.fastFlowScaleSize
                 activeVTSession = fastSession
                 destinations = fastDests
             } else if let fastPrev = try? hybrid.fastLowFrame(previous, from: previousLow1080),
@@ -1178,7 +1178,7 @@ actor FrameProcessor: VideoProcessingStage {
                 if !currentIsBGRA,
                     let cleanPair = hybrid.inpaintLowPair(
                         previousLow: fastPrev, currentLow: fastCurr,
-                        size: HybridInterpolator.adaptiveFlowScaleSize, selectPairIDs: selectPairIDs,
+                        size: hybrid.fastFlowScaleSize, selectPairIDs: selectPairIDs,
                         persistReferencePrevious: previousLow1080, persistReferenceCurrent: currentLow1080)
                 {
                     vtPreviousLow = cleanPair.previous
@@ -1188,7 +1188,7 @@ actor FrameProcessor: VideoProcessingStage {
                     vtPreviousLow = fastPrev
                     vtCurrentLow = fastCurr
                 }
-                activeLowSize = HybridInterpolator.adaptiveFlowScaleSize
+                activeLowSize = hybrid.fastFlowScaleSize
                 activeVTSession = fastSession
                 destinations = fastDests
             } else {

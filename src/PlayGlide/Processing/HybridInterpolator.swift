@@ -253,6 +253,7 @@ final class HybridInterpolator {
         let buildHUDInpaintMask: any MTLComputePipelineState
         let seedHUDInpaintL1: any MTLComputePipelineState
         let pullPushDownPair: any MTLComputePipelineState
+        let pullPushDownPairTent: any MTLComputePipelineState
         let pullPushUpPair: any MTLComputePipelineState
         let finalizeHUDInpaintPair: any MTLComputePipelineState
         let stampPorterDuffAnchor: any MTLComputePipelineState
@@ -273,7 +274,22 @@ final class HybridInterpolator {
     /// static-HUD guards (retired to permanently enabled after live 4K acceptance).
     static let chromaticRescueEnabled = true
 
-    static let adaptiveFlowScaleSize = VideoSize(width: 1280, height: 720)
+    /// Legacy `1280×720` adaptive fast-pan VT buffer size (kept for exact rollback when
+    /// `PLAYGLIDE_ADAPTIVE_PAN_864P=0`).
+    static let legacyAdaptiveFlowScaleSize = VideoSize(width: 1280, height: 720)
+    /// Exact 16:9, 32-aligned `1536×864` adaptive fast-pan VT buffer size sitting cleanly above Apple VT's
+    /// internal `<=1408×800` model-capacity cliff (`meanLap = 3.04` vs `2.24` at `720p`, `7.59 ms` vs `11.00 ms`
+    /// at `1056p`).
+    static let pan864pAdaptiveFlowScaleSize = VideoSize(width: 1536, height: 864)
+    /// Promote adaptive fast-pan VT resolution from `1280×720` to `1536×864` (`PLAYGLIDE_ADAPTIVE_PAN_864P=0`
+    /// restores exact legacy `1280×720` behavior for single-binary ABBA rollback).
+    static let adaptivePan864pEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_ADAPTIVE_PAN_864P"] != "0"
+    static var adaptiveFlowScaleSize: VideoSize { resolvedAdaptiveFlowScaleSize() }
+
+    static func resolvedAdaptiveFlowScaleSize(adaptivePan864p: Bool = adaptivePan864pEnabled) -> VideoSize {
+        adaptivePan864p ? pan864pAdaptiveFlowScaleSize : legacyAdaptiveFlowScaleSize
+    }
     /// On macOS 27+, align non-identity 1920x1080 VT interpolation buffers down to 32-aligned 1920x1056
     /// (`1920 % 32 == 0, 1056 % 32 == 0`) to eliminate Apple VT's 1080p vertical zero-padding green edge
     /// at the source (`badPx = 0`, ~1.5 ms faster on ANE, persisted in App Sandbox ANE cache at ~105 ms).
@@ -296,6 +312,19 @@ final class HybridInterpolator {
         ProcessInfo.processInfo.environment["PLAYGLIDE_PREVT_FULL_BATCH"] != "0"
     var preVTFullBatchOverride: Bool?
     var isPreVTFullBatchEnabled: Bool { preVTFullBatchOverride ?? Self.preVTFullBatchEnabled }
+    /// Shift-invariant 4x4 binomial/tent (`[1, 3, 3, 1]`) Pull-Push downsample filter for Pre-VT HUD
+    /// inpainting (`PLAYGLIDE_PREVT_TENT_PULL=0` restores exact legacy 2x2 box pull for ABBA rollback).
+    static let preVTTentPullEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_PREVT_TENT_PULL"] != "0"
+    var preVTTentPullOverride: Bool?
+    var isPreVTTentPullEnabled: Bool { preVTTentPullOverride ?? Self.preVTTentPullEnabled }
+    /// Single-stage direct `4K/1440p -> fastFlowScaleSize` GPU shrink for Adaptive Flow Scale,
+    /// avoiding cascaded `4K -> 1056p -> 864p` double-resampling blur and serial dependency
+    /// (`PLAYGLIDE_DIRECT_FAST_SHRINK=0` restores legacy `low1080 -> fastLow` shrink).
+    static let directFastShrinkEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_DIRECT_FAST_SHRINK"] != "0"
+    var directFastShrinkOverride: Bool?
+    var isDirectFastShrinkEnabled: Bool { directFastShrinkOverride ?? Self.directFastShrinkEnabled }
     /// Phase 10 (`9d54621`) inline anchor symmetry & chroma `midDiff` check
     /// (`PLAYGLIDE_INLINE_ANCHOR_CHROMA=0` restores exact `v1.6.8` behavior).
     static let inlineAnchorChromaEnabled =
@@ -343,6 +372,7 @@ final class HybridInterpolator {
     }
     var adaptiveFastSession: VTFrameProcessor? { fastSession }
     let session = VTFrameProcessor()
+    let fastFlowScaleSize: VideoSize
     let fastSession: VTFrameProcessor?
     let fastSourcePool: PixelBufferPool?
     var fastCleanSourcePool: PixelBufferPool?
@@ -781,7 +811,8 @@ final class HybridInterpolator {
         sixtyToOneTwenty: Bool = false,
         highRefreshSizing: Bool = FrameMailbox.highRefreshSizingEnabled,
         computeFastPath: Bool = HybridInterpolator.computeFastPathEnabled,
-        identityLowFix: Bool? = nil
+        identityLowFix: Bool? = nil,
+        adaptivePan864p: Bool = HybridInterpolator.adaptivePan864pEnabled
     ) throws {
         self.adaptiveScaleHDEnabled = adaptiveScaleHD
         self.windowMotionEstimationEnabled = windowMotionEstimation
@@ -790,6 +821,7 @@ final class HybridInterpolator {
         self.highRefreshSizingEnabled = highRefreshSizing
         self.computeFastPathEnabled = computeFastPath
         self.identityLowFixOverride = identityLowFix
+        self.fastFlowScaleSize = Self.resolvedAdaptiveFlowScaleSize(adaptivePan864p: adaptivePan864p)
         let clampedMultiplier = (multiplier == 3 || multiplier == 4) ? multiplier : 2
         let motionEnabled = enablesMotionEstimation ?? detailMode.usesMotion
         let format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
@@ -883,15 +915,15 @@ final class HybridInterpolator {
             input: size, low: low, multiplier: clampedMultiplier, motionEnabled: motionEnabled,
             hdEnabled: adaptiveScaleHD),
             let fastConfig = VTLowLatencyFrameInterpolationConfiguration(
-                frameWidth: Self.adaptiveFlowScaleSize.width,
-                frameHeight: Self.adaptiveFlowScaleSize.height,
+                frameWidth: fastFlowScaleSize.width,
+                frameHeight: fastFlowScaleSize.height,
                 numberOfInterpolatedFrames: 1),
             fastConfig.supportedPixelFormats.contains(format),
             let auxSourcePool = try? PixelBufferPool(
-                size: Self.adaptiveFlowScaleSize, format: format,
+                size: fastFlowScaleSize, format: format,
                 requirements: fastConfig.sourcePixelBufferAttributes),
             let auxDestPool = try? PixelBufferPool(
-                size: Self.adaptiveFlowScaleSize, format: format,
+                size: fastFlowScaleSize, format: format,
                 requirements: fastConfig.destinationPixelBufferAttributes)
         {
             let auxSession = VTFrameProcessor()
@@ -985,7 +1017,8 @@ final class HybridInterpolator {
                 "updateHUDPersistMap", "poolOpqZoneRaw4x", "poolGradZoneSparseTG4x",
                 "gateOpqSeedsTG", "dilateMask2DTG", "dilateMask2DSparseTG",
                 "buildHUDInpaintMask", "seedHUDInpaintL1",
-                "stampPorterDuffAnchor", "pullPushDownPair", "pullPushUpPair", "finalizeHUDInpaintPair",
+                "stampPorterDuffAnchor", "pullPushDownPair", "pullPushDownPairTent", "pullPushUpPair",
+                "finalizeHUDInpaintPair",
             ],
             shaderFile: "HybridShaders.metal")
         let library = loaded.library
@@ -1074,6 +1107,7 @@ final class HybridInterpolator {
             buildHUDInpaintMask: try simpleCompute("buildHUDInpaintMask"),
             seedHUDInpaintL1: try simpleCompute("seedHUDInpaintL1"),
             pullPushDownPair: try simpleCompute("pullPushDownPair"),
+            pullPushDownPairTent: try simpleCompute("pullPushDownPairTent"),
             pullPushUpPair: try simpleCompute("pullPushUpPair"),
             finalizeHUDInpaintPair: try simpleCompute("finalizeHUDInpaintPair"),
             stampPorterDuffAnchor: try simpleCompute("stampPorterDuffAnchor"),
@@ -1615,13 +1649,22 @@ final class HybridInterpolator {
         return low
     }
 
-    /// Downscales the cached 1080p NV12 reference (3.1 MB) to 720p (~0.18 ms on Metal) for Adaptive Flow Scale
-    /// during fast camera pans, reusing per-frame cache entries across consecutive pairs.
+    /// Downscales to `fastFlowScaleSize` for Adaptive Flow Scale during fast camera pans, reading 4K/1440p
+    /// directly in a single pass when `isDirectFastShrinkEnabled` (avoiding cascaded `4K -> 1056p -> 864p` blur),
+    /// or from the cached 1080p NV12 reference when `PLAYGLIDE_DIRECT_FAST_SHRINK=0` / identity 1080p.
     func fastLowFrame(_ frame: VideoFrame, from low1080: CVReadOnlyPixelBuffer) throws -> CVReadOnlyPixelBuffer {
         guard let fastSourcePool else { return low1080 }
         if let hit = cachedFastLow.first(where: { $0.source === frame.pixelBuffer }) { return hit.low }
-        let target = Self.adaptiveFlowScaleSize
-        let lowPlanes = try planes(low1080, size: low)
+        let target = fastFlowScaleSize
+        let directSrc: (source: Source, chroma: any MTLTexture)?
+        if isDirectFastShrinkEnabled && input != low,
+            let src = try? reference(frame), let chroma = src.chroma
+        {
+            directSrc = (src, chroma)
+        } else {
+            directSrc = nil
+        }
+        let lowPlanes = directSrc == nil ? try planes(low1080, size: low) : nil
         let output = try fastSourcePool.makeMutable()
         try output.withUnsafeBuffer { destination in
             PixelConverter.attach709(to: destination)
@@ -1635,23 +1678,25 @@ final class HybridInterpolator {
             else {
                 throw PipelineError(AppText("无法编码自适应流尺度缩图", "Could not encode adaptive flow-scale downscaling."))
             }
+            let srcLuma = directSrc?.source.image ?? lowPlanes!.luma
+            let srcChroma = directSrc?.chroma ?? lowPlanes!.chroma
             encoder.setComputePipelineState(shrinkLuma)
-            encoder.setTexture(lowPlanes.luma, index: 0)
+            encoder.setTexture(srcLuma, index: 0)
             encoder.setTexture(lumaTexture, index: 1)
             encoder.dispatchThreads(
                 MTLSize(width: target.width, height: target.height, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
             encoder.setComputePipelineState(shrinkChroma)
-            encoder.setTexture(lowPlanes.chroma, index: 0)
+            encoder.setTexture(srcChroma, index: 0)
             encoder.setTexture(chromaTexture, index: 1)
-            var offset = fastLowChromaOffset(for: frame)
+            var offset = directSrc?.source.offset ?? fastLowChromaOffset(for: frame)
             encoder.setBytes(&offset, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
             encoder.dispatchThreads(
                 MTLSize(width: half.width, height: half.height, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
             encoder.endEncoding()
             let waitStarted = mediaHostTime()
-            withExtendedLifetime((lowPlanes, luma, lowChroma)) {
+            withExtendedLifetime((directSrc?.source, lowPlanes, luma, lowChroma)) {
                 command.commit()
                 command.waitUntilCompleted()
             }
