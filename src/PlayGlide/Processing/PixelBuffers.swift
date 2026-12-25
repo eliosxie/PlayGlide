@@ -134,20 +134,19 @@ final class PixelBufferPool {
 }
 
 final class PixelConverter {
-    let context: CIContext
+    lazy var context: CIContext = {
+        if let device = MTLCreateSystemDefaultDevice() {
+            return CIContext(mtlDevice: device, options: [.cacheIntermediates: false])
+        }
+        return CIContext(options: [.cacheIntermediates: false])
+    }()
     static let rec709 = CGColorSpace(name: CGColorSpace.itur_709)!
     static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
     static let itur2100PQ = CGColorSpace(name: CGColorSpace.itur_2100_PQ)!
     static let extendedLinearITUR2020 = CGColorSpace(name: CGColorSpace.extendedLinearITUR_2020)!
     static let rec2020 = CGColorSpace(name: CGColorSpace.itur_2020)!
 
-    init() {
-        if let device = MTLCreateSystemDefaultDevice() {
-            context = CIContext(mtlDevice: device, options: [.cacheIntermediates: false])
-        } else {
-            context = CIContext(options: [.cacheIntermediates: false])
-        }
-    }
+    init() {}
 
     static func attach709(to buffer: CVPixelBuffer) {
         // Match CIRenderDestination's explicit profile. Video-only 709 tags let CoreImage
@@ -607,31 +606,22 @@ final class CaptureFrameIngest {
     }
 
     let mode: Mode
-    let deduplicatesIdenticalBuffers: Bool
     let colorMode: InputColorMode
     var hdr10PQ: Bool { colorMode == .hdr10PQ }
     private let converter = PixelConverter()
     private var pool: PixelBufferPool?
     private var lastDescription: CaptureSurfaceDescription?
-    private var lastOutput:
-        (
-            buffer: CVReadOnlyPixelBuffer, signature: PictureSignature,
-            description: CaptureSurfaceDescription, isHDR10PQ: Bool
-        )?
 
     init(
-        mode: Mode = .configured, deduplicatesIdenticalBuffers: Bool = false,
+        mode: Mode = .configured,
         colorMode: InputColorMode = .sdrRec709
     ) {
         self.mode = mode
-        self.deduplicatesIdenticalBuffers = deduplicatesIdenticalBuffers
         self.colorMode = colorMode
     }
 
-    convenience init(mode: Mode = .configured, deduplicatesIdenticalBuffers: Bool = false, hdr10PQ: Bool) {
-        self.init(
-            mode: mode, deduplicatesIdenticalBuffers: deduplicatesIdenticalBuffers,
-            colorMode: hdr10PQ ? .hdr10PQ : .sdrRec709)
+    convenience init(mode: Mode = .configured, hdr10PQ: Bool) {
+        self.init(mode: mode, colorMode: hdr10PQ ? .hdr10PQ : .sdrRec709)
     }
 
     func ingest(
@@ -654,30 +644,17 @@ final class CaptureFrameIngest {
                 ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
         if pool?.size != description.size || pool?.format != targetFormat {
             pool = try PixelBufferPool(size: description.size, format: targetFormat)
-            lastOutput = nil
         }
         guard let pool else { throw PipelineError(AppText("无法分配采集缓冲", "Could not allocate a capture buffer.")) }
         let changed: CaptureSurfaceDescription?
         if directCopy {
-            let signature = deduplicatesIdenticalBuffers ? ContentDetector.sampleRaw(buffer) : nil
-            if deduplicatesIdenticalBuffers, let previous = lastOutput,
-                previous.description == description, previous.isHDR10PQ == frameIsHDR10,
-                let signature, signature.resembles(previous.signature, size: description.size),
-                previous.buffer.withUnsafeBuffer({ ContentDetector.matchesRaw(buffer, $0) })
-            {
-                // Repeated 30-over-60 frames reuse the last immutable read-only surface directly,
-                // avoiding a 12.4 MB 4K copy and allowing ContentDetector to short-circuit by pointer identity.
-                return Output(
-                    pixelBuffer: previous.buffer, copied: true, changedDescription: nil, isHDR10PQ: frameIsHDR10,
-                    signature: previous.signature)
-            }
             let output = try pool.makeMutable()
             var effectiveDescription = description
             var inlineSignature: PictureSignature?
             try output.withUnsafeBuffer { destination in
                 inlineSignature = try PixelConverter.copyPlanes(
                     from: buffer, to: destination,
-                    collectSignature: collectSignature && signature == nil,
+                    collectSignature: collectSignature,
                     skipRedundantExtendedFill: collectSignature)
                 if frameIsHDR10 {
                     PixelConverter.adoptHDR10PQAttachments(from: buffer, to: destination)
@@ -688,15 +665,10 @@ final class CaptureFrameIngest {
             }
             changed = effectiveDescription == lastDescription ? nil : effectiveDescription
             lastDescription = effectiveDescription
-            let owned = CVReadOnlyPixelBuffer(output)
-            let resolvedSignature = signature ?? inlineSignature
-            lastOutput =
-                deduplicatesIdenticalBuffers ? resolvedSignature.map { (owned, $0, description, frameIsHDR10) } : nil
             return Output(
-                pixelBuffer: owned, copied: true, changedDescription: changed, isHDR10PQ: frameIsHDR10,
-                signature: resolvedSignature)
+                pixelBuffer: CVReadOnlyPixelBuffer(output), copied: true, changedDescription: changed,
+                isHDR10PQ: frameIsHDR10, signature: inlineSignature)
         }
-        lastOutput = nil
         let image: CIImage
         if frameIsHDR10 {
             image = CIImage(cvPixelBuffer: buffer, options: [.colorSpace: PixelConverter.itur2100PQ])

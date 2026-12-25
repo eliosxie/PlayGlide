@@ -686,16 +686,13 @@ struct LivePresentationController: Sendable {
     /// by bounding `target` with a decoupled compositional upper bound:
     /// `min(baselineTarget, max(p95 + 2 ms, p98_2s(arrival - anchor) + p98_4s(compute + phase) + 2 ms))`,
     /// with closed-loop AIMD backoff toward `baselineTarget` upon observed `MTLDrawable.presentedTime` misses
-    /// relative to `CAMetalDisplayLink.Update.targetPresentationTimestamp`
-    /// (`PLAYGLIDE_DECOUPLED_PLAYOUT_BOUND=0` opts out for A/B rollback).
-    static let decoupledPlayoutBoundEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_DECOUPLED_PLAYOUT_BOUND"] != "0"
+    /// relative to `CAMetalDisplayLink.Update.targetPresentationTimestamp`.
+    static let decoupledPlayoutBoundEnabled = true
 
     /// Limit steady-state upward `selectedDelay` growth to `min(outputInterval / 8, 2.0 ms)` per pair
     /// so single-frame capture jitter spikes or backoff steps cannot push already-ready frames across a
-    /// `33.33 ms` slot boundary (`PLAYGLIDE_SMOOTH_DELAY_GROWTH=0` opts out for A/B rollback).
-    static let smoothDelayGrowthEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_SMOOTH_DELAY_GROWTH"] != "0"
+    /// `33.33 ms` slot boundary.
+    static let smoothDelayGrowthEnabled = true
 
     /// Incorporate live-measured asynchronous `precomputeMotionDetail` GPU completion time into `readinessMargin`
     /// and closed-loop backoff ceiling so low-jitter capture modes (`1440p`/`1080p` or calm 4K) do not pin
@@ -710,6 +707,7 @@ struct LivePresentationController: Sendable {
         ProcessInfo.processInfo.environment["PLAYGLIDE_HIGH_REFRESH_PACING"] != "0"
 
     private var samples: [Sample] = []
+    private var sortScratch: [Double] = []
     private var arrivalSamples: [Sample] = []
     private var computeSamples: [Sample] = []
     private var fullScaleComputeSamples: [Double] = []
@@ -800,6 +798,22 @@ struct LivePresentationController: Sendable {
             resumeSampleWindow = (last - Self.readinessWindow, now + min(Self.readinessWindow, relearningTime))
             needsResumeSeed = true
         }
+    }
+
+    private mutating func sampleQuantile(_ source: [Sample], _ q: Double, default fallback: Double) -> Double {
+        guard !source.isEmpty else { return fallback }
+        sortScratch.removeAll(keepingCapacity: true)
+        sortScratch.reserveCapacity(source.count)
+        for item in source { sortScratch.append(item.required) }
+        sortScratch.sort()
+        return sortScratch[min(sortScratch.count - 1, Int(ceil(Double(sortScratch.count) * q)) - 1)]
+    }
+
+    private mutating func valueQuantile(_ source: [Double], _ q: Double) -> Double {
+        sortScratch.removeAll(keepingCapacity: true)
+        sortScratch.append(contentsOf: source)
+        sortScratch.sort()
+        return sortScratch[min(sortScratch.count - 1, Int(ceil(Double(sortScratch.count) * q)) - 1)]
     }
 
     private mutating func clearReadiness() {
@@ -908,10 +922,7 @@ struct LivePresentationController: Sendable {
                 missCount: targetPresentationMissCount, lastMissAt: lastTargetPresentationMissAt,
                 now: now, bootstrap: bootstrap)
         }
-        let required = samples.map(\.required).sorted()
-        var p95 =
-            required.isEmpty
-            ? interval : required[min(required.count - 1, Int(ceil(Double(required.count) * 0.95)) - 1)]
+        var p95 = sampleQuantile(samples, 0.95, default: interval)
         let healthyTail = samples.suffix(Self.minimumReadinessSamples)
         let recoveringFromOverrun: Bool
         let supportsOverrunRecovery = highRefreshPacing ? (multiplier >= 2) : (multiplier == 2)
@@ -939,13 +950,8 @@ struct LivePresentationController: Sendable {
             arrivalSamples.count >= Self.minimumReadinessSamples,
             computeSamples.count >= Self.minimumReadinessSamples
         {
-            let sortedArrival = arrivalSamples.map(\.required).sorted()
-            let arrivalHigh = max(
-                0,
-                sortedArrival[min(sortedArrival.count - 1, Int(ceil(Double(sortedArrival.count) * 0.98)) - 1)])
-            let sortedCompute = computeSamples.map(\.required).sorted()
-            let computeHigh =
-                sortedCompute[min(sortedCompute.count - 1, Int(ceil(Double(sortedCompute.count) * 0.98)) - 1)]
+            let arrivalHigh = max(0, sampleQuantile(arrivalSamples, 0.98, default: 0))
+            let computeHigh = sampleQuantile(computeSamples, 0.98, default: 0)
             let decoupledTarget = max(
                 p95 + max(Self.decoupledSafetyMargin, clampedPrecomputeHeadroom),
                 arrivalHigh + computeHigh + Self.decoupledSafetyMargin)
@@ -1099,12 +1105,9 @@ struct LivePresentationController: Sendable {
                 fullScaleSamples.append(effectiveRequired)
                 if fullScaleSamples.count > 16 { fullScaleSamples.removeFirst(fullScaleSamples.count - 16) }
                 if fullScaleSamples.count >= Self.minimumReadinessSamples {
-                    let sortedFull = fullScaleSamples.sorted()
                     // Use p75 of genuine full-scale pairs only (decoupled from synthetic reduced-scale
                     // floor samples) so one-off ANE spikes never ratchet `selectedDelay` upward.
-                    fullScaleRequiredFloor =
-                        sortedFull[
-                            min(sortedFull.count - 1, Int(ceil(Double(sortedFull.count) * 0.75)) - 1)]
+                    fullScaleRequiredFloor = valueQuantile(fullScaleSamples, 0.75)
                 }
             }
             let recordedRequired: Double
@@ -1127,12 +1130,7 @@ struct LivePresentationController: Sendable {
                             fullScaleComputeSamples.removeFirst(fullScaleComputeSamples.count - 16)
                         }
                         if fullScaleComputeSamples.count >= Self.minimumReadinessSamples {
-                            let sortedComputeFull = fullScaleComputeSamples.sorted()
-                            fullScaleComputeFloor =
-                                sortedComputeFull[
-                                    min(
-                                        sortedComputeFull.count - 1,
-                                        Int(ceil(Double(sortedComputeFull.count) * 0.75)) - 1)]
+                            fullScaleComputeFloor = valueQuantile(fullScaleComputeSamples, 0.75)
                         }
                     }
                     let recordedCompute: Double

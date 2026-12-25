@@ -660,8 +660,9 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
     private var displayClock = DisplayClock()
     private var selectionBudget = DrawableSelectionBudget()
     private var scanoutRecovery = ScanoutLatencyRecovery()
-    private let wakesOnFrameReadiness = ProcessInfo.processInfo.environment["PLAYGLIDE_PREVIEW_READY_WAKE"] != "0"
-    private let logsDisplayLeadTransitions = ProcessInfo.processInfo.environment["PLAYGLIDE_DISPLAY_LEAD_LOG"] == "1"
+    private static let logsDisplayLeadTransitionsEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_DISPLAY_LEAD_LOG"] == "1"
+    private let logsDisplayLeadTransitions = logsDisplayLeadTransitionsEnabled
     private struct RenderedPresentationState: Equatable {
         let frameID: UUID
         let compare: Bool
@@ -840,21 +841,15 @@ private final class PreviewRenderer: NSObject, CAMetalDisplayLinkDelegate {
             let advance = selectionBudget.nominalSelectionAdvance(refreshInterval: refresh, fallbackDelay: delay)
             let sourceTime = displayClock.sourceTime(target: targetTime, now: started) + advance
             let remaining = max(0, started + delay - mediaHostTime())
-            if wakesOnFrameReadiness {
-                guard
-                    let generation = mailbox.waitForReadyPreviewFrame(
-                        at: sourceTime, refreshInterval: refresh, until: .now() + remaining,
-                        submissionDeadline: submissionDeadline, unsignaledGuardSlack: unsignaledGuardSlack)
-                else {
-                    logCB("inactiveWait")
-                    return
-                }
-                selection = (sourceTime, generation)
-            } else {
-                guard mailbox.isActive else { return }
-                if remaining > 0 { Thread.sleep(forTimeInterval: remaining) }
-                selection = (sourceTime, nil)
+            guard
+                let generation = mailbox.waitForReadyPreviewFrame(
+                    at: sourceTime, refreshInterval: refresh, until: .now() + remaining,
+                    submissionDeadline: submissionDeadline, unsignaledGuardSlack: unsignaledGuardSlack)
+            else {
+                logCB("inactiveWait")
+                return
             }
+            selection = (sourceTime, generation)
         } else {
             selection = nil
         }

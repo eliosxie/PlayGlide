@@ -72,7 +72,12 @@ extension HybridInterpolator {
 
     private func resolveCleanSourcePool(for target: VideoSize) -> PixelBufferPool? {
         if target == Self.adaptiveFlowScaleSize {
-            return fastCleanSourcePool
+            if let existing = fastCleanSourcePool { return existing }
+            guard supportsAdaptiveFlowScale else { return nil }
+            let created = try? PixelBufferPool(
+                size: Self.adaptiveFlowScaleSize, format: sourceFormat, requirements: fastSourceRequirements)
+            fastCleanSourcePool = created
+            return created
         }
         if target == low {
             if let existing = lowCleanSourcePool { return existing }
@@ -229,8 +234,8 @@ extension HybridInterpolator {
         encoder.dispatchThreads(halfGrid, threadsPerThreadgroup: tg)
     }
 
-    /// Single-command-buffer Pre-VT preparation for fast-pan (`720p`) pairs (enabled by default; opt out via
-    /// `PLAYGLIDE_PREVT_BATCH_CMD=0`): batches uncached `4K -> 1056p` shrink (when `existing*Low` are nil and GPU
+    /// Single-command-buffer Pre-VT preparation for fast-pan (`720p`) pairs (always enabled by default;
+    /// `isPreVTBatchCommandEnabled` remains available as a test override): batches uncached `4K -> 1056p` shrink (when `existing*Low` are nil and GPU
     /// shrink applies), uncached `1056p -> 720p` shrink, and HUD Pull-Push inpainting into one serial
     /// `MTLCommandBuffer` and one `waitUntilCompleted()`. Publishes caches only after GPU completion and returns nil
     /// on any fallback path.
@@ -526,11 +531,11 @@ extension HybridInterpolator {
         let finalLowPrev: CVReadOnlyPixelBuffer
         if let mut = mutLowPrev?.take() {
             let ro = CVReadOnlyPixelBuffer(mut)
-            cachedLow = Array((cachedLow + [(previous.pixelBuffer, ro)]).suffix(2))
+            Self.storeTwoSlotCache(&cachedLow, source: previous.pixelBuffer, low: ro)
             finalLowPrev = ro
         } else if let readyLowPrev {
             if existingPreviousLow == nil && !cachedLow.contains(where: { $0.source === previous.pixelBuffer }) {
-                cachedLow = Array((cachedLow + [(previous.pixelBuffer, readyLowPrev)]).suffix(2))
+                Self.storeTwoSlotCache(&cachedLow, source: previous.pixelBuffer, low: readyLowPrev)
             }
             finalLowPrev = readyLowPrev
         } else {
@@ -540,11 +545,11 @@ extension HybridInterpolator {
         let finalLowCurr: CVReadOnlyPixelBuffer
         if let mut = mutLowCurr?.take() {
             let ro = CVReadOnlyPixelBuffer(mut)
-            cachedLow = Array((cachedLow + [(current.pixelBuffer, ro)]).suffix(2))
+            Self.storeTwoSlotCache(&cachedLow, source: current.pixelBuffer, low: ro)
             finalLowCurr = ro
         } else if let readyLowCurr {
             if existingCurrentLow == nil && !cachedLow.contains(where: { $0.source === current.pixelBuffer }) {
-                cachedLow = Array((cachedLow + [(current.pixelBuffer, readyLowCurr)]).suffix(2))
+                Self.storeTwoSlotCache(&cachedLow, source: current.pixelBuffer, low: readyLowCurr)
             }
             finalLowCurr = readyLowCurr
         } else {
@@ -554,7 +559,7 @@ extension HybridInterpolator {
         let finalFastPrev: CVReadOnlyPixelBuffer
         if let mut = mutFastPrev?.take() {
             let ro = CVReadOnlyPixelBuffer(mut)
-            cachedFastLow = Array((cachedFastLow + [(previous.pixelBuffer, ro)]).suffix(2))
+            Self.storeTwoSlotCache(&cachedFastLow, source: previous.pixelBuffer, low: ro)
             finalFastPrev = ro
         } else if let readyFastPrev {
             finalFastPrev = readyFastPrev
@@ -565,7 +570,7 @@ extension HybridInterpolator {
         let finalFastCurr: CVReadOnlyPixelBuffer
         if let mut = mutFastCurr?.take() {
             let ro = CVReadOnlyPixelBuffer(mut)
-            cachedFastLow = Array((cachedFastLow + [(current.pixelBuffer, ro)]).suffix(2))
+            Self.storeTwoSlotCache(&cachedFastLow, source: current.pixelBuffer, low: ro)
             finalFastCurr = ro
         } else if let readyFastCurr {
             finalFastCurr = readyFastCurr
@@ -793,11 +798,11 @@ extension HybridInterpolator {
         let finalLowPrev: CVReadOnlyPixelBuffer
         if let mut = lowP.mutable?.take() {
             let ro = CVReadOnlyPixelBuffer(mut)
-            cachedLow = Array((cachedLow + [(previous.pixelBuffer, ro)]).suffix(2))
+            Self.storeTwoSlotCache(&cachedLow, source: previous.pixelBuffer, low: ro)
             finalLowPrev = ro
         } else if let readyLowPrev = lowP.ready {
             if !cachedLow.contains(where: { $0.source === previous.pixelBuffer }) {
-                cachedLow = Array((cachedLow + [(previous.pixelBuffer, readyLowPrev)]).suffix(2))
+                Self.storeTwoSlotCache(&cachedLow, source: previous.pixelBuffer, low: readyLowPrev)
             }
             finalLowPrev = readyLowPrev
         } else {
@@ -807,11 +812,11 @@ extension HybridInterpolator {
         let finalLowCurr: CVReadOnlyPixelBuffer
         if let mut = lowC.mutable?.take() {
             let ro = CVReadOnlyPixelBuffer(mut)
-            cachedLow = Array((cachedLow + [(current.pixelBuffer, ro)]).suffix(2))
+            Self.storeTwoSlotCache(&cachedLow, source: current.pixelBuffer, low: ro)
             finalLowCurr = ro
         } else if let readyLowCurr = lowC.ready {
             if !cachedLow.contains(where: { $0.source === current.pixelBuffer }) {
-                cachedLow = Array((cachedLow + [(current.pixelBuffer, readyLowCurr)]).suffix(2))
+                Self.storeTwoSlotCache(&cachedLow, source: current.pixelBuffer, low: readyLowCurr)
             }
             finalLowCurr = readyLowCurr
         } else {

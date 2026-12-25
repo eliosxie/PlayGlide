@@ -106,10 +106,8 @@ struct ProcessingPlan: Sendable, Equatable {
 }
 
 actor FrameProcessor: VideoProcessingStage {
-    /// Enable `HybridInterpolator` for <=1080p 2× inputs (`⌘1` 1:1 zero-copy hybrid + `⌘2` 720p ANE SRAM fast path;
-    /// `PLAYGLIDE_HYBRID_1080P=0` reverts to bare VideoToolbox Low Latency for A/B rollback).
-    static let hybrid1080pEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_1080P"] != "0"
+    /// Enable `HybridInterpolator` for <=1080p 2× inputs (`⌘1` 1:1 zero-copy hybrid + `⌘2` 720p ANE SRAM fast path).
+    static let hybrid1080pEnabled = true
 
     /// Opt-in 60→120 (2×) interpolation on 60 Hz capture formats (`PLAYGLIDE_60_TO_120_ON_60HZ=1`);
     /// default keeps 30↔60 dynamic 1× menu passthrough on 60 Hz formats while 120 Hz capture formats
@@ -265,7 +263,8 @@ actor FrameProcessor: VideoProcessingStage {
     /// Vision flow on 2026-11-21 for straighter edges, no ghosting and steadier readiness; an explicit
     /// optical-flow backend or `PLAYGLIDE_HYBRID_VT=0` keeps the flow path.
     private var hybrid: HybridInterpolator?
-    private let hybridAllowed = ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_VT"] != "0"
+    private static let hybridVTEnabled = ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_VT"] != "0"
+    private let hybridAllowed = hybridVTEnabled
     private let dynamicCadenceCapEnabled = true
     private let interactiveSixtyGuardEnabled = true
     private var sourcePool: PixelBufferPool?
@@ -1092,7 +1091,7 @@ actor FrameProcessor: VideoProcessingStage {
         }
 
         // Path A (sustained fast-pan, or onset pre-switch from direct 4K estimation): batch low1080 + fast720
-        // + HUD inpaint into one serial MTLCommandBuffer unless opted out via PLAYGLIDE_PREVT_BATCH_CMD=0.
+        // + HUD inpaint into one serial MTLCommandBuffer when batched Pre-VT command mode is enabled.
         if useFastFlowScale, !currentIsBGRA, let fastSession = hybrid.adaptiveFastSession,
             hybrid.isPreVTBatchCommandEnabled,
             let batched = hybrid.prepareFastLowPairBatched(
@@ -1155,7 +1154,7 @@ actor FrameProcessor: VideoProcessingStage {
         let selectPairIDs = (ObjectIdentifier(previousLow1080), ObjectIdentifier(currentLow1080))
         if useFastFlowScale, !fastScalePrepared, let fastSession = hybrid.adaptiveFastSession {
             // Path B (pre-switched fast-pan after CPU fastPanPreSwitch readback): batch fast720 + HUD inpaint
-            // into one serial MTLCommandBuffer unless opted out via PLAYGLIDE_PREVT_BATCH_CMD=0.
+            // into one serial MTLCommandBuffer when batched Pre-VT command mode is enabled.
             if !currentIsBGRA, hybrid.isPreVTBatchCommandEnabled,
                 let batched = hybrid.prepareFastLowPairBatched(
                     previous: previous, current: current,

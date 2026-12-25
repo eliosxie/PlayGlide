@@ -50,7 +50,7 @@ final class HybridInterpolator {
 
     /// Hardware motion vectors estimated concurrently with VT on the media engine.
     /// `backward` maps `B → A` (always computed in detail mode); `forward` maps `A → B` when bidirectional
-    /// occlusion estimation is enabled (`PLAYGLIDE_HYBRID_BIDIR != "0"`).
+    /// occlusion estimation is enabled.
     struct MotionFields: Sendable {
         let backward: CVReadOnlyPixelBuffer
         let forward: CVReadOnlyPixelBuffer?
@@ -270,29 +270,23 @@ final class HybridInterpolator {
     private static let pipelineCache = Mutex<[UInt64: HybridPipelines]>([:])
 
     /// Chromatic bilateral rescue for adaptive 720p midpoints with large-surface, brightening-only, and
-    /// static-HUD guards (`PLAYGLIDE_CHROMATIC_RESCUE=0` opts out for A/B rollback).
-    static let chromaticRescueEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_CHROMATIC_RESCUE"] != "0"
+    /// static-HUD guards (retired to permanently enabled after live 4K acceptance).
+    static let chromaticRescueEnabled = true
 
     static let adaptiveFlowScaleSize = VideoSize(width: 1280, height: 720)
     /// On macOS 27+, align non-identity 1920x1080 VT interpolation buffers down to 32-aligned 1920x1056
     /// (`1920 % 32 == 0, 1056 % 32 == 0`) to eliminate Apple VT's 1080p vertical zero-padding green edge
     /// at the source (`badPx = 0`, ~1.5 ms faster on ANE, persisted in App Sandbox ANE cache at ~105 ms).
-    /// Never applied on macOS 26 (requires exact 16:9) or identity 1080p capture (`PLAYGLIDE_VT_ALIGN_1056=0` opts out).
-    static let vtAligned1080Enabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_VT_ALIGN_1056"] != "0"
+    /// Never applied on macOS 26 (requires exact 16:9) or identity 1080p capture.
+    static let vtAligned1080Enabled = true
     static let alignedHD1080Size = VideoSize(width: 1920, height: 1056)
     /// Pre-VT temporal-persistent static HUD separation & Pull-Push pyramid inpainting (Burt & Adelson 1983 /
     /// Kraus & Strengert 2007) on `720p` fast-pan Adaptive Flow Scale pairs so Apple VT interpolates unobstructed
-    /// world motion behind fixed HUD text/icons before native 4K HUD compositing
-    /// (`PLAYGLIDE_PRE_VT_HUD_INPAINT=0` opts out for A/B rollback).
-    static let preVTHUDInpaintEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_PRE_VT_HUD_INPAINT"] != "0"
+    /// world motion behind fixed HUD text/icons before native 4K HUD compositing.
+    static let preVTHUDInpaintEnabled = true
     /// Batches dependent Pre-VT GPU downscale (`lowFrame` / `fastLowFrame`) and Pull-Push HUD inpainting
-    /// (`inpaintLowPair`) into a single serial `MTLCommandBuffer` + `waitUntilCompleted()` on paths without
-    /// intervening CPU readbacks (`PLAYGLIDE_PREVT_BATCH_CMD=0` opts out for A/B rollback).
-    static let preVTBatchCommandEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_PREVT_BATCH_CMD"] != "0"
+    /// (`inpaintLowPair`) into a single serial `MTLCommandBuffer` + `waitUntilCompleted()`.
+    static let preVTBatchCommandEnabled = true
     var preVTBatchCommandOverride: Bool?
     var isPreVTBatchCommandEnabled: Bool { preVTBatchCommandOverride ?? Self.preVTBatchCommandEnabled }
     /// Runs `FastPanPreSwitch` directly on CPU-resident 4K `420v` frames before GPU work and collapses
@@ -351,7 +345,8 @@ final class HybridInterpolator {
     let session = VTFrameProcessor()
     let fastSession: VTFrameProcessor?
     let fastSourcePool: PixelBufferPool?
-    let fastCleanSourcePool: PixelBufferPool?
+    var fastCleanSourcePool: PixelBufferPool?
+    let fastSourceRequirements: [String: any Sendable]
     var lowCleanSourcePool: PixelBufferPool?
     let fastDestinationPool: PixelBufferPool?
     private let motionSession: VTMotionEstimationSession?
@@ -463,7 +458,6 @@ final class HybridInterpolator {
     var pendingInpaintGPUExecution: Double = 0
     private var pendingForwardShrinkCPU: Double = 0
     private let cachedForwardLow = ForwardLowCache()
-    private var lastMotionCurrentBufferID: ObjectIdentifier?
     private(set) var lastMotionUsedReferenceHint = false
     private let motionEpochBox = EpochCounter()
     private let sessionsEnded = Atomic<Bool>(false)
@@ -904,19 +898,20 @@ final class HybridInterpolator {
             if (try? auxSession.startSession(configuration: fastConfig)) != nil {
                 fastSession = auxSession
                 fastSourcePool = auxSourcePool
-                fastCleanSourcePool = try? PixelBufferPool(
-                    size: Self.adaptiveFlowScaleSize, format: format,
-                    requirements: fastConfig.sourcePixelBufferAttributes)
+                fastSourceRequirements = fastConfig.sourcePixelBufferAttributes
+                fastCleanSourcePool = nil
                 fastDestinationPool = auxDestPool
             } else {
                 fastSession = nil
                 fastSourcePool = nil
+                fastSourceRequirements = [:]
                 fastCleanSourcePool = nil
                 fastDestinationPool = nil
             }
         } else {
             fastSession = nil
             fastSourcePool = nil
+            fastSourceRequirements = [:]
             fastCleanSourcePool = nil
             fastDestinationPool = nil
         }
@@ -1316,7 +1311,6 @@ final class HybridInterpolator {
         cachedFastLow.removeAll()
         cachedMotionLow.removeAll()
         cachedForwardLow.removeAll()
-        lastMotionCurrentBufferID = nil
         lastMotionUsedReferenceHint = false
         hudPersistNeedsClear = true
         hudPersistMovingFrames = 0
@@ -1472,6 +1466,16 @@ final class HybridInterpolator {
     /// The downscaled copy handed to VT, reused for the next pair. Identity 420v inputs (`low == input`)
     /// pass through zero-copy when alignment matches; exact 2:1 NV12 inputs shrink on the CPU in one pass;
     /// other NV12 sizes use Metal, and non-NV12 formats use VideoToolbox.
+    static func storeTwoSlotCache(
+        _ cache: inout [(source: CVReadOnlyPixelBuffer, low: CVReadOnlyPixelBuffer)],
+        source: CVReadOnlyPixelBuffer, low: CVReadOnlyPixelBuffer
+    ) {
+        if cache.count >= 2 {
+            cache.removeFirst(cache.count - 1)
+        }
+        cache.append((source, low))
+    }
+
     func lowFrame(_ frame: VideoFrame) throws -> CVReadOnlyPixelBuffer {
         if let hit = cachedLow.first(where: { $0.source === frame.pixelBuffer }) {
             pendingLowCacheHits += 1
@@ -1480,7 +1484,7 @@ final class HybridInterpolator {
         if canReuseIdentitySource(frame.pixelBuffer) {
             pendingLowCacheHits += 1
             let low = frame.pixelBuffer
-            cachedLow = Array((cachedLow + [(frame.pixelBuffer, low)]).suffix(2))
+            Self.storeTwoSlotCache(&cachedLow, source: frame.pixelBuffer, low: low)
             return low
         }
         pendingLowCacheMisses += 1
@@ -1492,7 +1496,7 @@ final class HybridInterpolator {
             {
                 pendingLowCPUDuration += max(0, mediaHostTime() - cpuStarted)
                 let low = CVReadOnlyPixelBuffer(output)
-                cachedLow = Array((cachedLow + [(frame.pixelBuffer, low)]).suffix(2))
+                Self.storeTwoSlotCache(&cachedLow, source: frame.pixelBuffer, low: low)
                 return low
             }
         }
@@ -1542,7 +1546,7 @@ final class HybridInterpolator {
                 }
             }
             let low = CVReadOnlyPixelBuffer(output)
-            cachedLow = Array((cachedLow + [(frame.pixelBuffer, low)]).suffix(2))
+            Self.storeTwoSlotCache(&cachedLow, source: frame.pixelBuffer, low: low)
             return low
         }
         if input != low, let source = try reference(frame), let chroma = source.chroma {
@@ -1607,7 +1611,7 @@ final class HybridInterpolator {
             }
         }
         let low = CVReadOnlyPixelBuffer(output)
-        cachedLow = Array((cachedLow + [(frame.pixelBuffer, low)]).suffix(2))
+        Self.storeTwoSlotCache(&cachedLow, source: frame.pixelBuffer, low: low)
         return low
     }
 
@@ -1663,7 +1667,7 @@ final class HybridInterpolator {
             }
         }
         let fastLow = CVReadOnlyPixelBuffer(output)
-        cachedFastLow = Array((cachedFastLow + [(frame.pixelBuffer, fastLow)]).suffix(2))
+        Self.storeTwoSlotCache(&cachedFastLow, source: frame.pixelBuffer, low: fastLow)
         return fastLow
     }
 
@@ -1754,8 +1758,6 @@ final class HybridInterpolator {
         let prevKey = previous.pixelBuffer
         let currKey = current.pixelBuffer
         let priorHandle = activeMotionHandle.flatMap { $0.isFinished ? nil : $0 }
-        let refBID = refB.withUnsafeBuffer { ObjectIdentifier($0) }
-        lastMotionCurrentBufferID = refBID
         lastMotionUsedReferenceHint = true
         let backwardFlags: VTMotionEstimationSession.FrameFlags = .currentBufferWillBeNextReferenceBuffer
         let capturedEpochBox = motionEpochBox

@@ -153,10 +153,8 @@ struct ContentCadence: Sendable {
     static let maximumInterpolationGap = 0.25
     /// Guard burst-slip entry against unbatched or uncompressed 3-tick console drops, rebase `CaptureClock`
     /// on clamped slip displacement, absorb isolated 5-tick console-drop + double-burst frames without
-    /// `cadenceChanged` history resets, and recover sustained `CaptureClock` offsets under fast UVC sawtooth
-    /// (`PLAYGLIDE_CADENCE_SLIP_GUARD=0` opts out for A/B rollback).
-    static let cadenceSlipGuardEnabled =
-        ProcessInfo.processInfo.environment["PLAYGLIDE_CADENCE_SLIP_GUARD"] != "0"
+    /// `cadenceChanged` history resets, and recover sustained `CaptureClock` offsets under fast UVC sawtooth.
+    static let cadenceSlipGuardEnabled = true
 
     private static let maximumInterpolatableGapTicks = 2.6
     private static let sixtyToThirtyConfirmationThreshold = 8
@@ -896,8 +894,6 @@ struct FrameTimeline: Sendable {
     private var hostAnchor: Double = 0
     private var lastPTS: Double?
     private var lastLiveTakeTime: Double?
-    private var lastLiveTakeGap: Double?
-    private var pingPongPairs = 0
     private(set) var dropped = 0
     private(set) var expiredGenerated = 0
     private(set) var generatedTimedOut = 0
@@ -951,8 +947,6 @@ struct FrameTimeline: Sendable {
             supersededReal += items.filter { !$0.generated }.count
             items.removeAll()
             lastLiveTakeTime = nil
-            lastLiveTakeGap = nil
-            pingPongPairs = 0
         } else if queuePolicy == .trimMidpoints {
             var timedOut = 0
             items.removeAll { item in
@@ -1195,20 +1189,6 @@ struct FrameTimeline: Sendable {
             return (nil, skipped, timedOut)
         }
         if first.live {
-            let gap = lastLiveTakeTime.map { now - $0 }
-            if let refresh, let gap, refresh <= first.latenessAllowance / 2 + 0.0001 {
-                let isThreeRefresh = gap >= refresh * 2.5 && gap <= refresh * 3.5
-                let isOneRefresh = gap < first.latenessAllowance * 0.75
-                let prevWasThreeRefresh = lastLiveTakeGap.map { $0 >= refresh * 2.5 && $0 <= refresh * 3.5 } ?? false
-                if isOneRefresh && prevWasThreeRefresh {
-                    pingPongPairs += 1
-                } else if !isThreeRefresh {
-                    pingPongPairs = 0
-                }
-            } else {
-                pingPongPairs = 0
-            }
-            lastLiveTakeGap = gap
             lastLiveTakeTime = now
         }
         items.removeFirst()

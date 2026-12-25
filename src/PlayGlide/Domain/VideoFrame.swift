@@ -328,15 +328,13 @@ final class FramePresentationStatus: Sendable {
 }
 
 /// Which 2× sessions wait briefly in the display callback to select a just-ready frame.
-/// Every input size by default: with the performance hold on (2026-11-21, 120 Hz fullscreen), it cut off-cadence
-/// intervals from 10.2% to 0.7% at 1440p and from 35.4% to 0.4% at 1080p without raising original latency.
-/// `PLAYGLIDE_PREVIEW_LATE_SELECTION=4k` restores the earlier native-4K-only scope for A/B runs.
+/// Always `.all` after live 120 Hz fullscreen acceptance (cut off-cadence intervals from 10.2% to 0.7%
+/// at 1440p and 35.4% to 0.4% at 1080p without raising original latency); enum retained for replay tests.
 enum PreviewLateSelection: String, Sendable {
     case fourK = "4k"
     case all
 
-    static let configured =
-        Self(rawValue: ProcessInfo.processInfo.environment["PLAYGLIDE_PREVIEW_LATE_SELECTION"] ?? "") ?? .all
+    static let configured = Self.all
 
     func applies(to input: VideoSize?) -> Bool { self == .all || input == InputPreset.uhd4K.size }
 }
