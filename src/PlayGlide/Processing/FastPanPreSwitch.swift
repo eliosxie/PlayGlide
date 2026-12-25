@@ -30,6 +30,8 @@ struct FastPanGuard: Sendable {
     private(set) var isActive = false
     private var calmPairs = 0
     private(set) var lastMetrics = Metrics(p50: 0, p75: 0, p80: 0, coherence: 0, sampleCount: 0)
+    /// Optional per-instance override for deterministic tests without mutating process env vars.
+    var alignThresholdOverride: Bool?
 
     mutating func reset() {
         isActive = false
@@ -146,9 +148,12 @@ struct FastPanGuard: Sendable {
             }
             return isActive
         }
+        let aligned = alignThresholdOverride ?? FastPanGuardPolicy.alignThresholdEnabled
+        let enterRatio = FastPanGuardPolicy.enterPanRatio(aligned: aligned)
+        let exitRatio = FastPanGuardPolicy.exitPanRatio(aligned: aligned)
         let coherentFastPan = metrics.coherence >= Self.minimumCoherence
         if isActive {
-            if metrics.p80 <= FastPanGuardPolicy.exitPanRatio || !coherentFastPan {
+            if metrics.p80 <= exitRatio || !coherentFastPan {
                 calmPairs += 1
                 if calmPairs >= FastPanGuardPolicy.exitHoldPairs {
                     isActive = false
@@ -157,7 +162,7 @@ struct FastPanGuard: Sendable {
             } else {
                 calmPairs = 0
             }
-        } else if metrics.p80 >= FastPanGuardPolicy.enterPanRatio && coherentFastPan {
+        } else if metrics.p80 >= enterRatio && coherentFastPan {
             isActive = true
             calmPairs = 0
         }

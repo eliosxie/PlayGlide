@@ -749,6 +749,7 @@ struct LivePresentationController: Sendable {
     private(set) var clock = CaptureClock()
     var sampleCount: Int { samples.count }
     var hasLearnedDelay: Bool { selectedDelay > 0 }
+    var hasFullScaleFloor: Bool { fullScaleRequiredFloor > 0 }
     var usesDecoupledPlayoutBound: Bool { decoupledPlayoutBound }
     var currentDecoupledBackoffFraction: Double { decoupledBackoffFraction }
 

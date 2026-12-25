@@ -376,12 +376,21 @@ enum FastPanGuardPolicy {
         }
     }()
 
-    /// Extreme whip-pan calibration (80th-percentile pan magnitude / max frame dimension):
-    /// - Off by default so slow, normal, and brisk gamepad turns stay 100% full interpolated frame rate.
-    /// - When opted in via Advanced Settings, only extreme full-stick whip-pans (>= 7.5% width, >= ~288 px @4K)
-    ///   hold crisp native originals, resuming interpolation on the very next calm pair (<= 5.5% width).
-    static let enterPanRatio: Float = 0.075
-    static let exitPanRatio: Float = 0.055
+    /// Aligns FastPanGuard enter/exit thresholds (`0.068 / 0.050`) with the empirically measured
+    /// 1920×1056 VT receptive-field breakdown boundary (`AdaptiveFlowScaleController`), closing the
+    /// `0.068..0.075` dead zone without triggering on calm or brisk turns (`<= 0.067`).
+    /// `PLAYGLIDE_FAST_PAN_ALIGN_THRESHOLD=0` restores legacy `0.075 / 0.055`.
+    static let alignThresholdEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_FAST_PAN_ALIGN_THRESHOLD"] != "0"
+
+    static func enterPanRatio(aligned: Bool = alignThresholdEnabled) -> Float {
+        aligned ? 0.068 : 0.075
+    }
+    static func exitPanRatio(aligned: Bool = alignThresholdEnabled) -> Float {
+        aligned ? 0.050 : 0.055
+    }
+    static var enterPanRatio: Float { enterPanRatio() }
+    static var exitPanRatio: Float { exitPanRatio() }
     static let exitHoldPairs = 1
 
     static func isEnabled(for draft: SessionDraft) -> Bool {

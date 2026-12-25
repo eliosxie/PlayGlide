@@ -220,4 +220,59 @@ import Testing
         #expect(ctrl.hasLearnedDelay)
         #expect(ctrl.sampleCount >= 8)
     }
+
+    @Test func fastPanThresholdAlignmentAndVTSkipFloorContracts() {
+        #expect(FastPanGuardPolicy.alignThresholdEnabled)
+        #expect(FastPanGuardPolicy.enterPanRatio == 0.068)
+        #expect(FastPanGuardPolicy.exitPanRatio == 0.050)
+        #expect(FastPanGuardPolicy.enterPanRatio(aligned: false) == 0.075)
+        #expect(FastPanGuardPolicy.exitPanRatio(aligned: false) == 0.055)
+        #expect(FrameProcessor.fastPanSkipVTEnabled)
+
+        var guardState = FastPanGuard()
+        guardState.alignThresholdOverride = true
+        let brisk = FastPanGuard.Metrics(p50: 0.04, p75: 0.058, p80: 0.067, coherence: 0.95, sampleCount: 1500)
+        let whip69 = FastPanGuard.Metrics(p50: 0.05, p75: 0.062, p80: 0.069, coherence: 0.95, sampleCount: 1500)
+        let whip73 = FastPanGuard.Metrics(p50: 0.055, p75: 0.066, p80: 0.073, coherence: 0.95, sampleCount: 1500)
+        let calm = FastPanGuard.Metrics(p50: 0.02, p75: 0.03, p80: 0.048, coherence: 0.95, sampleCount: 1500)
+        let aBrisk = guardState.evaluate(metrics: brisk, enabled: true)
+        let aWhip69 = guardState.evaluate(metrics: whip69, enabled: true)
+        let aWhip73 = guardState.evaluate(metrics: whip73, enabled: true)
+        let aCalm = guardState.evaluate(metrics: calm, enabled: true)
+        #expect(!aBrisk && aWhip69 && aWhip73 && !aCalm)
+        guardState.alignThresholdOverride = false
+        let lWhip69 = guardState.evaluate(metrics: whip69, enabled: true)
+        let lWhip73 = guardState.evaluate(metrics: whip73, enabled: true)
+        #expect(!lWhip69 && !lWhip73)
+
+        // Full-scale floor guards selectedDelay against collapsing during fast VT-skip pairs.
+        var ctrl = LivePresentationController(highRefreshPacing: true)
+        let iv = 1001.0 / 30000.0
+        for i in 0..<8 {
+            let pts = Double(i) * iv
+            let arr = 10.0 + pts
+            let anchor = ctrl.anchor(pts: pts, arrival: arr, interval: iv)
+            let pair = ctrl.beginPair(
+                sequence: Int64(i), pts: pts, anchor: anchor, interval: iv,
+                multiplier: 2, bufferedFrames: 1, now: arr, learnsCaptureBursts: true)
+            if i < 7 { #expect(!ctrl.hasFullScaleFloor) }
+            ctrl.complete(
+                pair, requiredDelay: 0.028, execution: 0.020, now: arr + 0.020, inputArrival: arr)
+        }
+        #expect(ctrl.hasFullScaleFloor)
+        var lastDelay = 0.0
+        for i in 8..<20 {
+            let pts = Double(i) * iv
+            let arr = 10.0 + pts
+            let anchor = ctrl.anchor(pts: pts, arrival: arr, interval: iv)
+            let pair = ctrl.beginPair(
+                sequence: Int64(i), pts: pts, anchor: anchor, interval: iv,
+                multiplier: 2, bufferedFrames: 1, now: arr, learnsCaptureBursts: true)
+            ctrl.complete(
+                pair, requiredDelay: 0.004, execution: 0.003, now: arr + 0.003,
+                inputArrival: arr, reducedLatencyScale: true)
+            lastDelay = pair.delay
+        }
+        #expect(lastDelay >= 0.027)
+    }
 }

@@ -264,6 +264,13 @@ actor FrameProcessor: VideoProcessingStage {
     /// optical-flow backend or `PLAYGLIDE_HYBRID_VT=0` keeps the flow path.
     private var hybrid: HybridInterpolator?
     private static let hybridVTEnabled = ProcessInfo.processInfo.environment["PLAYGLIDE_HYBRID_VT"] != "0"
+    /// Skips redundant ANE VT + Pre-VT HUD inpainting while `FastPanGuard` is already active and
+    /// `LivePresentationController` has learned its full-scale readiness floor, running `bwd/fwd` ME
+    /// (~4 ms) first and falling straight through to VT only on the calm exit pair.
+    /// `PLAYGLIDE_FAST_PAN_SKIP_VT=0` restores legacy always-run-VT behavior.
+    static let fastPanSkipVTEnabled =
+        ProcessInfo.processInfo.environment["PLAYGLIDE_FAST_PAN_SKIP_VT"] != "0"
+    private let fastPanSkipVT: Bool
     private let hybridAllowed = hybridVTEnabled
     private let dynamicCadenceCapEnabled = true
     private let interactiveSixtyGuardEnabled = true
@@ -291,6 +298,7 @@ actor FrameProcessor: VideoProcessingStage {
     private let fastPanPreSwitch = FastPanPreSwitchEstimator()
     private var activePairUsedFastFlowScale = false
     private var activePairUsedPanFastScale = false
+    private var activePairUsedFastPanVTSkip = false
 
     private var isFastPanGuardEnabled: Bool {
         FastPanGuardPolicy.isEnabled(for: settings)
@@ -328,6 +336,7 @@ actor FrameProcessor: VideoProcessingStage {
         formatIs120Hz: Bool = false,
         highRefreshSizingEnabled: Bool = FrameMailbox.highRefreshSizingEnabled,
         thermalSoftDownshiftEnabled: Bool = ThermalOverloadController.isEnabled,
+        fastPanSkipVT: Bool = FrameProcessor.fastPanSkipVTEnabled,
         thermalStateProvider: (@Sendable () -> ProcessInfo.ThermalState)? = nil,
         hybridVTStreamObserver: HybridVTStreamObserver? = nil
     ) {
@@ -353,6 +362,7 @@ actor FrameProcessor: VideoProcessingStage {
         self.formatIs120Hz = formatIs120Hz
         self.highRefreshSizingEnabled = highRefreshSizingEnabled
         self.thermalSoftDownshiftEnabled = thermalSoftDownshiftEnabled
+        self.fastPanSkipVT = fastPanSkipVT
         if let thermalStateProvider {
             self.thermalMonitor = nil
             self.thermalStateProvider = thermalStateProvider
@@ -599,6 +609,7 @@ actor FrameProcessor: VideoProcessingStage {
         activePair = nil
         activePairUsedFastFlowScale = false
         activePairUsedPanFastScale = false
+        activePairUsedFastPanVTSkip = false
         var completed = false
         defer {
             if completed, let pair = activePair {
@@ -612,8 +623,10 @@ actor FrameProcessor: VideoProcessingStage {
                     transportIntervalWhenDropping: inputDropped ? frame.duration.seconds : nil,
                     inputArrival: settings.presentationMode == .responsive ? frame.arrivalTime : nil,
                     contentHitch: contentHitch,
-                    reducedLatencyScale: activePairUsedPanFastScale)
-                if pair.evaluate && !pair.probe && hybrid?.supportsAdaptiveFlowScale == true {
+                    reducedLatencyScale: activePairUsedPanFastScale || activePairUsedFastPanVTSkip)
+                if !activePairUsedFastPanVTSkip && pair.evaluate && !pair.probe
+                    && hybrid?.supportsAdaptiveFlowScale == true
+                {
                     thermalOverload.record(
                         execution: execution, interval: pair.interval,
                         usedFastScale: activePairUsedFastFlowScale,
@@ -1046,6 +1059,85 @@ actor FrameProcessor: VideoProcessingStage {
         let thermalFastScale = thermalOverload.shouldUseFastScale(
             thermalState: currentThermal, now: started,
             enabled: thermalSoftDownshiftEnabled && hybrid.supportsAdaptiveFlowScale)
+        var prePreparedLow: (previous: CVReadOnlyPixelBuffer, current: CVReadOnlyPixelBuffer)?
+        var preEvaluatedMotion: HybridInterpolator.MotionFields?
+        var preEvaluatedMotionTimedOut = false
+        var preEvaluatedPanMetrics = false
+        let canSkipVTForActiveFastPan =
+            fastPanSkipVT && isFastPanGuardEnabled && fastPanGuard.isActive
+            && activePair?.bootstrap != true && presentation.hasFullScaleFloor
+            && hybridVTStreamObserver == nil
+        if canSkipVTForActiveFastPan {
+            let skipPrevLow = try hybrid.lowFrame(previous)
+            let skipCurrLow = try hybrid.lowFrame(current)
+            let motionHandle = hybrid.startMotionEstimation(previous: previous, current: current)
+            let waitResult = await motionHandle?.wait(budget: 0.008)
+            let skipResolvedMotion = waitResult?.fields
+            let skipTimedOut = waitResult?.timedOut ?? false
+            let panMetrics: FastPanGuard.Metrics
+            if let backward = skipResolvedMotion?.backward {
+                panMetrics = FastPanGuard.measure(backwardMotion: backward, referenceSize: hybrid.motionSize)
+            } else {
+                panMetrics = FastPanGuard.Metrics(p50: 0, p75: 0, p80: 0, coherence: 0, sampleCount: 0)
+            }
+            let fastPanBypass = fastPanGuard.evaluate(metrics: panMetrics, enabled: isFastPanGuardEnabled)
+            adaptiveFlowScale.evaluate(
+                metrics: panMetrics, enabled: hybrid.supportsAdaptiveFlowScale, preSwitched: false)
+            hybrid.recordSceneMotion(panP80: panMetrics.p80)
+            if fastPanBypass != fastPanGuardWasActive {
+                fastPanGuardWasActive = fastPanBypass
+                mailbox.mutate(generation) { $0.fastPanGuardActive = fastPanBypass }
+            }
+            if fastPanBypass {
+                activePairUsedFastPanVTSkip = true
+                let lowPreparationTiming = hybrid.drainLowFramePreparation(preSwitchCPU: 0)
+                let readyAt = mediaHostTime()
+                let motionOutcome: String
+                if skipResolvedMotion?.forward != nil {
+                    motionOutcome = "both"
+                } else if skipTimedOut {
+                    motionOutcome = skipResolvedMotion?.backward != nil ? "timeout_bwd" : "timeout_none"
+                } else if skipResolvedMotion?.backward != nil {
+                    motionOutcome = "backward"
+                } else {
+                    motionOutcome = "none"
+                }
+                for (idx, placement) in placements.enumerated() {
+                    let hybridTiming = HybridReadinessTiming.compute(
+                        submittedAt: readyAt,
+                        vtReadyAt: readyAt,
+                        motionStartedAt: skipResolvedMotion?.timing?.startedAt,
+                        backwardFinishedAt: skipResolvedMotion?.timing?.backwardFinishedAt,
+                        forwardFinishedAt: skipResolvedMotion?.timing?.forwardFinishedAt,
+                        afterMotionWaitAt: readyAt,
+                        timedOut: skipTimedOut,
+                        downscaleDetail: idx == 0 ? lowPreparationTiming : nil,
+                        usedFastScale: false,
+                        preVTHUDInpaint: false,
+                        motionOutcome: motionOutcome)
+                    let pixel = phases[idx] <= 0.5 ? previous.pixelBuffer : current.pixelBuffer
+                    mailbox.mutate(generation) { $0.fastPanGuardFrames += 1 }
+                    let generated = VideoFrame(
+                        pixelBuffer: pixel, presentationTime: placement.time,
+                        duration: outputDuration, sequence: current.sequence, arrivalTime: current.arrivalTime,
+                        windowStamp: current.windowStamp)
+                    var packetFrame = packet(generated, original: previous, generated: true, plan: plan)
+                    packetFrame.hybridRecipe = nil
+                    packetFrame.opticalFlowTiming = OpticalFlowTiming(
+                        conversion: nil, downscale: idx == 0 ? readyAt - started : 0,
+                        forward: 0, backward: hybridTiming.motionWait,
+                        reconstruction: 0, hybrid: hybridTiming)
+                    emit(packetFrame)
+                    hasDeliveredHybridMidpoint = true
+                }
+                return true
+            }
+            // Exit pair: FastPanGuard just turned OFF; reuse low1080 + already-finished ME and fall through to VT.
+            prePreparedLow = (skipPrevLow, skipCurrLow)
+            preEvaluatedMotion = skipResolvedMotion
+            preEvaluatedMotionTimedOut = skipTimedOut
+            preEvaluatedPanMetrics = true
+        }
         var useFastFlowScale =
             hybrid.supportsAdaptiveFlowScale && !fastPanGuard.isActive
             && (adaptiveFlowScale.isFastScale || thermalFastScale)
@@ -1074,8 +1166,8 @@ actor FrameProcessor: VideoProcessingStage {
         // CPU-resident 4K frame BEFORE encoding GPU work so both onset fast-pan pre-switch (Path B) and
         // full-scale panning (`shrink 4K->1056p + inpaint`) collapse into ONE MTLCommandBuffer + wait.
         let direct4KPreSwitch =
-            hybrid.isPreVTFullBatchEnabled && hybrid.isPreVTBatchCommandEnabled && !currentIsBGRA
-            && hybrid.input != hybrid.low
+            prePreparedLow == nil && hybrid.isPreVTFullBatchEnabled && hybrid.isPreVTBatchCommandEnabled
+            && !currentIsBGRA && hybrid.input != hybrid.low
         if direct4KPreSwitch && !useFastFlowScale && hybrid.supportsAdaptiveFlowScale && !fastPanGuard.isActive
             && adaptiveFlowScalePreSwitchEnabled && adaptiveFlowScale.allowsPreSwitch
         {
@@ -1092,7 +1184,7 @@ actor FrameProcessor: VideoProcessingStage {
 
         // Path A (sustained fast-pan, or onset pre-switch from direct 4K estimation): batch low1080 + fast720
         // + HUD inpaint into one serial MTLCommandBuffer when batched Pre-VT command mode is enabled.
-        if useFastFlowScale, !currentIsBGRA, let fastSession = hybrid.adaptiveFastSession,
+        if prePreparedLow == nil, useFastFlowScale, !currentIsBGRA, let fastSession = hybrid.adaptiveFastSession,
             hybrid.isPreVTBatchCommandEnabled,
             let batched = hybrid.prepareFastLowPairBatched(
                 previous: previous, current: current,
@@ -1111,7 +1203,7 @@ actor FrameProcessor: VideoProcessingStage {
             activeVTSession = fastSession
             destinations = fastDests
             fastScalePrepared = true
-        } else if direct4KPreSwitch && !useFastFlowScale,
+        } else if prePreparedLow == nil, direct4KPreSwitch && !useFastFlowScale,
             {
                 let preEstimatePanOnset =
                     preEstimate.tiles.filter {
@@ -1131,9 +1223,15 @@ actor FrameProcessor: VideoProcessingStage {
             preVTHUDInpaintApplied = batchedFull.preVTHUDInpaintApplied
             fullScalePrepared = true
         } else {
-            previousLow1080 = try hybrid.lowFrame(previous)
-            currentLow1080 = try hybrid.lowFrame(current)
-            if !direct4KPreSwitch && !useFastFlowScale && hybrid.supportsAdaptiveFlowScale && !fastPanGuard.isActive
+            if let prePreparedLow {
+                previousLow1080 = prePreparedLow.previous
+                currentLow1080 = prePreparedLow.current
+            } else {
+                previousLow1080 = try hybrid.lowFrame(previous)
+                currentLow1080 = try hybrid.lowFrame(current)
+            }
+            if prePreparedLow == nil && !direct4KPreSwitch && !useFastFlowScale
+                && hybrid.supportsAdaptiveFlowScale && !fastPanGuard.isActive
                 && adaptiveFlowScalePreSwitchEnabled && adaptiveFlowScale.allowsPreSwitch
             {
                 let preSwitchStarted = mediaHostTime()
@@ -1257,13 +1355,14 @@ actor FrameProcessor: VideoProcessingStage {
         }
         // Submit ANE VT before kicking off auxiliary 540p downscale + media-engine motion estimation.
         let vtOutputs = Self.streamVTOutputs(activeVTSession, parameters: parameters)
-        let motionHandle = hybrid.startMotionEstimation(previous: previous, current: current)
+        let motionHandle =
+            preEvaluatedPanMetrics ? nil : hybrid.startMotionEstimation(previous: previous, current: current)
         let lowPreparationTiming = hybrid.drainLowFramePreparation(preSwitchCPU: preSwitchCPU)
         var ready: [Int: (frame: VTFrameProcessorFrame.ReadOnlyFrame, vtReadyAt: Double)] = [:]
         var nextIndex = 0
-        var resolvedMotion: HybridInterpolator.MotionFields?
-        var awaitedMotion = false
-        var evaluatedPanMetrics = false
+        var resolvedMotion: HybridInterpolator.MotionFields? = preEvaluatedMotion
+        var awaitedMotion = preEvaluatedPanMetrics
+        var evaluatedPanMetrics = preEvaluatedPanMetrics
         do {
             for try await output in vtOutputs {
                 let vtReadyAt = mediaHostTime()
@@ -1281,7 +1380,7 @@ actor FrameProcessor: VideoProcessingStage {
                 ready[index] = (output, vtReadyAt)
                 while let entry = ready.removeValue(forKey: nextIndex) {
                     let next = entry.frame
-                    var motionTimedOut = false
+                    var motionTimedOut = preEvaluatedMotionTimedOut
                     if !awaitedMotion {
                         if boundedMotionWaitEnabled {
                             let audioFloor =
